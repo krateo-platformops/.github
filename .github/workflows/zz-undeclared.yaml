@@ -1,9 +1,0 @@
-name: zz-undeclared
-on:
-  workflow_dispatch:
-
-jobs:
-  c:
-    uses: ./.github/workflows/zz-callee.yaml
-    with:
-      x: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
