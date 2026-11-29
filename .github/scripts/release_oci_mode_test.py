@@ -63,6 +63,16 @@ for bogus in ["True", "yes", "1", " true", "auto "]:
     rc, out, _ = resolve(bogus, "push", "tag")
     check(f"input={bogus!r} is refused and sets no output", rc != 0 and out == [])
 
+MSG = "dry_run received an empty value, which usually means a caller expression evaluated to nothing; pass auto, true or false"
+for ev, rt in [("workflow_dispatch", "branch"), ("push", "tag"), ("pull_request", "branch")]:
+    d = tempfile.mkdtemp()
+    out = os.path.join(d, "o"); open(out, "w").close()
+    r = subprocess.run(["bash", "--noprofile", "--norc", "-c", BLOCK], capture_output=True, text=True,
+                       env={"PATH": os.environ["PATH"], "DRY_RUN_INPUT": "", "EVENT_NAME": ev, "REF_TYPE": rt,
+                            "GITHUB_OUTPUT": out, "GITHUB_STEP_SUMMARY": out})
+    check(f"empty input on {ev} is refused with the message and sets no output",
+          r.returncode != 0 and f"::error::{MSG}" in r.stdout and open(out).read() == "")
+
 # 2. The legacy call shapes. `old` is what the boolean input did: dry run iff true, on every event.
 # Each shape, with the string GitHub hands over for it on each event (observed: booleans arrive as
 # "true"/"false"). The first column is how callers wrote it.
@@ -76,7 +86,6 @@ LEGACY = [
     ("`dry_run: true`", [(e, r, "true", True) for e, r in [("workflow_dispatch", "branch"), ("push", "tag")]]),
     ("`dry_run: false`", [(e, r, "false", False) for e, r in [("workflow_dispatch", "branch"), ("push", "tag")]]),
     ("`dry_run: ${{ false }}` / `${{ true }}`", [("push", "tag", "false", False), ("push", "tag", "true", True)]),
-    ("a null expression (a boolean input read it as false)", [("push", "tag", "", False), ("workflow_dispatch", "branch", "", False)]),
 ]
 for shape, cases in LEGACY:
     for ev, rt, val, old_dry in cases:

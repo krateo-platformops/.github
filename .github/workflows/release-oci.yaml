@@ -117,11 +117,13 @@
 #             && inputs.dry_run` itself.
 #   • true  → dry run, on any event (including a tag push).
 #   • false → publish, on any event (a manual publish is `dry_run: false`, deliberately).
-# Any other value fails the run before anything is built or pushed. The input is a string because a
+# Any other value, an empty one included, fails the run before anything is built or pushed. The input is a string because a
 # boolean cannot tell "not passed" from "passed false". GitHub passes a boolean literal or expression
 # (`dry_run: true`, `${{ false }}`, `${{ cond && inputs.x }}`) to a string input as "true"/"false",
-# so every caller written for the old boolean input resolves exactly as before; an empty value (a
-# boolean input's null) is read as false, as before. The resolved mode is written to the job summary
+# so every caller written for the old boolean input resolves exactly as before. An empty value is refused,
+# not read as false or auto: it means a caller expression evaluated to nothing (the recipe with no `dry_run`
+# input of its own gives ""), and reading it as false would publish from a manual run while reading it as
+# auto would hide the broken caller. The resolved mode is written to the job summary
 # as `mode: dry-run|publish (reason: input=<value>, event=<event>)` and returned as the workflow
 # output `mode`.
 #
@@ -231,7 +233,7 @@ jobs:
           case "${DRY_RUN_INPUT}" in
             true)  dry=true;  why="input=true, event=${EVENT_NAME}" ;;
             false) dry=false; why="input=false, event=${EVENT_NAME}" ;;
-            "")    dry=false; why="input=<empty, read as false>, event=${EVENT_NAME}" ;;
+            "")    echo "::error::dry_run received an empty value, which usually means a caller expression evaluated to nothing; pass auto, true or false"; exit 1 ;;
             auto)
               if [ "${EVENT_NAME}" = push ] && [ "${REF_TYPE}" = tag ]; then dry=false; else dry=true; fi
               why="input=auto, event=${EVENT_NAME}" ;;
@@ -248,6 +250,7 @@ jobs:
   # The index's preconditions, before anything is pushed (see the header): a known channel, and for any
   # channel but none, a token that is present and contains no whitespace. Presence and shape only.
   index-preflight:
+    needs: [mode]
     runs-on: ubuntu-latest
     permissions: {}
     steps:
@@ -292,6 +295,7 @@ jobs:
   # ImagePullBackOffs on every install, several layers from the cause (oasgen-provider#62).
   # Nested rather than inlined so the check has ONE definition shared with the PR-time caller.
   verify-images:
+    needs: [mode]
     uses: krateo-platformops/.github/.github/workflows/chart-images.yaml@88eaff13555233606da5ff3ff3bfed8f534436ce # main 2026-11-18
     permissions:
       contents: read
@@ -303,6 +307,7 @@ jobs:
 
   # The repository's own preflight, strictly before anything is pushed (see the header).
   release-preflight:
+    needs: [mode]
     uses: krateo-blueprints/charts/.github/workflows/release-preflight.yaml@dfd2fde56249748002d2ce46613279c3ea2ff5b5 # 1.14.1
     permissions:
       contents: read
