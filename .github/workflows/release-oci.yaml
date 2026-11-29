@@ -105,11 +105,27 @@
 # dry_run: everything runs (image gate, preflight, discovery, stamping, packaging, the
 # CompositionDefinition check, the stamp check, the registry guard) and nothing is pushed. The
 # registry login still happens, because dependency builds read through it; the push loop is never
-# reached. Both modes upload the packages as the workflow artifact
-# `release-oci-charts`, so a rehearsal proves what it built (a green run alone does not: a run that
-# skipped its body looks the same). The input defaults to false so a tag push publishes as it always
-# did; a caller makes its manual run safe by giving its own workflow_dispatch input `dry_run` a
-# default of true and passing `dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}`.
+# reached. Both modes upload the packages as the workflow artifact `release-oci-charts`, so a
+# rehearsal proves what it built (a green run alone does not: a run that skipped its body looks the
+# same).
+#
+# The mode is resolved ONCE, by the `mode` job, and every other place reads that result. `dry_run` is
+# `auto` (the default), `true` or `false`; an explicit value always wins:
+#   • auto  → by event: a push of a tag publishes; every other event (workflow_dispatch, a branch push,
+#             a pull request, a schedule) is a dry run. A manual run is therefore a rehearsal unless the
+#             caller asks to publish, and a caller no longer wires `github.event_name == 'workflow_dispatch'
+#             && inputs.dry_run` itself.
+#   • true  → dry run, on any event (including a tag push).
+#   • false → publish, on any event (a manual publish is `dry_run: false`, deliberately).
+# Any other value, an empty one included, fails the run before anything is built or pushed. The input is a string because a
+# boolean cannot tell "not passed" from "passed false". GitHub passes a boolean literal or expression
+# (`dry_run: true`, `${{ false }}`, `${{ cond && inputs.x }}`) to a string input as "true"/"false",
+# so every caller written for the old boolean input resolves exactly as before. An empty value is refused,
+# not read as false or auto: it means a caller expression evaluated to nothing (the recipe with no `dry_run`
+# input of its own gives ""), and reading it as false would publish from a manual run while reading it as
+# auto would hide the broken caller. The resolved mode is written to the job summary
+# as `mode: dry-run|publish (reason: input=<value>, event=<event>)` and returned as the workflow
+# output `mode`.
 #
 # index_channel (REQUIRED, 2.0.0): blueprints, pages, operators, or none. A chart left out of the
 # krateo-blueprints index must be a statement someone wrote (`none`), not an omitted input: an optional
@@ -129,14 +145,27 @@
 # release, and the publisher is idempotent for the repository that owns a version (it re-stores the same
 # bytes, and an already-indexed version changes nothing). It refuses only another repository's version.
 #
+# Migrating to 3.0.0 (dry_run is `auto | true | false`; an empty value is refused):
+#   `auto` publishes only on a push of a tag. Every other trigger rehearses, so a caller that releases from
+#   anything else must say so:
+#     • a caller that only releases on a tag push (trigger: push of tags): nothing to do;
+#     • a caller with a workflow_dispatch that should publish from a manual run: pass `dry_run: false`;
+#     • a caller whose own logic decides to release on a branch push or a dispatch (a resolve job gating
+#       the call): pass `dry_run: ${{ needs.resolve.outputs.release == 'true' && 'false' || 'true' }}`
+#       (it yields the strings false/true; measured on a real run), or simply `dry_run: 'false'` when the
+#       calling job is already gated;
+#     • a caller that passed the old recipe `${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}`
+#       with its own boolean input defaulting to true: unchanged, and can drop it. Passing the recipe without
+#       declaring that input (with a default) hands this workflow an empty string, which is now refused.
+#
 # Migrating to 2.0.0 from a repository's own release (repository standard R5):
 #   1. grep the repository for the old workflow's FILENAME first (e.g. release-tag.yaml): a script or a check
 #      that reads it (a path, a pin read out of it) stops gating the moment it is deleted while every check
 #      stays green. Retire or re-point each one on purpose, in the same change;
 #   2. call this workflow with index_channel (and charts_publish_token: secrets.CHARTS_PUBLISH_TOKEN for any
 #      channel but none) and oci_repo set explicitly (a krateo-blueprints repository:
-#      oci://ghcr.io/krateo-blueprints/charts), and give the caller's workflow_dispatch a dry_run input
-#      defaulting to true;
+#      oci://ghcr.io/krateo-blueprints/charts). Leave dry_run out: a manual run is a rehearsal by
+#      default (see dry_run above), and a caller that wants one to publish passes `dry_run: false`;
 #   3. drop the repository's own release-preflight job, which this workflow now runs itself.
 # From 1.x: add index_channel, the only breaking change.
 #
@@ -169,9 +198,9 @@ on:
         type: string
         default: "."
       dry_run:
-        description: "Run every check and build every package, push nothing (see the header). Default false: a tag push publishes."
-        type: boolean
-        default: false
+        description: "auto (default), true or false. auto: a push of a tag publishes, any other event is a dry run (nothing is pushed). true: dry run on any event. false: publish on any event. See the header."
+        type: string
+        default: "auto"
       index_channel:
         description: "The krateo-blueprints index channel these charts are published to: blueprints, pages, operators, or none (deliberately not indexed). Required (see the header)."
         type: string
@@ -180,6 +209,11 @@ on:
         description: "Directory holding hack/release-preflight, relative to the repository root (PUBLISHING.md rule 12)."
         type: string
         default: "."
+
+    outputs:
+      mode:
+        description: "dry-run or publish: the resolved mode (see the header)."
+        value: ${{ jobs.mode.outputs.mode }}
 
     secrets:
       charts_publish_token:
@@ -191,9 +225,45 @@ permissions:
   packages: write
 
 jobs:
+  # The one place the mode is decided (see the header). Everything that behaves differently in a dry run
+  # reads this job's output, never `inputs.dry_run`, so no step can disagree with the summary.
+  mode:
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      mode: ${{ steps.resolve.outputs.mode }}
+      dry_run: ${{ steps.resolve.outputs.dry_run }}
+    steps:
+      - name: Resolve the mode
+        id: resolve
+        env:
+          DRY_RUN_INPUT: ${{ inputs.dry_run }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          # BEGIN resolve mode (.github/scripts/release_oci_mode_test.py runs it)
+          set -euo pipefail
+          case "${DRY_RUN_INPUT}" in
+            true)  dry=true;  why="input=true, event=${EVENT_NAME}" ;;
+            false) dry=false; why="input=false, event=${EVENT_NAME}" ;;
+            "")    echo "::error::dry_run received an empty value: usually a caller passes the documented expression without declaring its own dry_run input (with a default). Pass auto, true or false."; exit 1 ;;
+            auto)
+              if [ "${EVENT_NAME}" = push ] && [ "${REF_TYPE}" = tag ]; then dry=false; else dry=true; fi
+              why="input=auto, event=${EVENT_NAME}" ;;
+            *) echo "::error::dry_run '${DRY_RUN_INPUT}' is not auto, true or false. Nothing is built or pushed."; exit 1 ;;
+          esac
+          if [ "${dry}" = true ]; then mode=dry-run; else mode=publish; fi
+          line="mode: ${mode} (reason: ${why})"
+          echo "${line}"
+          echo "${line}" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          echo "mode=${mode}" >> "${GITHUB_OUTPUT:-/dev/null}"
+          echo "dry_run=${dry}" >> "${GITHUB_OUTPUT:-/dev/null}"
+          # END resolve mode
+
   # The index's preconditions, before anything is pushed (see the header): a known channel, and for any
   # channel but none, a token that is present and contains no whitespace. Presence and shape only.
   index-preflight:
+    needs: [mode]
     runs-on: ubuntu-latest
     permissions: {}
     steps:
@@ -238,6 +308,7 @@ jobs:
   # ImagePullBackOffs on every install, several layers from the cause (oasgen-provider#62).
   # Nested rather than inlined so the check has ONE definition shared with the PR-time caller.
   verify-images:
+    needs: [mode]
     uses: krateo-platformops/.github/.github/workflows/chart-images.yaml@88eaff13555233606da5ff3ff3bfed8f534436ce # main 2026-11-18
     permissions:
       contents: read
@@ -249,6 +320,7 @@ jobs:
 
   # The repository's own preflight, strictly before anything is pushed (see the header).
   release-preflight:
+    needs: [mode]
     uses: krateo-blueprints/charts/.github/workflows/release-preflight.yaml@dfd2fde56249748002d2ce46613279c3ea2ff5b5 # 1.14.1
     permissions:
       contents: read
@@ -260,7 +332,7 @@ jobs:
       allow-prerelease: ${{ inputs.index_channel == 'none' }}
 
   package-and-push:
-    needs: [verify-images, release-preflight, index-preflight]
+    needs: [mode, verify-images, release-preflight, index-preflight]
     outputs:
       # Every chart of this release, as a JSON array of {name, version}: pushed by this run, or already
       # published with identical contents (see the header).
@@ -455,7 +527,7 @@ jobs:
           GIT_SHA: ${{ github.sha }}
           SRC_URL: ${{ github.server_url }}/${{ github.repository }}
           SRC_REF: ${{ github.ref_name }}
-          DRY_RUN: ${{ inputs.dry_run }}
+          DRY_RUN: ${{ needs.mode.outputs.dry_run }}
           INDEX_CHANNEL: ${{ inputs.index_channel }}
           INDEX_GATE: ${{ steps.index-gate.outputs.path }}
         run: |
@@ -766,8 +838,8 @@ jobs:
   # Pull back from GHCR exactly the release's charts (pushed by this run or already published), so the index stores
   # the registry's bytes (see the header).
   collect:
-    needs: [package-and-push]
-    if: ${{ inputs.index_channel != 'none' && !inputs.dry_run && needs.package-and-push.outputs.release_charts != '[]' }}
+    needs: [mode, package-and-push]
+    if: ${{ inputs.index_channel != 'none' && needs.mode.outputs.dry_run != 'true' && needs.package-and-push.outputs.release_charts != '[]' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
