@@ -145,6 +145,19 @@
 # release, and the publisher is idempotent for the repository that owns a version (it re-stores the same
 # bytes, and an already-indexed version changes nothing). It refuses only another repository's version.
 #
+# Migrating to 3.0.0 (dry_run is `auto | true | false`; an empty value is refused):
+#   `auto` publishes only on a push of a tag. Every other trigger rehearses, so a caller that releases from
+#   anything else must say so:
+#     • a caller that only releases on a tag push (trigger: push of tags): nothing to do;
+#     • a caller with a workflow_dispatch that should publish from a manual run: pass `dry_run: false`;
+#     • a caller whose own logic decides to release on a branch push or a dispatch (a resolve job gating
+#       the call): pass `dry_run: ${{ needs.resolve.outputs.release == 'true' && 'false' || 'true' }}`
+#       (it yields the strings false/true; measured on a real run), or simply `dry_run: 'false'` when the
+#       calling job is already gated;
+#     • a caller that passed the old recipe `${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}`
+#       with its own boolean input defaulting to true: unchanged, and can drop it. Passing the recipe without
+#       declaring that input (with a default) hands this workflow an empty string, which is now refused.
+#
 # Migrating to 2.0.0 from a repository's own release (repository standard R5):
 #   1. grep the repository for the old workflow's FILENAME first (e.g. release-tag.yaml): a script or a check
 #      that reads it (a path, a pin read out of it) stops gating the moment it is deleted while every check
