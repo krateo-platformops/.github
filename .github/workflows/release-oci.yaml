@@ -233,7 +233,7 @@ jobs:
           case "${DRY_RUN_INPUT}" in
             true)  dry=true;  why="input=true, event=${EVENT_NAME}" ;;
             false) dry=false; why="input=false, event=${EVENT_NAME}" ;;
-            "")    echo "::error::dry_run received an empty value, which usually means a caller expression evaluated to nothing; pass auto, true or false"; exit 1 ;;
+            "")    echo "::error::dry_run received an empty value: usually a caller passes the documented expression without declaring its own dry_run input (with a default). Pass auto, true or false."; exit 1 ;;
             auto)
               if [ "${EVENT_NAME}" = push ] && [ "${REF_TYPE}" = tag ]; then dry=false; else dry=true; fi
               why="input=auto, event=${EVENT_NAME}" ;;

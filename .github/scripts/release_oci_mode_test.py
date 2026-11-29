@@ -63,7 +63,7 @@ for bogus in ["True", "yes", "1", " true", "auto "]:
     rc, out, _ = resolve(bogus, "push", "tag")
     check(f"input={bogus!r} is refused and sets no output", rc != 0 and out == [])
 
-MSG = "dry_run received an empty value, which usually means a caller expression evaluated to nothing; pass auto, true or false"
+MSG = "dry_run received an empty value: usually a caller passes the documented expression without declaring its own dry_run input (with a default). Pass auto, true or false."
 for ev, rt in [("workflow_dispatch", "branch"), ("push", "tag"), ("pull_request", "branch")]:
     d = tempfile.mkdtemp()
     out = os.path.join(d, "o"); open(out, "w").close()
