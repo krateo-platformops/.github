@@ -68,6 +68,9 @@ jobs:
       - name: the packages were built, and the run says it was a dry run
         env:
           MODE: ${{ needs.rehearsal.outputs.mode }}
+          RESOLVED: ${{ needs.rehearsal.outputs.resolved_sha }}
+          RUN_SHA: ${{ github.sha }}
+          RUN_REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           ls -l proof
@@ -76,3 +79,10 @@ jobs:
           tar -xzOf proof/release-oci-mode-fixture-0.0.0-modetest.tgz release-oci-mode-fixture/Chart.yaml | grep -x 'version: 0.0.0-modetest'
           [ "${MODE}" = dry-run ] || { echo "::error::mode is '${MODE}', want dry-run"; exit 1; }
           echo "ok: artifact holds the stamped package, mode ${MODE}"
+          # `ref` empty is today's behaviour in every job: the commit the run is on, and the branch it is on.
+          [ "${RESOLVED}" = "${RUN_SHA}" ] || { echo "::error::resolved_sha is '${RESOLVED}', want ${RUN_SHA}"; exit 1; }
+          pkg=proof/release-oci-mode-fixture-0.0.0-modetest.tgz
+          tar -xzOf "${pkg}" release-oci-mode-fixture/Chart.yaml | grep -x "  org.opencontainers.image.revision: ${RUN_SHA}"
+          tar -xzOf "${pkg}" release-oci-mode-fixture/Chart.yaml | grep -x "  org.opencontainers.image.ref.name: ${RUN_REF_NAME}"
+          tar -xzOf "${pkg}" release-oci-mode-fixture/templates/configmap.yaml | grep -x '  k: current'
+          echo "ok: no ref packaged this commit (${RUN_SHA}): resolved_sha, revision and content agree"

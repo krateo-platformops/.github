@@ -3,4 +3,4 @@ kind: ConfigMap
 metadata:
   name: release-oci-mode-fixture
 data:
-  k: v
+  k: current
