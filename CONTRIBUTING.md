@@ -75,7 +75,11 @@ that same commit, so what callers tested is what is released.
 `release-notes.yaml` is a **top-level job of the caller**, never nested inside `release-oci`: a called
 workflow's permissions are capped at its caller's, and `release-oci` is `contents: read`. Copy this
 into the caller's tag workflow (`.github/workflows/release-tag.yaml`) and keep the pins on one
-release of this repository:
+release of this repository.
+
+This snippet is **not exercised by CI**: a change to this file triggers no workflow (the checks are
+path-filtered to `.github/**`), and no test parses snippets. It was validated only by parsing it and
+checking its `with:` keys against the pinned workflows' declared inputs.
 
 ```yaml
 name: release-tag
@@ -92,19 +96,25 @@ jobs:
       packages: write
     with:
       index_channel: none # required: blueprints, pages, operators, or none
+      # dry_run: auto (default) ...
     # for any channel but none, also pass the publish token by name:
     # secrets:
     #   charts_publish_token: ${{ secrets.CHARTS_PUBLISH_TOKEN }}
 
   release-notes:
     needs: [release-oci] # notes describe a release whose artifacts exist
+    # Do not create the GitHub release body anywhere else in this workflow: release-notes owns it.
     uses: krateo-platformops/.github/.github/workflows/release-notes.yaml@ce0789323d6a51a9928d574b420a0e57385c1498 # 2.3.2
     permissions:
       contents: write # the release body
       id-token: write # claude-code-action's App auth; the reusable cannot grant itself this
     with:
       tag: ${{ github.ref_name }}
-    secrets: inherit # only inside krateo-platformops; see the next rule
+    # `secrets: inherit` ONLY for callers inside krateo-platformops. In any other org it passes nothing
+    # across and the job skips with a green tick: name the secrets instead, e.g.
+    #   secrets:
+    #     CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+    secrets: inherit
 ```
 
 - **Outside `krateo-platformops`, replace `secrets: inherit`** with the named form in "Passing secrets"

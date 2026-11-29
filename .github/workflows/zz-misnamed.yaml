@@ -1,0 +1,10 @@
+name: zz-misnamed
+on:
+  workflow_dispatch:
+    inputs:
+      dryrun: {type: boolean, default: true}
+jobs:
+  c:
+    uses: ./.github/workflows/zz-callee.yaml
+    with:
+      x: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}

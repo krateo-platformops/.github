@@ -1,0 +1,10 @@
+name: zz-string-nodefault
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run: {type: string}
+jobs:
+  c:
+    uses: ./.github/workflows/zz-callee.yaml
+    with:
+      x: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
