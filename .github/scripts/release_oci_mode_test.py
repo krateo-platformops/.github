@@ -44,12 +44,12 @@ git("tag", "v1.2.3", OLD, cwd=REPO)
 TREE = git("rev-parse", "HEAD^{tree}", cwd=REPO)  # a real object that is not a commit
 
 
-def resolve(inp, event, ref_type, ref=""):
+def resolve(inp, event, ref_type, ref="", channel="none"):
     d = tempfile.mkdtemp()
     out, summ = os.path.join(d, "out"), os.path.join(d, "summary")
     open(out, "w").close(); open(summ, "w").close()
     env = {"PATH": os.environ["PATH"], "DRY_RUN_INPUT": inp, "EVENT_NAME": event, "REF_TYPE": ref_type,
-           "REF_INPUT": ref, "RUN_SHA": HEAD, "RUN_REF_NAME": "dispatch-branch",
+           "REF_INPUT": ref, "INDEX_CHANNEL": channel, "RUN_SHA": HEAD, "RUN_REF_NAME": "dispatch-branch",
            "GITHUB_OUTPUT": out, "GITHUB_STEP_SUMMARY": summ}
     r = subprocess.run(["bash", "--noprofile", "--norc", "-c", BLOCK], env=env, capture_output=True, text=True, cwd=REPO)
     resolve.stdout = r.stdout
@@ -149,10 +149,25 @@ for label, ref, ev, rt, needle in [
         ("a SHA with whitespace", OLD + " ", "workflow_dispatch", "branch", "not a full 40-hex"),
         ("a nonexistent full SHA", "0" * 40, "workflow_dispatch", "branch", "is not a commit of this repository"),
         ("a full SHA of a tree, not a commit", TREE, "workflow_dispatch", "branch", "is not a commit of this repository"),
-        ("any ref on a tag push", OLD, "push", "tag", "not allowed on a tag push")]:
+        ("any ref on a tag push", OLD, "push", "tag", "ref is not allowed on a tag push: a tag release publishes the tag's own commit")]:
     rc, out, _ = resolve("auto", ev, rt, ref)
     check(f"ref = {label} is refused ({needle}) and sets no output",
           rc != 0 and out == [] and needle in resolve.stdout)
+# Each refusal alone. The tag rule is the only one that fires for tag push + channel none; the index rule
+# is the only one that fires for dispatch + an indexed channel. Each asserts its own message, not the other's.
+TAGMSG = "ref is not allowed on a tag push: a tag release publishes the tag's own commit"
+IDXMSG = "ref is allowed only with index_channel: none: an indexed release publishes a tagged commit"
+rc, out, _ = resolve("auto", "push", "tag", OLD, "none")
+check("tag push + ref + channel none: refused by the tag rule alone", rc != 0 and out == [] and TAGMSG in resolve.stdout and IDXMSG not in resolve.stdout)
+for ch in ("blueprints", "pages", "operators"):
+    rc, out, _ = resolve("auto", "workflow_dispatch", "branch", OLD, ch)
+    check(f"dispatch + ref + channel {ch}: refused by the index rule alone", rc != 0 and out == [] and IDXMSG in resolve.stdout and TAGMSG not in resolve.stdout)
+rc, out, _ = resolve("auto", "workflow_dispatch", "branch", OLD, "none")
+check("dispatch + ref + channel none: accepted", rc == 0 and f"sha={OLD}" in out)
+rc, out, _ = resolve("auto", "workflow_dispatch", "branch", "", "blueprints")
+check("dispatch + empty ref + channel blueprints: unaffected", rc == 0 and f"sha={HEAD}" in out)
+rc, out, _ = resolve("auto", "push", "tag", OLD, "blueprints")
+check("tag push + ref + indexed channel: refused (tag rule first)", rc != 0 and TAGMSG in resolve.stdout)
 rc, out, _ = resolve("auto", "push", "tag", "")
 check("an empty ref on a tag push is as before (the tag's own commit)", rc == 0 and f"sha={HEAD}" in out)
 

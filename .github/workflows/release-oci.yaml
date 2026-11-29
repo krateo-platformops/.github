@@ -130,7 +130,8 @@
 # ref (3.1.0, optional): the commit to package. Empty (the default) is the commit this run is on, github.sha,
 # exactly as before, so no existing caller changes. Otherwise it must be a FULL 40-hex lowercase commit SHA that
 # exists in the caller's repository; a branch, a tag or a short SHA is refused in `mode`, before anything is built,
-# and so is any `ref` on a tag push (a tag release publishes the tag's own commit and nothing else). Only a SHA is
+# and so is any `ref` on a tag push (a tag release publishes the tag's own commit) and any `ref` with an
+# index_channel other than none (an indexed release publishes a tagged commit; only pre-release channels name a commit). Only a SHA is
 # accepted because a name is a moving target: a caller derives its version label from its own resolution of the
 # ref, and re-resolving it here could package different bytes than the label says. The commit is resolved once, in
 # `mode`, and EVERY job that reads the repository reads that output, never `inputs.ref`: the image gate
@@ -230,7 +231,7 @@ on:
         type: string
         default: "."
       ref:
-        description: "The commit to package: a FULL 40-hex commit SHA, or empty (default) for the commit this run is on (github.sha), exactly as before. A branch, a tag or a short SHA is refused: resolve it first. Refused on a tag push. See `Pre-release channels` in the header."
+        description: "The commit to package: a FULL 40-hex commit SHA, or empty (default) for the commit this run is on (github.sha), exactly as before. A branch, a tag or a short SHA is refused: resolve it first. Refused on a tag push and unless index_channel is none. See `Pre-release channels` in the header."
         type: string
         default: ""
 
@@ -276,6 +277,7 @@ jobs:
         env:
           DRY_RUN_INPUT: ${{ inputs.dry_run }}
           REF_INPUT: ${{ inputs.ref }}
+          INDEX_CHANNEL: ${{ inputs.index_channel }}
           EVENT_NAME: ${{ github.event_name }}
           REF_TYPE: ${{ github.ref_type }}
           RUN_SHA: ${{ github.sha }}
@@ -298,8 +300,15 @@ jobs:
           # its own resolution of a moving name could package different bytes than the label says.
           sha="${RUN_SHA}"; src_ref="${RUN_REF_NAME}"
           if [ -n "${REF_INPUT}" ]; then
+            # Two refusals, NOT redundant: each catches a case the other lets through. A tag push with ref and
+            # index_channel none passes the index rule and is caught only by the tag rule; a dispatch with
+            # index_channel blueprints (or pages, operators) and ref passes the tag rule and is caught only by
+            # the index rule. Each message names the rule that fired.
             if [ "${EVENT_NAME}" = push ] && [ "${REF_TYPE}" = tag ]; then
-              echo "::error::ref is not allowed on a tag push: a tag release publishes the tag's own commit and nothing else. Nothing is built or pushed."; exit 1
+              echo "::error::ref is not allowed on a tag push: a tag release publishes the tag's own commit. Nothing is built or pushed."; exit 1
+            fi
+            if [ "${INDEX_CHANNEL}" != none ]; then
+              echo "::error::ref is allowed only with index_channel: none: an indexed release publishes a tagged commit. Nothing is built or pushed."; exit 1
             fi
             if ! [[ "${REF_INPUT}" =~ ^[0-9a-f]{40}$ ]]; then
               echo "::error::ref '${REF_INPUT}' is not a full 40-hex lowercase commit SHA. A branch, a tag or a short SHA is refused: resolve it first (git rev-parse), derive your version from that SHA, and pass the SHA. Nothing is built or pushed."; exit 1
@@ -370,7 +379,7 @@ jobs:
   # Nested rather than inlined so the check has ONE definition shared with the PR-time caller.
   verify-images:
     needs: [mode]
-    uses: krateo-platformops/.github/.github/workflows/chart-images.yaml@cd038a6b416ada077650f5f99cbefd75eb94f819 # main 2026-11-29
+    uses: krateo-platformops/.github/.github/workflows/chart-images.yaml@a95a249df18c3df4a38f99dde732ad0259f6bee2 # main 2026-11-29
     permissions:
       contents: read
       packages: read
@@ -383,7 +392,7 @@ jobs:
   # The repository's own preflight, strictly before anything is pushed (see the header).
   release-preflight:
     needs: [mode]
-    uses: krateo-blueprints/charts/.github/workflows/release-preflight.yaml@5d04d5aff202e916f0b6b8cba9718f4307a88c39 # 1.14.2
+    uses: krateo-blueprints/charts/.github/workflows/release-preflight.yaml@f7efb919f4c8fbe37b01520e37790ab4b7404e63 # 1.14.2
     permissions:
       contents: read
     with:
@@ -573,7 +582,7 @@ jobs:
       # the step below after packaging and before anything is pushed, for any index_channel but none.
       - name: Index gate
         id: index-gate
-        uses: krateo-blueprints/charts/.github/actions/index-gate@5d04d5aff202e916f0b6b8cba9718f4307a88c39 # 1.14.2
+        uses: krateo-blueprints/charts/.github/actions/index-gate@f7efb919f4c8fbe37b01520e37790ab4b7404e63 # 1.14.2
 
       - name: Discover, version, package & push every first-class chart
         id: release
@@ -942,7 +951,7 @@ jobs:
   # The org's one index publisher, pinned by commit (PUBLISHING.md rule 9): it receives the publish token.
   publish-index:
     needs: [collect]
-    uses: krateo-blueprints/charts/.github/workflows/publish-chart.yaml@5d04d5aff202e916f0b6b8cba9718f4307a88c39 # 1.14.2
+    uses: krateo-blueprints/charts/.github/workflows/publish-chart.yaml@f7efb919f4c8fbe37b01520e37790ab4b7404e63 # 1.14.2
     with:
       source_repo: ${{ github.repository }}
       git_tag: ${{ inputs.chart_version || github.ref_name }}
