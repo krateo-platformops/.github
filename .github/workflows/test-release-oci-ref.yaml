@@ -1,0 +1,83 @@
+# NOT reusable: this repo's own check that release-oci.yaml's `ref` input packages the commit it names.
+#
+# The REAL release-oci.yaml is called as a rehearsal (dry_run: true, nothing is pushed) with `ref` set to an OLDER
+# commit of this repository, 3849612 (main before `ref` existed), and over the same fixture chart that
+# test-release-oci-mode packages from the current commit. The fixture's ConfigMap reads `k: v` at 3849612 and
+# `k: current` now, so the packaged artifact's CONTENT says which commit every job read: if any job had read the
+# run's own commit instead, the package would say `current`. The OCI revision stamp (and ref.name) must be that
+# commit, and the workflow output resolved_sha must equal it.
+#
+# Refusals (a branch name, a tag name, a short SHA, a nonexistent SHA, a ref on a tag push) and the rule that
+# no job reads `inputs.ref` directly (with the mutants that prove the check can fail) are release_oci_mode_test.py's;
+# a refused call cannot run as a job here without turning this repository's CI red.
+#
+# A separate workflow from test-release-oci-mode because both call release-oci, which uploads the artifact
+# `release-oci-charts`, and one run cannot hold two artifacts of one name.
+name: test-release-oci-ref
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/release-oci.yaml"
+      - ".github/workflows/chart-images.yaml"
+      - ".github/workflows/test-release-oci-ref.yaml"
+      - ".github/scripts/testdata/release-oci-mode/**"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/release-oci.yaml"
+      - ".github/workflows/chart-images.yaml"
+      - ".github/workflows/test-release-oci-ref.yaml"
+      - ".github/scripts/testdata/release-oci-mode/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rehearsal:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/release-oci.yaml
+    with:
+      chart_root: .github/scripts/testdata/release-oci-mode/chart
+      chart_version: 0.0.0-reftest
+      app_version: 0.0.0
+      index_channel: none
+      dry_run: "true"
+      ref: 38496126303dd26edce69535580693d00f76c5ac
+
+  rehearsal-proof:
+    needs: [rehearsal]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-oci-charts
+          path: proof
+      - name: the package carries the OLDER commit's content, revision and resolved_sha
+        env:
+          MODE: ${{ needs.rehearsal.outputs.mode }}
+          RESOLVED: ${{ needs.rehearsal.outputs.resolved_sha }}
+          OLD: 38496126303dd26edce69535580693d00f76c5ac
+        run: |
+          set -euo pipefail
+          ls -l proof
+          pkg=proof/release-oci-mode-fixture-0.0.0-reftest.tgz
+          [ "$(find proof -name '*.tgz' | wc -l)" = 1 ] && [ -f "${pkg}" ]
+          [ "${MODE}" = dry-run ] || { echo "::error::mode is '${MODE}', want dry-run"; exit 1; }
+          # This run's own tree says `current`; the older commit's says `v`. The package must say `v`.
+          grep -x '  k: current' .github/scripts/testdata/release-oci-mode/chart/templates/configmap.yaml
+          tar -xzOf "${pkg}" release-oci-mode-fixture/templates/configmap.yaml | grep -x '  k: v'
+          ! tar -xzOf "${pkg}" release-oci-mode-fixture/templates/configmap.yaml | grep -q 'current'
+          [ "${RESOLVED}" = "${OLD}" ] || { echo "::error::resolved_sha is '${RESOLVED}', want ${OLD}"; exit 1; }
+          [ "${RESOLVED}" != "${GITHUB_SHA}" ]
+          tar -xzOf "${pkg}" release-oci-mode-fixture/Chart.yaml | grep -x "  org.opencontainers.image.revision: ${OLD}"
+          tar -xzOf "${pkg}" release-oci-mode-fixture/Chart.yaml | grep -x "  org.opencontainers.image.ref.name: ${OLD}"
+          echo "ok: packaged ${OLD} (content k: v), not this run's ${GITHUB_SHA}"

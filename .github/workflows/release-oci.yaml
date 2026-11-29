@@ -109,7 +109,7 @@
 # rehearsal proves what it built (a green run alone does not: a run that skipped its body looks the
 # same).
 #
-# The mode is resolved ONCE, by the `mode` job, and every other place reads that result. `dry_run` is
+# The mode AND the commit are resolved ONCE, by the `mode` job, and every other place reads that result. `dry_run` is
 # `auto` (the default), `true` or `false`; an explicit value always wins:
 #   • auto  → by event: a push of a tag publishes; every other event (workflow_dispatch, a branch push,
 #             a pull request, a schedule) is a dry run. A manual run is therefore a rehearsal unless the
@@ -124,8 +124,28 @@
 # not read as false or auto: it means a caller expression evaluated to nothing (the recipe with no `dry_run`
 # input of its own gives ""), and reading it as false would publish from a manual run while reading it as
 # auto would hide the broken caller. The resolved mode is written to the job summary
-# as `mode: dry-run|publish (reason: input=<value>, event=<event>)` and returned as the workflow
+# as `mode: dry-run|publish (reason: input=<value>, event=<event>) commit: <sha>` and returned as the workflow
 # output `mode`.
+#
+# ref (3.1.0, optional): the commit to package. Empty (the default) is the commit this run is on, github.sha,
+# exactly as before, so no existing caller changes. Otherwise it must be a FULL 40-hex lowercase commit SHA that
+# exists in the caller's repository; a branch, a tag or a short SHA is refused in `mode`, before anything is built,
+# and so is any `ref` on a tag push (a tag release publishes the tag's own commit and nothing else). Only a SHA is
+# accepted because a name is a moving target: a caller derives its version label from its own resolution of the
+# ref, and re-resolving it here could package different bytes than the label says. The commit is resolved once, in
+# `mode`, and EVERY job that reads the repository reads that output, never `inputs.ref`: the image gate
+# (chart-images.yaml `ref`), the repository's own preflight (release-preflight.yaml `ref`), the package-and-push
+# checkout, and the provenance stamp (`org.opencontainers.image.revision` is that commit, and so is `ref.name`,
+# instead of the branch the run happened to be on, which the bytes did not come from). It is returned as the
+# workflow output `resolved_sha`; a caller asserts it equals the SHA it stamped its version from before it
+# attaches or announces anything.
+#
+# Pre-release channels. A channel that publishes a build of a chosen commit (a dispatch that takes a commit and
+# produces `X.Y.Z-dev.g<sha7>`) calls this workflow with: `index_channel: none` (the index refuses a
+# pre-release, rule 13, and this sets `allow-prerelease` for the preflight exactly then); an explicit
+# `chart_version` (a pre-release is never a tag); an explicit `dry_run` (the dispatch is a rehearsal by default;
+# `false` publishes); and `ref: <full SHA>`, the commit the version was derived from. Without `ref` a dispatch
+# would package the head of the branch it ran on while stamping a version derived from the requested commit.
 #
 # index_channel (REQUIRED, 2.0.0): blueprints, pages, operators, or none. A chart left out of the
 # krateo-blueprints index must be a statement someone wrote (`none`), not an omitted input: an optional
@@ -209,11 +229,18 @@ on:
         description: "Directory holding hack/release-preflight, relative to the repository root (PUBLISHING.md rule 12)."
         type: string
         default: "."
+      ref:
+        description: "The commit to package: a FULL 40-hex commit SHA, or empty (default) for the commit this run is on (github.sha), exactly as before. A branch, a tag or a short SHA is refused: resolve it first. Refused on a tag push. See `Pre-release channels` in the header."
+        type: string
+        default: ""
 
     outputs:
       mode:
         description: "dry-run or publish: the resolved mode (see the header)."
         value: ${{ jobs.mode.outputs.mode }}
+      resolved_sha:
+        description: "The commit every job read and the packages were built from: `ref` when set, else github.sha. A caller asserts it equals the commit it stamped its version from before it attaches or announces anything."
+        value: ${{ jobs.mode.outputs.sha }}
 
     secrets:
       charts_publish_token:
@@ -225,21 +252,34 @@ permissions:
   packages: write
 
 jobs:
-  # The one place the mode is decided (see the header). Everything that behaves differently in a dry run
-  # reads this job's output, never `inputs.dry_run`, so no step can disagree with the summary.
+  # The one place the mode AND the commit are decided (see the header). Everything that behaves differently
+  # in a dry run reads this job's output, never `inputs.dry_run`, and every job that reads the repository
+  # reads `sha`, never `inputs.ref`, so no step can disagree with the summary or with another job.
   mode:
     runs-on: ubuntu-latest
-    permissions: {}
+    permissions:
+      contents: read # the checkout that proves a `ref` exists in the caller's repository
     outputs:
       mode: ${{ steps.resolve.outputs.mode }}
       dry_run: ${{ steps.resolve.outputs.dry_run }}
+      sha: ${{ steps.resolve.outputs.sha }}
+      src_ref: ${{ steps.resolve.outputs.src_ref }}
     steps:
-      - name: Resolve the mode
+      - name: Check out the caller (history, to verify a ref)
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve the mode and the commit
         id: resolve
         env:
           DRY_RUN_INPUT: ${{ inputs.dry_run }}
+          REF_INPUT: ${{ inputs.ref }}
           EVENT_NAME: ${{ github.event_name }}
           REF_TYPE: ${{ github.ref_type }}
+          RUN_SHA: ${{ github.sha }}
+          RUN_REF_NAME: ${{ github.ref_name }}
         run: |
           # BEGIN resolve mode (.github/scripts/release_oci_mode_test.py runs it)
           set -euo pipefail
@@ -253,11 +293,32 @@ jobs:
             *) echo "::error::dry_run '${DRY_RUN_INPUT}' is not auto, true or false. Nothing is built or pushed."; exit 1 ;;
           esac
           if [ "${dry}" = true ]; then mode=dry-run; else mode=publish; fi
-          line="mode: ${mode} (reason: ${why})"
+          # The commit, resolved once. Empty `ref` is the commit this run is on. Otherwise only a full SHA: a
+          # branch or tag name would be resolved again here, and a caller that derived its version label from
+          # its own resolution of a moving name could package different bytes than the label says.
+          sha="${RUN_SHA}"; src_ref="${RUN_REF_NAME}"
+          if [ -n "${REF_INPUT}" ]; then
+            if [ "${EVENT_NAME}" = push ] && [ "${REF_TYPE}" = tag ]; then
+              echo "::error::ref is not allowed on a tag push: a tag release publishes the tag's own commit and nothing else. Nothing is built or pushed."; exit 1
+            fi
+            if ! [[ "${REF_INPUT}" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::ref '${REF_INPUT}' is not a full 40-hex lowercase commit SHA. A branch, a tag or a short SHA is refused: resolve it first (git rev-parse), derive your version from that SHA, and pass the SHA. Nothing is built or pushed."; exit 1
+            fi
+            if ! git cat-file -e "${REF_INPUT}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --quiet origin "${REF_INPUT}" 2>/dev/null || true
+              if ! git cat-file -e "${REF_INPUT}^{commit}" 2>/dev/null; then
+                echo "::error::ref ${REF_INPUT} is not a commit of this repository. Nothing is built or pushed."; exit 1
+              fi
+            fi
+            sha="${REF_INPUT}"; src_ref="${REF_INPUT}"
+          fi
+          line="mode: ${mode} (reason: ${why}) commit: ${sha}"
           echo "${line}"
           echo "${line}" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
           echo "mode=${mode}" >> "${GITHUB_OUTPUT:-/dev/null}"
           echo "dry_run=${dry}" >> "${GITHUB_OUTPUT:-/dev/null}"
+          echo "sha=${sha}" >> "${GITHUB_OUTPUT:-/dev/null}"
+          echo "src_ref=${src_ref}" >> "${GITHUB_OUTPUT:-/dev/null}"
           # END resolve mode
 
   # The index's preconditions, before anything is pushed (see the header): a known channel, and for any
@@ -309,7 +370,7 @@ jobs:
   # Nested rather than inlined so the check has ONE definition shared with the PR-time caller.
   verify-images:
     needs: [mode]
-    uses: krateo-platformops/.github/.github/workflows/chart-images.yaml@88eaff13555233606da5ff3ff3bfed8f534436ce # main 2026-11-18
+    uses: krateo-platformops/.github/.github/workflows/chart-images.yaml@cd038a6b416ada077650f5f99cbefd75eb94f819 # main 2026-11-29
     permissions:
       contents: read
       packages: read
@@ -317,16 +378,18 @@ jobs:
       chart_version: ${{ inputs.chart_version }}
       app_version: ${{ inputs.app_version }}
       chart_root: ${{ inputs.chart_root }}
+      ref: ${{ needs.mode.outputs.sha }}
 
   # The repository's own preflight, strictly before anything is pushed (see the header).
   release-preflight:
     needs: [mode]
-    uses: krateo-blueprints/charts/.github/workflows/release-preflight.yaml@dfd2fde56249748002d2ce46613279c3ea2ff5b5 # 1.14.1
+    uses: krateo-blueprints/charts/.github/workflows/release-preflight.yaml@5d04d5aff202e916f0b6b8cba9718f4307a88c39 # 1.14.2
     permissions:
       contents: read
     with:
       version: ${{ inputs.chart_version || github.ref_name }}
       working-directory: ${{ inputs.preflight_working_directory }}
+      ref: ${{ needs.mode.outputs.sha }}
       # A pre-release only for a chart that is never indexed: the index refuses one (PUBLISHING.md rule 13),
       # and the index gate below refuses it for any other channel before anything is pushed.
       allow-prerelease: ${{ inputs.index_channel == 'none' }}
@@ -365,6 +428,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           fetch-depth: 0 # the tag-on-main guard needs history, not a shallow tip
+          ref: ${{ needs.mode.outputs.sha }} # the commit `mode` resolved: every job reads this one
 
       # A release tag must point at a commit contained in main. A tag cut from a side branch
       # publishes artefacts built from code that was never reviewed or merged, and it does so under a
@@ -509,7 +573,7 @@ jobs:
       # the step below after packaging and before anything is pushed, for any index_channel but none.
       - name: Index gate
         id: index-gate
-        uses: krateo-blueprints/charts/.github/actions/index-gate@dfd2fde56249748002d2ce46613279c3ea2ff5b5 # 1.14.1
+        uses: krateo-blueprints/charts/.github/actions/index-gate@5d04d5aff202e916f0b6b8cba9718f4307a88c39 # 1.14.2
 
       - name: Discover, version, package & push every first-class chart
         id: release
@@ -524,9 +588,9 @@ jobs:
           CHART_VERSION: ${{ steps.ver.outputs.chart_version }}
           APP_VERSION: ${{ steps.ver.outputs.app_version }}
           CHART_ROOT: ${{ inputs.chart_root }}
-          GIT_SHA: ${{ github.sha }}
+          GIT_SHA: ${{ needs.mode.outputs.sha }}
           SRC_URL: ${{ github.server_url }}/${{ github.repository }}
-          SRC_REF: ${{ github.ref_name }}
+          SRC_REF: ${{ needs.mode.outputs.src_ref }}
           DRY_RUN: ${{ needs.mode.outputs.dry_run }}
           INDEX_CHANNEL: ${{ inputs.index_channel }}
           INDEX_GATE: ${{ steps.index-gate.outputs.path }}
@@ -878,7 +942,7 @@ jobs:
   # The org's one index publisher, pinned by commit (PUBLISHING.md rule 9): it receives the publish token.
   publish-index:
     needs: [collect]
-    uses: krateo-blueprints/charts/.github/workflows/publish-chart.yaml@dfd2fde56249748002d2ce46613279c3ea2ff5b5 # 1.14.1
+    uses: krateo-blueprints/charts/.github/workflows/publish-chart.yaml@5d04d5aff202e916f0b6b8cba9718f4307a88c39 # 1.14.2
     with:
       source_repo: ${{ github.repository }}
       git_tag: ${{ inputs.chart_version || github.ref_name }}
