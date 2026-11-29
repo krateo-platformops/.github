@@ -70,6 +70,58 @@ A caller pins `@<commit> # X.Y.Z`, or `@<commit> # main YYYY-MM-DD` with **the c
 the tag exists (krateo-blueprints/charts pinned-uses accepts only those two forms); the tag then goes on
 that same commit, so what callers tested is what is released.
 
+### Wiring release notes next to release-oci
+
+`release-notes.yaml` is a **top-level job of the caller**, never nested inside `release-oci`: a called
+workflow's permissions are capped at its caller's, and `release-oci` is `contents: read`. Copy this
+into the caller's tag workflow (`.github/workflows/release-tag.yaml`) and keep the pins on one
+release of this repository:
+
+```yaml
+name: release-tag
+
+on:
+  push:
+    tags: ["[0-9]+.[0-9]+.[0-9]+"]
+
+jobs:
+  release-oci:
+    uses: krateo-platformops/.github/.github/workflows/release-oci.yaml@ce0789323d6a51a9928d574b420a0e57385c1498 # 2.3.2
+    permissions:
+      contents: read
+      packages: write
+    with:
+      index_channel: none # required: blueprints, pages, operators, or none
+    # for any channel but none, also pass the publish token by name:
+    # secrets:
+    #   charts_publish_token: ${{ secrets.CHARTS_PUBLISH_TOKEN }}
+
+  release-notes:
+    needs: [release-oci] # notes describe a release whose artifacts exist
+    uses: krateo-platformops/.github/.github/workflows/release-notes.yaml@ce0789323d6a51a9928d574b420a0e57385c1498 # 2.3.2
+    permissions:
+      contents: write # the release body
+      id-token: write # claude-code-action's App auth; the reusable cannot grant itself this
+    with:
+      tag: ${{ github.ref_name }}
+    secrets: inherit # only inside krateo-platformops; see the next rule
+```
+
+- **Outside `krateo-platformops`, replace `secrets: inherit`** with the named form in "Passing secrets"
+  above. Inherit passes nothing across an organisation, and the job then skips with a green tick.
+- **Let `release-notes` create the GitHub release.** Whichever workflow creates the release first
+  wins: a release that exists without the `<!-- krateo-release-notes -->` marker is left untouched
+  and no notes are generated, and a concurrent create fails with "tag_name already exists" (#48, #56).
+  So the caller's own steps must not create the release body; a step that attaches assets runs after
+  `release-notes` (add it to its `needs:`) and uploads to the existing release, or treats "already
+  exists" as success.
+- With no `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` reaching the workflow, the job warns and
+  skips; its message cannot tell "not set in the org" from "not passed by the caller" (#57).
+- `workflow_dispatch` (input `tag`) can be added to regenerate notes by hand; see
+  `workflow-templates/release-notes.yml` for a notes-only caller.
+- Pins follow the rule above: `@<commit> # X.Y.Z`. Take the commit of the release you adopt; the
+  example uses 2.3.2.
+
 ## Documentation
 
 `krateo-platformops` and `krateo-agentiko` repositories follow the **Krateo Documentation
