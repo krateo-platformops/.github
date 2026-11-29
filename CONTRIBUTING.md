@@ -90,13 +90,13 @@ on:
 
 jobs:
   release-oci:
-    uses: krateo-platformops/.github/.github/workflows/release-oci.yaml@ce0789323d6a51a9928d574b420a0e57385c1498 # 2.3.2
+    uses: krateo-platformops/.github/.github/workflows/release-oci.yaml@31035dde1b693ee7aaa8a49a3e79627775b5656e # 3.0.0
     permissions:
       contents: read
       packages: write
     with:
       index_channel: none # required: blueprints, pages, operators, or none
-      # dry_run: auto (default) ...
+      # dry_run: auto (default): a tag push publishes, any other event rehearses; pass 'false' only if this workflow decides releases outside a tag push. Never an empty value.
     # for any channel but none, also pass the publish token by name:
     # secrets:
     #   charts_publish_token: ${{ secrets.CHARTS_PUBLISH_TOKEN }}
@@ -104,7 +104,7 @@ jobs:
   release-notes:
     needs: [release-oci] # notes describe a release whose artifacts exist
     # Do not create the GitHub release body anywhere else in this workflow: release-notes owns it.
-    uses: krateo-platformops/.github/.github/workflows/release-notes.yaml@ce0789323d6a51a9928d574b420a0e57385c1498 # 2.3.2
+    uses: krateo-platformops/.github/.github/workflows/release-notes.yaml@31035dde1b693ee7aaa8a49a3e79627775b5656e # 3.0.0
     permissions:
       contents: write # the release body
       id-token: write # claude-code-action's App auth; the reusable cannot grant itself this
@@ -130,7 +130,7 @@ jobs:
 - `workflow_dispatch` (input `tag`) can be added to regenerate notes by hand; see
   `workflow-templates/release-notes.yml` for a notes-only caller.
 - Pins follow the rule above: `@<commit> # X.Y.Z`. Take the commit of the release you adopt; the
-  example uses 2.3.2.
+  example uses 3.0.0.
 
 ## Documentation
 
