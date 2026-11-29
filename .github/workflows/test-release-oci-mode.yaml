@@ -1,0 +1,78 @@
+# NOT reusable: this repo's own check that release-oci.yaml is default-safe.
+#
+#  1. unit: the mode is resolved in one place, over every input x event, and every call shape in use
+#     keeps its mode (.github/scripts/release_oci_mode_test.py runs the resolve step as written).
+#  2. rehearsal: the REAL release-oci.yaml is called with `dry_run` omitted from a pull request or a manual
+#     run, which `auto` makes a dry run, over a fixture chart that is never published. Proof is the
+#     artifact: the packages were built and uploaded, and the workflow reports mode dry-run. (The push
+#     itself is not reachable from here on purpose: that a publish reaches the push step, and a dry run
+#     does not, is test-chart-version-guard's workflows_test.sh, against a throwaway registry.)
+name: test-release-oci-mode
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/release-oci.yaml"
+      - ".github/workflows/test-release-oci-mode.yaml"
+      - ".github/scripts/release_oci_mode_test.py"
+      - ".github/scripts/testdata/release-oci-mode/**"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/release-oci.yaml"
+      - ".github/workflows/test-release-oci-mode.yaml"
+      - ".github/scripts/release_oci_mode_test.py"
+      - ".github/scripts/testdata/release-oci-mode/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: the mode is resolved once, default-safe, and legacy call shapes keep theirs
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install --quiet "pyyaml==6.0.2"
+          PYTHONDONTWRITEBYTECODE=1 /tmp/venv/bin/python -I .github/scripts/release_oci_mode_test.py .
+
+  # dry_run is deliberately NOT passed: this is the default a caller gets. Every event this workflow runs on
+  # (pull_request, push to main, workflow_dispatch) is not a tag push, so `auto` must rehearse.
+  rehearsal:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/release-oci.yaml
+    with:
+      chart_root: .github/scripts/testdata/release-oci-mode/chart
+      chart_version: 0.0.0-modetest
+      app_version: 0.0.0
+      index_channel: none
+
+  rehearsal-proof:
+    needs: [rehearsal]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-oci-charts
+          path: proof
+      - name: the packages were built, and the run says it was a dry run
+        env:
+          MODE: ${{ needs.rehearsal.outputs.mode }}
+        run: |
+          set -euo pipefail
+          ls -l proof
+          [ "$(find proof -name '*.tgz' | wc -l)" = 1 ]
+          [ -f proof/release-oci-mode-fixture-0.0.0-modetest.tgz ]
+          tar -xzOf proof/release-oci-mode-fixture-0.0.0-modetest.tgz release-oci-mode-fixture/Chart.yaml | grep -x 'version: 0.0.0-modetest'
+          [ "${MODE}" = dry-run ] || { echo "::error::mode is '${MODE}', want dry-run"; exit 1; }
+          echo "ok: artifact holds the stamped package, mode ${MODE}"

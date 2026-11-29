@@ -107,7 +107,7 @@ checks += [
     ("package-and-push outputs the release's charts", "release_charts" in jobs["package-and-push"].get("outputs", {})),
     ("collect runs after package-and-push", "package-and-push" in (collect.get("needs") if isinstance(collect.get("needs"), list) else [collect.get("needs")])),
     ("collect runs only for a channel, outside a dry run, and when the release has charts",
-     "inputs.index_channel != 'none'" in cif and "!inputs.dry_run" in cif and "outputs.release_charts != '[]'" in cif),
+     "inputs.index_channel != 'none'" in cif and "needs.mode.outputs.dry_run != 'true'" in cif and "outputs.release_charts != '[]'" in cif),
     ("publish-index runs after collect and calls charts' publish-chart",
      publish.get("needs") in (["collect"], "collect") and str(publish.get("uses", "")).startswith("krateo-blueprints/charts/.github/workflows/publish-chart.yaml@")),
     ("publish-index indexes collect's artifact, with the publish token",
