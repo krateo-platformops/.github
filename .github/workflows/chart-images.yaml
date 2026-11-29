@@ -13,6 +13,9 @@
 # 2.13.0 — and it never covers the other half anywhere: the component simply not being published yet at
 # the version being released. Existence is the check that holds in both shapes.
 #
+# `ref` (default empty = the caller's own commit) is the commit read: a caller that packages a commit other
+# than the one it ran on passes it, so the check reads what ships.
+#
 # Version resolution mirrors release-oci.yaml exactly, so what is checked is what would ship.
 name: chart-images
 
@@ -31,6 +34,10 @@ on:
         description: "Directory to search for Chart.yaml files."
         type: string
         default: "."
+      ref:
+        description: "The commit whose charts are checked: a full SHA, or empty for the caller's own commit (github.sha), exactly as before. release-oci passes the commit it packages, so the images checked are those of the charts that ship."
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -44,6 +51,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0 # APP_VERSION may be resolved from tags
+          ref: ${{ inputs.ref }} # empty: the checkout action's default, the caller's commit
 
       - name: Install Helm
         uses: azure/setup-helm@v4

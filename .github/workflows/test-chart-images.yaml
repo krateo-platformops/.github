@@ -39,3 +39,32 @@ jobs:
           python3 -m venv /tmp/venv
           /tmp/venv/bin/pip install --quiet "pyyaml==6.0.2"
           PYTHONDONTWRITEBYTECODE=1 /tmp/venv/bin/python -I .github/scripts/chart_images_test.py .
+
+  # Real calls through `uses:`: the wiring of `ref`. An older main commit is checked out by SHA (it must be
+  # fetchable through the reusable workflow's own checkout), and the caller's own commit given explicitly is
+  # the same as none. The fixture renders one object and references no image, so no registry is needed.
+  call-no-ref:
+    permissions: {contents: read, packages: read}
+    uses: ./.github/workflows/chart-images.yaml
+    with:
+      chart_version: 1.2.3
+      app_version: 4.5.6
+      chart_root: .github/scripts/testdata/chart-images/one-object
+
+  call-ref-older-commit:
+    permissions: {contents: read, packages: read}
+    uses: ./.github/workflows/chart-images.yaml
+    with:
+      chart_version: 1.2.3
+      app_version: 4.5.6
+      chart_root: .github/scripts/testdata/chart-images/one-object
+      ref: 31035dde1b693ee7aaa8a49a3e79627775b5656e
+
+  call-ref-own-commit:
+    permissions: {contents: read, packages: read}
+    uses: ./.github/workflows/chart-images.yaml
+    with:
+      chart_version: 1.2.3
+      app_version: 4.5.6
+      chart_root: .github/scripts/testdata/chart-images/one-object
+      ref: ${{ github.sha }}
