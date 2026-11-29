@@ -34,6 +34,15 @@ run = [s["run"] for s in steps if s.get("name") == STEP]
 if len(run) != 1:
     print(f"VOID: expected one step named {STEP!r} in chart-images.yaml, found {len(run)}")
     sys.exit(2)
+# `ref`: an optional string input, empty by default (the caller's own commit), and the one checkout reads it.
+_wf = yaml.safe_load(open(WF))
+_ref = _wf[True]["workflow_call"]["inputs"].get("ref", {})
+_co = [s for s in steps if str(s.get("uses", "")).startswith("actions/checkout@")]
+if _ref.get("type") != "string" or _ref.get("default") != "" or len(_co) != 1 \
+        or _co[0].get("with", {}).get("ref") != "${{ inputs.ref }}":
+    print("FAIL ref input: want a string input defaulting to empty, read by the one checkout")
+    sys.exit(1)
+print("ok   ref input: string, default empty, read by the one checkout")
 tmp = tempfile.mkdtemp()
 script = os.path.join(tmp, "step.sh")
 open(script, "w").write(run[0])
