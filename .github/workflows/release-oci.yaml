@@ -178,6 +178,18 @@
 #     • a caller that passed the old recipe `${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}`
 #       with its own boolean input defaulting to true: unchanged, and can drop it. Passing the recipe without
 #       declaring that input (with a default) hands this workflow an empty string, which is now refused.
+#   The two triggers that are easy to miss are `release:` and `schedule:`. `auto` resolves to a real publish for exactly
+#   one combination, event `push` AND ref type `tag`; every other event rehearses, and that includes a `release:`
+#   event even though its ref type is also `tag` (the event is `release`, not `push`) and every `schedule:` run
+#   (it runs on the default branch). A caller that publishes from either one must pass `dry_run: false`, or it stops
+#   publishing on the day it moves to 3.0.0 or later. The symptom is SILENT, which is why it is written down:
+#   the run is green, no step fails and nothing is annotated; the only evidence is `mode: dry-run (reason: ...)` in
+#   the job summary and the `mode` output, so a caller that does not read them will find out from a missing chart.
+#   The behaviour is intended and the test matrix asserts the (release, tag) case; only these notes were silent.
+#   Who this touches, measured 2026-11-30 across krateo-platformops, krateo-blueprints and krateo-agentiko (every
+#   workflow file on the default branch of every non-archived repository): no caller. No workflow that calls this
+#   file has `release:` or `schedule:` among its triggers, so these lines are here for completeness, not because a
+#   publish was lost. Re-check before relying on that: a caller added later is not covered by a date.
 #
 # Migrating to 2.0.0 from a repository's own release (repository standard R5):
 #   1. grep the repository for the old workflow's FILENAME first (e.g. release-tag.yaml): a script or a check
@@ -842,6 +854,14 @@ jobs:
           fi
 
           # A dry run stops here: every check has run, nothing is pushed.
+          #
+          # Read the `:-false` default as a decision, not a formality: a MISSING or empty DRY_RUN is not "true", so it
+          # falls through to the push below, i.e. it PUBLISHES. That is safe only because DRY_RUN is set from
+          # needs.mode.outputs.dry_run and this job lists `mode` in its `needs:`: `mode` refuses an empty or unknown
+          # dry_run before anything is built, so this step is never reached with the value unset. Remove `mode` from
+          # `needs:` and the env would resolve to an empty string here with no error, no warning and a green run, and
+          # the failure direction flips silently from "refuses to run" to "pushes". Do not drop that dependency, and do
+          # not change the default without reading this.
           if [ "${DRY_RUN:-false}" = "true" ]; then
             echo "::notice::dry run: nothing pushed. Would push: $(for d in "${charts[@]}"; do [ -z "${skip_of[${d}]:-}" ] && printf '%s ' "$(basename "${tgz_of[${d}]}")"; done)| already published, identical: ${#skip_of[@]}"
             exit 0
