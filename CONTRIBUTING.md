@@ -34,6 +34,13 @@ Two things about that repository are load-bearing:
     inside any file with `on: workflow_call`, because a float there moves under every caller that
     pinned the reusable.
 
+    The date is the day the float was **recorded** in that file, not the day the ref began to float
+    and not the day the decision was taken. A recorded float exists so a deliberate decision stays
+    auditable and can be re-reviewed ("decided then, is it still true?"), and the recording date is
+    what that review counts from. The ref's technical start is recoverable from git history; the
+    recording date is not. The checker's notice, `floats since <date>`, refers to this record, not to
+    the ref's history, so the two do not conflict.
+
   The starter workflow `workflow-templates/release-notes.yml` is a recorded float of the third kind:
   a SHA pinned into a template is stale the moment it is committed and nobody bumps a template, so a
   repository scaffolded from it starts with a recorded float and moves to a pin when it adopts one.
