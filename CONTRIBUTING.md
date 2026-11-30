@@ -34,6 +34,10 @@ Two things about that repository are load-bearing:
     inside any file with `on: workflow_call`, because a float there moves under every caller that
     pinned the reusable.
 
+  The starter workflow `workflow-templates/release-notes.yml` is a recorded float of the third kind:
+  a SHA pinned into a template is stale the moment it is committed and nobody bumps a template, so a
+  repository scaffolded from it starts with a recorded float and moves to a pin when it adopts one.
+
   **The cost of pinning is real.** A pinned caller does not receive a shared fix by itself, so a fix
   that matters to every repository needs a pin bump in each. The owner of a release announces it; the
   bump is the caller's. Why the default is a pin, and what to prove before announcing a release safe
