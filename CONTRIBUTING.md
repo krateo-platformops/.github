@@ -18,8 +18,32 @@ Two things about that repository are load-bearing:
 
 - **It must stay public.** That is the only reason repositories in the other two organisations can
   call it. Making it private breaks CI in two organisations at once.
-- **Shims pin `@main`.** An edit to a shared workflow reaches every repository on its next run,
-  with no staging. Treat a change there as a change to the whole estate.
+- **A shim calls a shared workflow at a pinned commit.** A change here is still a change to the
+  whole estate, but it reaches a caller only when that caller moves its pin; a caller that floats
+  receives every merge on its next run, with no staging. The accepted forms are the ones
+  `krateo-blueprints/charts` pinned-uses checks, and there are three:
+  - `@<40-hex commit> # X.Y.Z` — the tag that commit carries. This is the default and the preferred
+    form: Dependabot can advance it. Resolve an annotated tag with `^{}` when pinning: `refs/tags/X.Y.Z`
+    is the tag object, not the commit.
+  - `@<40-hex commit> # main YYYY-MM-DD` — the commit's own date. It exists for a publisher with no
+    tags and is **transitional for this repository**, which has been tagged since 1.0.0 (2026-11-18):
+    it still passes, with a notice, and `# X.Y.Z` is preferred.
+  - `@main # floating: YYYY-MM-DD <reason>` — a **recorded float**, the exception. It needs a real date
+    and a reason, and it is accepted only for org-owned workflows. It is refused for the publisher
+    (`krateo-blueprints/charts` `publish-chart.yaml`, which receives an org-wide write token) and
+    inside any file with `on: workflow_call`, because a float there moves under every caller that
+    pinned the reusable.
+
+  **The cost of pinning is real.** A pinned caller does not receive a shared fix by itself, so a fix
+  that matters to every repository needs a pin bump in each. The owner of a release announces it; the
+  bump is the caller's. Why the default is a pin, and what to prove before announcing a release safe
+  to pin, is under "Changing a shared workflow".
+
+  *History.* Until 2026-11-30 this bullet said "Shims pin `@main`", and the section below said to pin
+  a commit. Both were published, and a caller could follow either. On 2026-11-22 a float turned out
+  to be costly (see below). The float itself was never banned, and the
+  decision that org-owned workflows may float where a repository chooses (2026-11-07, reaffirmed
+  2026-11-18) stands. What the incident showed is the cost of a float that nothing records.
 
 ## Passing secrets to a shared workflow
 
@@ -66,9 +90,9 @@ things about that are invisible from here:
   change as safe to pin, prove it with a caller run**: a `dry_run` dispatch from a branch of a real
   caller pinned to the candidate commit (alert-provider run 45083740900 is the template).
 
-A caller pins `@<commit> # X.Y.Z`, or `@<commit> # main YYYY-MM-DD` with **the commit's own date** before
-the tag exists (krateo-blueprints/charts pinned-uses accepts only those two forms); the tag then goes on
-that same commit, so what callers tested is what is released.
+A caller pins `@<commit> # X.Y.Z`; the forms pinned-uses accepts, including the dated form and the
+recorded float, are listed under "CI is shared, not copied". Put the tag on the commit callers tested,
+so what callers tested is what is released.
 
 ### Wiring release notes next to release-oci
 
