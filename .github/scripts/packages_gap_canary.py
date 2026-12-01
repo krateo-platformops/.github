@@ -31,8 +31,10 @@ import urllib.error
 import urllib.request
 
 ORG = "krateo-platformops"
-CHART = "krateo-oas-gitops"   # PRIVATE chart; names are slash-containing, helm path is charts/<name>
-CHART_VERSION = "0.1.2"
+# The registry arm needs a chart that is PRIVATE: if the subject can pull it, the gap has closed.
+# It is DISCOVERED at run time, never pinned. A pinned private chart is one repository recut away
+# from being public, and a public chart makes the App succeed, which this script would read as
+# "GAP CLOSED" -- a confident, wrong, reassuring answer. Discovery cannot rot that way.
 LIST_PATH = "/orgs/%s/packages?package_type=container&per_page=1" % ORG
 REPOS_PATH = "/orgs/%s/repos?per_page=1" % ORG
 
@@ -118,6 +120,30 @@ def self_test():
     return 1 if bad else 0
 
 
+def rest_json(token, path):
+    """-> (status or None, parsed body or None). Same request shape as rest(), but returns the BODY.
+
+    rest() deliberately returns only a COUNT, because the arms must not branch on content. Discovery
+    does need the items, so it gets its own accessor rather than widening rest()'s contract.
+    """
+    if not token:
+        return None, None
+    req = urllib.request.Request("https://api.github.com" + path, headers={
+        "Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "packages-gap-canary"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            code, body = r.status, r.read()
+    except urllib.error.HTTPError as e:
+        code, body = e.code, b""
+    except Exception:
+        return None, None
+    try:
+        return code, (json.loads(body) if body else None)
+    except ValueError:
+        return code, None
+
+
 def rest(token, path):
     """-> (status or None, items or None, request id). Never raises, never prints the token."""
     if not token:
@@ -139,7 +165,35 @@ def rest(token, path):
     return code, (len(j) if isinstance(j, list) else None), rid
 
 
-def helm_pull(token):
+def discover_private_chart(token):
+    """-> (name, version, why) for a PRIVATE container package that has at least one tagged version.
+
+    Pinning a chart here is what we are avoiding: the control must be private, and any single named
+    chart can be made public by a recut without this file changing. Returning (None, None, reason)
+    makes the arm VOID, which is the honest answer when no private chart can be found.
+    """
+    if not token:
+        return None, None, "no credential to discover with"
+    code, pkgs = rest_json(token, "/orgs/%s/packages?package_type=container&per_page=100" % ORG)
+    if code != 200 or not isinstance(pkgs, list):
+        return None, None, "package listing HTTP %s" % code
+    private = [p for p in pkgs if p.get("visibility") == "private" and p.get("name", "").startswith("charts/")]
+    if not private:
+        return None, None, "no PRIVATE charts/* package in %s" % ORG
+    for p in sorted(private, key=lambda x: x["name"]):
+        short = p["name"].split("/", 1)[1]
+        vcode, vers = rest_json(token, "/orgs/%s/packages/container/%s/versions?per_page=20"
+                                % (ORG, p["name"].replace("/", "%2F")))
+        if vcode != 200 or not isinstance(vers, list):
+            continue
+        for v in vers:
+            tags = ((v.get("metadata") or {}).get("container") or {}).get("tags") or []
+            if tags:
+                return short, tags[0], "discovered private chart %s@%s" % (short, tags[0])
+    return None, None, "no PRIVATE chart with a tagged version"
+
+
+def helm_pull(token, chart, version):
     """-> content | refused | unreachable. FAIL is 'refused' only when the output names an authorization failure."""
     if not token:
         return "unreachable", "no credential"
@@ -158,7 +212,7 @@ def helm_pull(token):
         rc, msg = run(["helm", "registry", "login", "ghcr.io", "-u", "x-access-token", "--password-stdin"], token)
         if rc != 0:
             return "unreachable", "login: " + msg.replace("\n", " ")[:300]
-        rc, msg = run(["helm", "pull", "oci://ghcr.io/%s/charts/%s" % (ORG, CHART), "--version", CHART_VERSION,
+        rc, msg = run(["helm", "pull", "oci://ghcr.io/%s/charts/%s" % (ORG, chart), "--version", version,
                        "-d", os.path.join(d, "out")])
         return classify_pull(rc, msg), msg.replace("\n", " ")[:300]
     except Exception as e:
@@ -193,8 +247,14 @@ def main():
     log("REST     control(PAT) HTTP %s %s | subject(App) HTTP %s %s | App token sanity (/repos) HTTP %s -> %s"
         % (ca, ctl, sa, sub, sc, rest_state))
     # Registry arm
-    rc_, rm = helm_pull(pat)
-    rs_, rsm = helm_pull(app)
+    chart, version, why = discover_private_chart(pat)
+    log("REGISTRY control chart: %s" % why)
+    if not chart:
+        rc_, rm = "unreachable", why
+        rs_, rsm = "unreachable", "not probed: no control chart"
+    else:
+        rc_, rm = helm_pull(pat, chart, version)
+        rs_, rsm = helm_pull(app, chart, version)
     reg_state = arm_state(rc_, rs_)
     log("REGISTRY control(PAT) %s | subject(App) %s -> %s" % (rc_, rs_, reg_state))
     log("  control detail: %s" % rm)
@@ -203,7 +263,7 @@ def main():
     log("VERDICT: %s" % verdict)
     if verdict == "VOID":
         log("VOID: the question was NOT asked. This is not 'gap still open'. Fix the instrument (credential, chart "
-            "%s@%s, rate limit) before trusting any later green." % (CHART, CHART_VERSION))
+            "%s@%s, rate limit) before trusting any later green." % (chart or "<none discovered>", version or "-"))
     with open(a.verdict_file, "w") as f:
         f.write(verdict + "\n")
     if a.detail_file:
