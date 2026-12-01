@@ -1,7 +1,7 @@
 # NOT reusable: this repo's own check that release-oci.yaml resolves every chart it published ANONYMOUSLY,
 # after the push, and proves its own probe before it believes it
 # (.github/scripts/release_oci_anonymous_test.py: the workflow's `anonymous resolution check` block run as
-# written against a stubbed registry, over the four states ghcr.io distinguishes anonymously, plus the
+# written against a stubbed registry, over the four states ghcr.io distinguishes anonymously, crossed with the repository's visibility (a visibility-match check, including the private-repo-public-package leak and an undeterminable visibility as exit 2), plus the
 # dry-run gate, eight mutants in both directions — including the control loosened and the control deleted —
 # and the structural place of the step).
 name: test-release-oci-anonymous

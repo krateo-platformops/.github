@@ -154,7 +154,8 @@
 # and core-provider pull WITHOUT credentials, so anonymous resolution tests what they will actually experience:
 # a chart that resolves for a logged-in maintainer but 404s anonymously is still broken in production." It
 # applies the idea to PINNED references on a SCHEDULE; nothing applied it to a chart a release JUST PUBLISHED.
-# So, after the push and in publish mode only, `Resolve every published chart ANONYMOUSLY`:
+# So, after the push and in publish mode only, `Resolve every published chart ANONYMOUSLY` (whose verdict depends on the
+# repository's visibility; see the match rule below):
 #
 #   • sends NO credentials. It is not `helm show chart`: the registry's own token and manifest endpoints are
 #     asked directly, with curl, exactly as preflight-refs does, because helm collapses every failure into one
@@ -191,11 +192,38 @@
 #     unreachable (exit 1). Every failure names which of the two happened, because red alone would not say
 #     whether to fix the package or fix the check.
 #
-#   • A GHCR package is PRIVATE WHEN IT IS FIRST CREATED. So the FIRST release of a brand-new chart FAILS this
-#     step until someone makes the package public. That is deliberate, and a failure rather than a warning,
-#     for the reason preflight-refs gives: the kubelet pulls without credentials, so a private chart is
-#     genuinely unusable in production, and a red run saying "make this package public" is strictly better than
-#     a chart that is silently unreachable. The failure says that is the likely cause and what to do.
+#   • THE INVARIANT IS A MATCH, NOT "PUBLIC": the package's visibility must equal the repository's. The rule
+#     is "if a repo is private, its packages must be private". 3.4.0 and 3.4.1 shipped this check as "the
+#     package must resolve anonymously", which is only true of a PUBLIC repository: for a private one it failed
+#     every release, permanently, and it blocked the 52 private non-archived repositories across the three orgs
+#     (krateo-agentiko 31 of 31, krateo-platformops 11 of 39, krateo-blueprints 10 of 54) from adopting this
+#     path. The repository's visibility is read first (`Determine the repository's visibility`: an API read of
+#     ${{ github.repository }} with this job's token, because `github.event.repository.private` is not in the
+#     payload of every trigger; a read that fails or returns no boolean is exit 2, never a default) and the
+#     four cases are:
+#         repo PUBLIC  + package resolves anonymously → pass
+#         repo PUBLIC  + package is PRIVATE           → FAIL: the kubelet pulls without credentials, so it
+#                                                       cannot; the message names the visibility to change.
+#                                                       A GHCR package is private WHEN IT IS FIRST CREATED, so
+#                                                       this is the expected first-release failure of a new
+#                                                       chart in a public repository.
+#         repo PRIVATE + package is PRIVATE           → pass (anonymous UNAUTHORIZED: the package EXISTS and
+#                                                       is private). "Private" versus "broken" is already
+#                                                       UNAUTHORIZED versus DENIED (no package at the path),
+#                                                       so no credential is needed to tell them apart.
+#         repo PRIVATE + package is PUBLIC            → FAIL: a LEAK, a private repository publishing a
+#                                                       publicly readable chart. Before the match check this
+#                                                       passed silently.
+#
+#   • WHAT A PASS DOES NOT PROVE. It verifies that the chart's VISIBILITY matches its repository's, as an
+#     unauthenticated client sees it. It does NOT establish:
+#       1. that the release will DEPLOY: a helm chart can be public and still reference a private OCI image
+#          that needs an `imagePullSecret` (or equivalent) on the target;
+#       2. that any OTHER IDENTITY can pull the chart: only what an anonymous client sees is read;
+#       3. for a private repository, anything about a consumer's access: "correctly private" is a statement
+#          about visibility. Deliberately NO credentialed re-read is made: this job's token can read a package
+#          because it is linked to this repository, which proves access for this workflow and not for a
+#          cluster's pull secret, and push.sh already reads every manifest back as the pusher.
 #
 #   • Like the appVersion check, this REPORTS; it does not PREVENT. The charts are already pushed and a
 #     published chart version is immutable, so the step can only tell you the release is unusable as published
@@ -1315,6 +1343,35 @@ jobs:
           echo "appVersion verified against ${OCI_REPO}: ${checked} compared with what this run resolved, ${skipped} skipped (no appVersion placeholder authored)"
           # END published appVersion check
 
+      # The repository's visibility, for the match check below: "if a repo is private, its packages must be
+      # private". An API read of ${{ github.repository }} rather than `github.event.repository.private`, which
+      # is not in the payload of every trigger (and a called workflow's `github` context is the caller's, so
+      # the payload is whatever the CALLER's trigger carried). One call per release; the job's own token can
+      # always read its own repository. Anything but HTTP 200 plus a boolean `private` is exit 2: defaulting
+      # to either value would reintroduce the class of bug this check exists to fix.
+      - name: Determine the repository's visibility
+        id: visibility
+        if: ${{ success() && needs.mode.outputs.dry_run != 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          # BEGIN repository visibility check (.github/scripts/release_oci_anonymous_test.py runs it, and deletes it)
+          tmp="$(mktemp -d)"
+          code="$(curl -sS -m 30 -o "${tmp}/repo.json" -w '%{http_code}' \
+            -H "Authorization: Bearer ${GH_TOKEN}" -H 'Accept: application/vnd.github+json' \
+            "${GITHUB_API_URL:-https://api.github.com}/repos/${GITHUB_REPOSITORY}" || true)"
+          code="${code:-000}"
+          priv="$(jq -r 'if (.private | type) == "boolean" then (.private | tostring) else "" end' "${tmp}/repo.json" 2>/dev/null || true)"
+          if [ "${code}" != 200 ] || { [ "${priv}" != true ] && [ "${priv}" != false ]; }; then
+            echo "::error::MEASUREMENT FAILED: could not determine whether ${GITHUB_REPOSITORY} is private (HTTP ${code}, private='${priv}'). Package visibility must MATCH repository visibility, and this run cannot say which the repository is, so it will not guess: a default would be wrong for one of the two kinds of repository. This is a defect in the measurement, not a verdict on the release."
+            exit 2
+          fi
+          echo "private=${priv}" >> "${GITHUB_OUTPUT}"
+          echo "repository ${GITHUB_REPOSITORY} private=${priv}: its packages must be $([ "${priv}" = true ] && echo private || echo public)"
+          # END repository visibility check
+
       # The third question (see "Anonymous resolution, after the push" in the header): can an UNAUTHENTICATED
       # client resolve what this run just published? push.sh's read-back is the authenticated pusher's and the
       # appVersion step above reuses this job's login on purpose, so a PRIVATE package passes both of them —
@@ -1333,6 +1390,7 @@ jobs:
         if: ${{ success() && needs.mode.outputs.dry_run != 'true' }}
         env:
           PUBLISHED: ${{ steps.release.outputs.release_charts }}
+          REPO_PRIVATE: ${{ steps.visibility.outputs.private }}
         run: |
           set -euo pipefail
           export LC_ALL=C
@@ -1342,6 +1400,13 @@ jobs:
           reg_host="${reg%%/*}"
           reg_ns="${reg#*/}"
           reg_org="${reg_ns%%/*}"
+
+          # The repository's visibility comes from the step before; absent or anything else is a broken
+          # measurement, not a default.
+          if [ "${REPO_PRIVATE:-}" != true ] && [ "${REPO_PRIVATE:-}" != false ]; then
+            echo "::error::MEASUREMENT FAILED: REPO_PRIVATE is '${REPO_PRIVATE:-}', not true or false, so this run does not know which visibility the packages must match."
+            exit 2
+          fi
 
           # A version that cannot have been published, probed against the SAME path as the chart itself, so the
           # control exercises the same host, the same namespace and the same token exchange.
@@ -1420,13 +1485,26 @@ jobs:
               continue
             fi
 
+            # THE LEAK: a private repository whose chart anyone can read. Anonymous resolution (or a public
+            # package missing only this version) means the package is PUBLIC.
+            if [ "${REPO_PRIVATE}" = true ] && { [ "${real_state}" = present ] || [ "${real_state}" = absent-version ]; }; then
+              echo "::error::LEAK: ${GITHUB_REPOSITORY} is a PRIVATE repository, but its chart ${name} ${version} is PUBLICLY READABLE: ${reg_host} gave an anonymous client a pull token for ${reg_host}/${path} (${real}). If a repo is private, its packages must be private. Change the package's visibility: GitHub -> the ${reg_org} organisation -> Packages -> the package at ${path} -> Package settings -> Change visibility -> Private. The chart's contents are already public and a published version is immutable, so treat what it contains as disclosed."
+              unreachable+=("${name} ${version} (LEAK: public package ${path} of a private repository)")
+              continue
+            fi
+
             case "${real_state}" in
               present)
                 checked=$(( checked + 1 ))
                 echo "ok: ${name} ${version} resolves WITHOUT credentials at ${reg_host}/${path}, and ${absent} does not (${ctl})"
                 ;;
               private)
-                echo "::error::${name} ${version} is published but does NOT resolve WITHOUT credentials: ${reg_host} refused an anonymous pull token for ${reg_host}/${path} with UNAUTHORIZED, which is what it answers for a package that EXISTS and is PRIVATE. A GHCR package is private WHEN IT IS FIRST CREATED, so this is the expected failure for the first release of a new chart, and that package's VISIBILITY is the one thing to change: GitHub -> the ${reg_org} organisation -> Packages -> the package at ${path} -> Package settings -> Change visibility -> Public (and give this repository access there). Then re-run this job to confirm. Until then the kubelet and core-provider that install this chart, which pull without credentials, cannot."
+                if [ "${REPO_PRIVATE}" = true ]; then
+                  checked=$(( checked + 1 ))
+                  echo "ok: ${name} ${version} is PRIVATE at ${reg_host}/${path} (UNAUTHORIZED anonymously), which is what a private repository requires. That is a statement about visibility, not about any consumer's access"
+                  continue
+                fi
+                echo "::error::${name} ${version}: this repository is PUBLIC, so its packages must be public, and this one is published but does NOT resolve WITHOUT credentials: ${reg_host} refused an anonymous pull token for ${reg_host}/${path} with UNAUTHORIZED, which is what it answers for a package that EXISTS and is PRIVATE. A GHCR package is private WHEN IT IS FIRST CREATED, so this is the expected failure for the first release of a new chart, and that package's VISIBILITY is the one thing to change: GitHub -> the ${reg_org} organisation -> Packages -> the package at ${path} -> Package settings -> Change visibility -> Public (and give this repository access there). Then re-run this job to confirm. Until then the kubelet and core-provider that install this chart, which pull without credentials, cannot."
                 unreachable+=("${name} ${version} (private package ${path})")
                 ;;
               no-package)
@@ -1451,14 +1529,14 @@ jobs:
             exit 2
           fi
           if [ "${#unreachable[@]}" -gt 0 ]; then
-            echo "::error::PUBLISHED BUT UNREACHABLE WITHOUT CREDENTIALS: ${unreachable[*]}. The absent-version control behaved correctly for every one of them, so this is the charts and not the probe. This step REPORTS that; it cannot prevent it — the charts are already pushed and a published version is immutable. Make the package public and re-run this job to confirm, or publish a corrected version. Never re-push these."
+            echo "::error::PUBLISHED BUT UNREACHABLE WITHOUT CREDENTIALS, OR WITH THE WRONG VISIBILITY: ${unreachable[*]}. The absent-version control behaved correctly for every one of them, so this is the charts and not the probe. This step REPORTS that; it cannot prevent it — the charts are already pushed and a published version is immutable. Set the package's visibility to match the repository's and re-run this job to confirm, or publish a corrected version. Never re-push these."
             exit 1
           fi
           if [ "${checked}" = 0 ]; then
             echo "::error::no published chart was listed for anonymous resolution, so this check read nothing. A release publishes at least one chart, so this is the wiring, not the charts: nothing checked is not nothing wrong."
             exit 1
           fi
-          echo "anonymous resolution verified at ${reg_host}/${reg_ns}: ${checked} chart(s) resolve WITHOUT credentials, each with an absent-version control that did not"
+          echo "anonymous resolution verified at ${reg_host}/${reg_ns}: ${checked} chart(s) have the visibility a repository with private=${REPO_PRIVATE} requires, each with an absent-version control that behaved. This proves the CHARTS resolve, not that the images they reference can be pulled."
           # END anonymous resolution check
 
       # The packages this run built, in both modes: a rehearsal's proof of what it would have pushed,

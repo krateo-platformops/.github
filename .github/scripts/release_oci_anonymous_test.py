@@ -29,6 +29,11 @@ not resolve" is NOT a control, because a wrong host, a DNS fault, a refused toke
 package all make an absent version fail. The wrong-host arm is the one that proves the control discriminates
 rather than merely exists, and the loosened-control mutant is the one it catches.
 
+The invariant is a MATCH: package visibility must equal repository visibility ("if a repo is private, its
+packages must be private"). The visibility block is read out of the workflow and run too, against a stubbed
+GitHub API, and chained into the anonymous block exactly as the steps chain. No credentialed re-read exists
+(the anonymous classifier already decides all four cases; a repo-linked token proves only its own access).
+
 Fails (exit 2) when the block, the workflow or the tools cannot be read: a setup failure must not look like
 a subject failure.
 """
@@ -78,6 +83,7 @@ def block(name):
 
 
 CHECK = block("anonymous resolution check")
+VIS = block("repository visibility check")
 # The block's executable lines only, for the checks that ask what it DOES rather than what it says.
 CODE = "\n".join(ln for ln in CHECK.split("\n") if not ln.lstrip().startswith("#"))
 
@@ -88,6 +94,8 @@ OCI_REPO=%s
 PUBLISHED=%s
 GITHUB_RUN_ID=%s
 GITHUB_RUN_ATTEMPT=1
+export GITHUB_REPOSITORY=krateo-platformops/demo GH_TOKEN=job-token
+GITHUB_OUTPUT="$(mktemp)"
 """
 
 
@@ -118,6 +126,16 @@ while [ $# -gt 0 ]; do
 done
 . "$(dirname "$0")/state"
 h="${url#https://}"; h="${h%%/*}"
+if [ "${h}" = api.github.com ]; then
+  case "${repo}" in
+    public)    printf '%s' '{"name":"demo","private":false}' >"${out}"; echo 200 ;;
+    private)   printf '%s' '{"name":"demo","private":true}' >"${out}"; echo 200 ;;
+    forbidden) printf '%s' '{"message":"Resource not accessible"}' >"${out}"; echo 403 ;;
+    nofield)   printf '%s' '{"name":"demo"}' >"${out}"; echo 200 ;;
+    stringy)   printf '%s' '{"private":"true"}' >"${out}"; echo 200 ;;
+  esac
+  exit 0
+fi
 if [ "${h}" != "${host}" ]; then
   echo "curl: (6) Could not resolve host: ${h}" >&2
   exit 6
@@ -154,10 +172,10 @@ exit 1
 """
 
 
-def stub(work, mode, present, host="ghcr.io"):
+def stub(work, mode, present, host="ghcr.io", repo="public"):
     d = os.path.join(work, "bin")
     os.makedirs(d, exist_ok=True)
-    open(os.path.join(d, "state"), "w").write("host=%s\nmode=%s\npresent='%s'\n" % (host, mode, present))
+    open(os.path.join(d, "state"), "w").write("host=%s\nmode=%s\npresent='%s'\nrepo=%s\n" % (host, mode, present, repo))
     p = os.path.join(d, "curl")
     open(p, "w").write(CURL_STUB)
     os.chmod(p, 0o755)
@@ -167,7 +185,7 @@ def stub(work, mode, present, host="ghcr.io"):
 # (label, registry mode, versions the registry holds, published charts, oci_repo, expected rc,
 #  strings the output must carry, strings it must NOT carry)
 CHARTS = '[{"name":"demo","version":"1.8.0"}]'
-ARMS = [
+_BASE_ARMS = [
     ("the chart resolves anonymously and the absent-version control does not",
      "public", "1.8.0", CHARTS, OCI, 0,
      ["ok: demo 1.8.0 resolves WITHOUT credentials at ghcr.io/krateo-platformops/charts/demo",
@@ -207,16 +225,66 @@ ARMS = [
      "public", "1.8.0 2.0.0",
      '[{"name":"demo","version":"1.8.0"},{"name":"demo-crds","version":"2.0.0"}]', OCI, 0,
      ["ok: demo 1.8.0 resolves", "ok: demo-crds 2.0.0 resolves",
-      "charts/demo-crds", "2 chart(s) resolve WITHOUT credentials"],
+      "charts/demo-crds", "2 chart(s) have the visibility a repository with private=false requires"],
      ["MEASUREMENT FAILED", "UNREACHABLE"]),
 ]
 
+# Every arm above is a PUBLIC repository. The match check adds the PRIVATE-repository cases and the
+# visibility-undeterminable ones. The arm's repo field is what the stubbed GitHub API says.
+ARMS = [c + ("public",) for c in _BASE_ARMS] + [
+    # case 3: repo PRIVATE + package PRIVATE
+    ("repo PRIVATE + package PRIVATE: the correct state, so it passes (UNAUTHORIZED anonymously)",
+     "private", "1.8.0", CHARTS, OCI, 0,
+     ["ok: demo 1.8.0 is PRIVATE at ghcr.io/krateo-platformops/charts/demo", "private=true",
+      "statement about visibility", "anonymous resolution verified"],
+     ["LEAK", "MEASUREMENT FAILED", "UNREACHABLE"], "private"),
+    # case 4: repo PRIVATE + package PUBLIC: the leak
+    ("repo PRIVATE + package PUBLIC: a LEAK, which passed silently before",
+     "public", "1.8.0", CHARTS, OCI, 1,
+     ["LEAK", "PRIVATE repository", "PUBLICLY READABLE", "Change visibility", "Private",
+      "krateo-platformops/charts/demo", "WITH THE WRONG VISIBILITY"],
+     ["MEASUREMENT FAILED", "ok: demo", "anonymous resolution verified"], "private"),
+    ("repo PRIVATE + package PUBLIC but this version absent: still a leak (the package is public)",
+     "public", "9.9.9", CHARTS, OCI, 1,
+     ["LEAK", "PUBLICLY READABLE"], ["MEASUREMENT FAILED", "anonymous resolution verified"], "private"),
+    ("repo PRIVATE + no package at the path (DENIED): private is not the same as absent, the push failed",
+     "denied", "1.8.0", CHARTS, OCI, 1,
+     ["DENIED", "NO PACKAGE", "krateo-platformops/charts/demo", "PUBLISHED BUT UNREACHABLE"],
+     ["MEASUREMENT FAILED", "ok: demo", "LEAK"], "private"),
+    # arm 5: visibility cannot be determined -> exit 2, in each way it can fail
+    ("visibility UNDETERMINABLE (API refuses, 403): exit 2, no default",
+     "public", "1.8.0", CHARTS, OCI, 2,
+     ["MEASUREMENT FAILED", "could not determine whether", "HTTP 403"],
+     ["PASSED", "ok: demo", "LEAK", "PUBLISHED BUT UNREACHABLE"], "forbidden"),
+    ("visibility UNDETERMINABLE (200 but no boolean `private`): exit 2, no default",
+     "private", "1.8.0", CHARTS, OCI, 2,
+     ["MEASUREMENT FAILED", "could not determine whether"], ["PASSED", "ok: demo", "LEAK"], "nofield"),
+    ("visibility UNDETERMINABLE (`private` is a string, not a boolean): exit 2",
+     "public", "1.8.0", CHARTS, OCI, 2,
+     ["MEASUREMENT FAILED", "could not determine whether"], ["PASSED", "ok: demo"], "stringy"),
+    # arm 6: the absent-version control is still required in BOTH visibility modes
+    ("control required, repo PRIVATE: a registry that answers every version is a broken probe, not a leak",
+     "answers_everything", "1.8.0", CHARTS, OCI, 2,
+     ["THE PROBE IS BROKEN", "the CONTROL RESOLVED", "MEASUREMENT FAILED"],
+     ["LEAK", "PUBLISHED BUT UNREACHABLE", "PASSED"], "private"),
+    ("control required, repo PRIVATE: a wrong registry host is a broken probe, not a private package",
+     "private", "1.8.0", CHARTS, "oci://ghcr.invalid/krateo-platformops/charts", 2,
+     ["THE PROBE IS BROKEN", "did not land in any state", "MEASUREMENT FAILED"],
+     ["LEAK", "PASSED", "ok: demo"], "private"),
+    ("every chart of a multi-chart release is resolved, repo PRIVATE: one public package among them is a leak",
+     "public", "1.8.0", '[{"name":"demo","version":"1.8.0"},{"name":"demo-crds","version":"2.0.0"}]', OCI, 1,
+     ["LEAK", "demo-crds"], ["MEASUREMENT FAILED", "PASSED"], "private"),
+]
 
-def arm_prog(case, check=CHECK):
-    label, mode, present, published, oci, rc, wants, absent = case
+
+def arm_prog(case, check=CHECK, vis=VIS):
+    label, mode, present, published, oci, rc, wants, absent, repo = case
     work = tempfile.mkdtemp()
-    stub(work, mode, present, host="ghcr.io")
+    stub(work, mode, present, host="ghcr.io", repo=repo)
+    # The steps chain: the visibility step writes its output, the anonymous step reads it as REPO_PRIVATE.
+    # `set -e` ends the program at the visibility step's exit 2, as Actions ends the job.
     return (PRELUDE % (shq(os.path.join(work, "bin")), shq(oci), shq(published), shq("4242"))
+            + vis + '\nREPO_PRIVATE="$(sed -n "s/^private=//p" "${GITHUB_OUTPUT}")"\nexport REPO_PRIVATE\n'
             + check + "\necho PASSED\n")
 
 
@@ -266,12 +334,12 @@ def gate_runs(expr, dry_run):
 bad = []
 
 
-def arms(check=CHECK, report=True, gate=None):
+def arms(check=CHECK, report=True, gate=None, vis=VIS):
     """Every arm's verdict. Returns the labels whose expectation does NOT hold."""
     broken = []
     for case in ARMS:
         label, want_rc, wants, absent = case[0], case[5], case[6], case[7]
-        rc, out = run(arm_prog(case, check))
+        rc, out = run(arm_prog(case, check, vis))
         ok = judge(want_rc, rc, out, wants, absent)
         if report:
             print("%s  exit %d: %s" % ("ok  " if ok else "FAIL", want_rc, label))
@@ -283,9 +351,10 @@ def arms(check=CHECK, report=True, gate=None):
     # Arm 4, the mode gate.
     if gate is None:
         gate = GATE_IF
-    label = "a DRY RUN does not run the step at all, and a publish does"
+    label = "a DRY RUN does not run the step at all (the anonymous step or the visibility step), and a publish does"
     dry, publish = gate_runs(gate, "true"), gate_runs(gate, "false")
-    ok = dry is False and publish is True
+    vdry, vpub = gate_runs(VIS_GATE, "true"), gate_runs(VIS_GATE, "false")
+    ok = dry is False and publish is True and vdry is False and vpub is True
     if report:
         print("%s  gate:   %s" % ("ok  " if ok else "FAIL", label))
         if not ok:
@@ -306,6 +375,10 @@ names = [s.get("name", "") for s in steps]
 for needed in (PUSH_STEP, APPVER_STEP, ANON_STEP):
     if needed not in names:
         measurement_failed("no %r step in package-and-push" % needed)
+VIS_STEP = "Determine the repository's visibility"
+if VIS_STEP not in names:
+    measurement_failed("no %r step in package-and-push" % VIS_STEP)
+VIS_GATE = str(steps[names.index(VIS_STEP)].get("if", ""))
 ANON = steps[names.index(ANON_STEP)]
 GATE_IF = str(ANON.get("if", ""))
 push_script = steps[names.index(PUSH_STEP)]["run"]
@@ -332,7 +405,35 @@ for literal, what in ((REAL_PROBE, "the chart's own probe"), (CTL_PROBE, "the ab
 
 LOOSE_CTL = """ctl_ok=1
   if [ "${ctl_state}" = present ]; then ctl_ok=0; fi"""
+VIS_OUT = 'echo "private=${priv}" >> "${GITHUB_OUTPUT}"'
+LEAK_START = '            if [ "${REPO_PRIVATE}" = true ] && { [ "${real_state}" = present ]'
+if VIS.count(VIS_OUT) != 1:
+    measurement_failed("the visibility block does not write its output exactly once")
+_m = re.search(r"\n[ \t]*# THE LEAK:.*?\n[ \t]*continue\n[ \t]*fi\n", CHECK, re.S)
+if not _m or LEAK_START.strip() not in _m.group(0):
+    measurement_failed("the leak case is not a single block in the anonymous resolution check")
+VIS_FAIL = re.search(r"\n[ \t]*if \[ \"\$\{code\}\" != 200 \].*?\n[ \t]*fi\n", VIS, re.S)
+if not VIS_FAIL or VIS.count(VIS_FAIL.group(0)) != 1:
+    measurement_failed("the visibility block's failure branch is not a single block")
 MUTANTS = [
+    # The four the brief asks for, aimed at the arms that must catch them.
+    ("visibility forced to always PUBLIC",
+     dict(vis=VIS.replace(VIS_OUT, 'echo "private=false" >> "${GITHUB_OUTPUT}"')),
+     "repo PRIVATE + package PRIVATE"),
+    ("visibility forced to always PRIVATE",
+     dict(vis=VIS.replace(VIS_OUT, 'echo "private=true" >> "${GITHUB_OUTPUT}"')),
+     "the chart resolves anonymously"),
+    ("the LEAK case deleted (repo PRIVATE + package PUBLIC)",
+     dict(check=CHECK.replace(_m.group(0), "\n")),
+     "repo PRIVATE + package PUBLIC: a LEAK"),
+    ("an undeterminable visibility DEFAULTS to public instead of exit 2",
+     dict(vis=VIS.replace(VIS_FAIL.group(0), '\nif [ "${code}" != 200 ]; then priv=false; fi\nif [ "${priv}" != true ] && [ "${priv}" != false ]; then priv=false; fi\n')),
+     "visibility UNDETERMINABLE (API refuses"),
+    # Same shape, other default.
+    ("an undeterminable visibility DEFAULTS to private instead of exit 2",
+     dict(vis=VIS.replace(VIS_FAIL.group(0), '\nif [ "${code}" != 200 ]; then priv=true; fi\nif [ "${priv}" != true ] && [ "${priv}" != false ]; then priv=true; fi\n')),
+     "visibility UNDETERMINABLE (API refuses"),
+
     # The three the brief asks for, in both directions plus the control removed.
     ("the anonymous resolution forced to always SUCCEED",
      dict(check=CHECK.replace(REAL_PROBE, 'real="present manifest=200"')),
@@ -397,6 +498,15 @@ checks = [
      len(re.findall(r"::error::\$\{name\} \$\{version\}[^\n]*\$\{path\}", CHECK)) >= 2),
     ("a broken control exits 2 and a finding exits 1, so the two are distinguishable to a caller",
      "exit 2" in CHECK and "exit 1" in CHECK),
+    ("the visibility step runs BEFORE the anonymous step and is gated on the resolved mode too",
+     names.index(VIS_STEP) < names.index(ANON_STEP) and "needs.mode.outputs.dry_run != 'true'" in VIS_GATE),
+    ("the anonymous step reads the visibility step's output, not the event payload",
+     "steps.visibility.outputs.private" in str(ANON.get("env", {})) and "event.repository" not in CODE),
+    ("no credentialed re-read exists: the only step with a token besides the push is the visibility read",
+     "authenticated resolution check" not in TEXT),
+    ("the header states the three things a pass does not establish",
+     all(s in TEXT for s in ("will DEPLOY", "imagePullSecret", "OTHER IDENTITY", "visibility, not about"))
+     or all(s in TEXT for s in ("will DEPLOY", "imagePullSecret", "OTHER IDENTITY", "statement\n#          about visibility"))),
     ("the check is not inside the push step", "# BEGIN anonymous resolution check" not in push_script),
     ("the header records that it reports rather than prevents",
      "it does not PREVENT" in TEXT and "Anonymous resolution, after the push" in TEXT),
