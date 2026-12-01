@@ -54,7 +54,7 @@ exit 0
 """
 
 
-def run(vendored, files, build_rc=0, update_rc=0):
+def run(vendored, files, build_rc=0, update_rc=0, statement=None):
     """files: {relative path: content}. Returns (rc, stdout, helm calls)."""
     w = tempfile.mkdtemp()
     chart = os.path.join(w, "mychart")
@@ -66,7 +66,7 @@ def run(vendored, files, build_rc=0, update_rc=0):
     open(os.path.join(bin_, "helm"), "w").write(FAKE_HELM)
     os.chmod(os.path.join(bin_, "helm"), 0o755)
     log = os.path.join(w, "helm.log"); open(log, "w").close()
-    script = f'set -euo pipefail\nwork="$PWD"; name=mychart\n{STATEMENT}\necho STEP-CONTINUED\n'
+    script = f'set -euo pipefail\nwork="$PWD"; name=mychart\n{statement or STATEMENT}\necho STEP-CONTINUED\n'
     r = subprocess.run(["bash", "--noprofile", "--norc", "-c", script], cwd=w, capture_output=True, text=True,
                        env={"PATH": bin_ + ":" + os.environ["PATH"], "VENDORED_DEPENDENCIES": vendored,
                             "HELM_LOG": log, "HELM_BUILD_RC": str(build_rc), "HELM_UPDATE_RC": str(update_rc)})
@@ -101,9 +101,63 @@ check("b. true, dependencies declared but no Chart.lock: fails, named",
       rc == 1 and "::error::mychart: vendored_dependencies is true and Chart.yaml declares dependencies, but "
       "mychart/Chart.lock is missing" in out and calls == [])
 
-rc, out, calls = run("true", {"Chart.yaml": YAML_DEPS, "Chart.lock": "dependencies: [\n", "charts/a-1.2.3.tgz": "x"})
-check("b. true, Chart.lock yq cannot parse: fails, never reads as no dependencies",
-      rc != 0 and "STEP-CONTINUED" not in out and calls == [])
+# Malformed lock (a syntax error) and well-formed-but-wrong locks, one per shape. Each must fail with a named
+# error that names the shape, and helm is never called.
+ARCH = {"charts/a-1.2.3.tgz": "x", "charts/b-0.4.0.tgz": "x", "charts/c-9.9.9.tgz": "x"}
+WRONG = {
+    "not valid YAML (syntax error)": ("dependencies: [\n", "mychart/Chart.lock is not valid YAML"),
+    "valid YAML, not a mapping (a scalar)": ("just a string\n", "mychart/Chart.lock is valid YAML but not a mapping"),
+    "valid YAML, empty document": ("", "mychart/Chart.lock is valid YAML but not a mapping"),
+    "no dependencies key": ("digest: sha256:0\ngenerated: \"2026-12-01T00:00:00Z\"\n", "mychart/Chart.lock has no dependencies list"),
+    "dependencies is not a list": ("dependencies: none\n", "mychart/Chart.lock has no dependencies list"),
+    "empty dependencies list": ("dependencies: []\n", "mychart/Chart.lock does not match mychart/Chart.yaml: Chart.yaml declares [a,b] but Chart.lock locks []"),
+    "an entry without version": ("dependencies:\n- name: a\n  version: 1.2.3\n- name: b\n", "mychart/Chart.lock has 1 dependency entries without both name and version"),
+    "an entry without name": ("dependencies:\n- name: a\n  version: 1.2.3\n- version: 0.4.0\n", "mychart/Chart.lock has 1 dependency entries without both name and version"),
+    "an entry that is not a mapping": ("dependencies:\n- a\n- b\n", "mychart/Chart.lock has 2 dependency entries without both name and version"),
+    "dependency set differs from Chart.yaml": ("dependencies:\n- name: a\n  version: 1.2.3\n", "Chart.yaml declares [a,b] but Chart.lock locks [a]"),
+    "a different dependency than Chart.yaml's": ("dependencies:\n- name: a\n  version: 1.2.3\n- name: c\n  version: 9.9.9\n", "Chart.yaml declares [a,b] but Chart.lock locks [a,c]"),
+}
+# The pre-hardening statement (the one this PR first shipped), pasted: it read yq's status only to fail on a lock
+# yq could not parse, and treated an empty read as "no dependencies".
+OLD_TRUE = r'''if [ "${VENDORED_DEPENDENCIES}" = true ]; then
+  # BEGIN vendored check (.github/scripts/chart_images_vendored_test.py runs it as written)
+  # vendored_dependencies: no build, no update, no download. The archives the lock names must
+  # already be in the chart, or this is an error: never a warning, never an unchecked chart.
+  if [ -f "$work/$name/Chart.lock" ]; then
+    # Read first, so a lock yq cannot parse fails the step (set -e) instead of reading as "no
+    # dependencies": a process substitution would hide that exit status.
+    deps="$(yq -r '.dependencies[]? | .name + "-" + .version' "$work/$name/Chart.lock")"
+    while IFS= read -r dep; do
+      [ -n "${dep}" ] || continue
+      if [ ! -f "$work/$name/charts/${dep}.tgz" ]; then
+        echo "::error::${name}: vendored_dependencies is true but ${name}/charts/${dep}.tgz is missing (Chart.lock lists ${dep}). Vendor the archive; nothing is downloaded and an incomplete chart is not checked."
+        exit 1
+      fi
+    done <<< "${deps}"
+  elif grep -q '^dependencies:' "$work/$name/Chart.yaml"; then
+    echo "::error::${name}: vendored_dependencies is true and Chart.yaml declares dependencies, but ${name}/Chart.lock is missing, so the archives it needs cannot be named. Commit Chart.lock with the vendored archives."
+    exit 1
+  fi
+  # END vendored check
+elif grep -q '^dependencies:' "$work/$name/Chart.yaml"; then
+  helm dependency build "$work/$name" >/dev/null 2>&1 || helm dependency update "$work/$name" >/dev/null 2>&1 \
+    || echo "::warning::${name}: helm dependency build/update failed"
+fi'''
+OLD_PASSES = {"valid YAML, not a mapping (a scalar)", "valid YAML, empty document", "no dependencies key",
+              "dependencies is not a list", "empty dependencies list", "dependency set differs from Chart.yaml",
+              "a different dependency than Chart.yaml's"}
+for shape, (lock, want) in WRONG.items():
+    rc, out, calls = run("true", {"Chart.yaml": YAML_DEPS, "Chart.lock": lock, **ARCH})
+    errs = [l for l in out.splitlines() if l.startswith("::error::")]
+    check(f"b. true, Chart.lock {shape}: fails with a named error", rc == 1 and "STEP-CONTINUED" not in out
+          and len(errs) == 1 and errs[0].startswith("::error::mychart: ") and want in errs[0] and calls == [])
+    # The shapes whose old outcome is "exit 0": an empty or absent read. The entry shapes made the old statement
+    # fail anyway, by accident (an archive named `b-.tgz`), so no control claim is made for them.
+    if shape in OLD_PASSES:
+        orc, oout, _ = run("true", {"Chart.yaml": YAML_DEPS, "Chart.lock": lock, **ARCH}, statement=OLD_TRUE)
+        check(f"b. control, Chart.lock {shape}: the old yq-failed detection let it through" , orc == 0 and "STEP-CONTINUED" in oout)
+orc, oout, _ = run("true", {"Chart.yaml": YAML_DEPS, "Chart.lock": "dependencies: [\n", **ARCH}, statement=OLD_TRUE)
+check("b. control: the old detection did catch a syntax error (so the other controls differ for the shape, not the harness)", orc != 0)
 
 rc, out, calls = run("true", {"Chart.yaml": NODEPS})
 check("true, a chart with no dependencies: nothing required, nothing run", rc == 0 and calls == [])
@@ -213,7 +267,7 @@ OLD_BRANCH = """elif grep -q '^dependencies:' "$work/$name/Chart.yaml"; then
 fi"""
 check("the false branch is the pre-existing text, unchanged", OLD_BRANCH in STATEMENT)
 check("helm dependency is run nowhere else in the true branch",
-      "helm" not in STATEMENT.split("elif grep", 1)[0])
+      "helm" not in "\n".join(l for l in STATEMENT.split("elif grep", 1)[0].splitlines() if not l.lstrip().startswith(("echo", "#"))))
 
 if bad:
     sys.exit(f"{len(bad)} failed: {bad}")

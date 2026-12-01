@@ -25,7 +25,9 @@
 # chart is checked before it is rendered: each dependency in its Chart.lock must have
 # `charts/<name>-<version>.tgz`, and a chart that declares `dependencies:` in Chart.yaml but has no Chart.lock is
 # refused. Any miss fails the job with `::error::<chart>: vendored_dependencies is true but <archive> is missing
-# ...`, naming the chart and the archive; a Chart.lock yq cannot parse fails too. This removes the
+# ...`, naming the chart and the archive. A Chart.lock that is not valid YAML, or is valid but wrong (not a mapping,
+# no `dependencies` list, an entry without name or version, or a dependency set that differs from Chart.yaml's) fails
+# with its own named error; yq's status is read on every call, never across a pipe. This removes the
 # warn-and-continue path for these callers: a gate that checked nothing must not read as passing. The check lives
 # in the `# BEGIN vendored check` block and is run as written by .github/scripts/chart_images_vendored_test.py.
 name: chart-images
@@ -153,9 +155,52 @@ jobs:
               # vendored_dependencies: no build, no update, no download. The archives the lock names must
               # already be in the chart, or this is an error: never a warning, never an unchecked chart.
               if [ -f "$work/$name/Chart.lock" ]; then
-                # Read first, so a lock yq cannot parse fails the step (set -e) instead of reading as "no
-                # dependencies": a process substitution would hide that exit status.
-                deps="$(yq -r '.dependencies[]? | .name + "-" + .version' "$work/$name/Chart.lock")"
+                # Every yq call is its own `if ! out="$(yq ...)"`: its exit status is read directly, never across
+                # a pipe and never hidden in a process substitution. A lock that parses but has the wrong shape
+                # is refused by name, so it cannot read as "no dependencies".
+                lock="$work/$name/Chart.lock"
+                if ! lockkind="$(yq -r 'type' "${lock}" 2>&1)"; then
+                  echo "::error::${name}: ${name}/Chart.lock is not valid YAML (${lockkind//$'\n'/ }). vendored_dependencies needs a readable lock to name the archives; regenerate it with helm dependency update and commit it."
+                  exit 1
+                fi
+                if [ "${lockkind}" != '!!map' ]; then
+                  echo "::error::${name}: ${name}/Chart.lock is valid YAML but not a mapping (it is ${lockkind}), so it lists no dependencies. Regenerate it with helm dependency update."
+                  exit 1
+                fi
+                if ! depskind="$(yq -r '.dependencies | type' "${lock}" 2>&1)"; then
+                  echo "::error::${name}: ${name}/Chart.lock could not be read (${depskind//$'\n'/ })."
+                  exit 1
+                fi
+                if [ "${depskind}" != '!!seq' ]; then
+                  echo "::error::${name}: ${name}/Chart.lock has no dependencies list (.dependencies is ${depskind}). Regenerate it with helm dependency update."
+                  exit 1
+                fi
+                if ! badentries="$(yq -r '[.dependencies[] | select((type == "!!map" | not) or ((.name // "") == "") or ((.version // "") == ""))] | length' "${lock}" 2>&1)"; then
+                  echo "::error::${name}: ${name}/Chart.lock could not be read (${badentries//$'\n'/ })."
+                  exit 1
+                fi
+                if [ "${badentries}" != 0 ]; then
+                  echo "::error::${name}: ${name}/Chart.lock has ${badentries} dependency entries without both name and version, so the archives they need cannot be named. Regenerate it with helm dependency update."
+                  exit 1
+                fi
+                if ! declared="$(yq -r '.dependencies[]? | .name' "$work/$name/Chart.yaml" 2>&1)"; then
+                  echo "::error::${name}: ${name}/Chart.yaml could not be read for its dependencies (${declared//$'\n'/ })."
+                  exit 1
+                fi
+                if ! locked="$(yq -r '.dependencies[] | .name' "${lock}" 2>&1)"; then
+                  echo "::error::${name}: ${name}/Chart.lock could not be read (${locked//$'\n'/ })."
+                  exit 1
+                fi
+                declared="$(printf '%s\n' "${declared}" | sort -u | paste -sd, -)"
+                locked="$(printf '%s\n' "${locked}" | sort -u | paste -sd, -)"
+                if [ "${declared}" != "${locked}" ]; then
+                  echo "::error::${name}: ${name}/Chart.lock does not match ${name}/Chart.yaml: Chart.yaml declares [${declared}] but Chart.lock locks [${locked}]. Regenerate the lock with helm dependency update and vendor its archives."
+                  exit 1
+                fi
+                if ! deps="$(yq -r '.dependencies[] | .name + "-" + (.version | tostring)' "${lock}" 2>&1)"; then
+                  echo "::error::${name}: ${name}/Chart.lock could not be read (${deps//$'\n'/ })."
+                  exit 1
+                fi
                 while IFS= read -r dep; do
                   [ -n "${dep}" ] || continue
                   if [ ! -f "$work/$name/charts/${dep}.tgz" ]; then
