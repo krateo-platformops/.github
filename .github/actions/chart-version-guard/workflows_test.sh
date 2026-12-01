@@ -78,8 +78,12 @@ run_step() { # $1=script $2=fixture repo; env passed through. Sets $rc, $log.
   (cd "$wd" && bash --noprofile --norc -eo pipefail "$1") >"$log" 2>&1
   rc=$?
 }
-release() { # $1=fixture repo; uses $OCI, $CV, $AV, $SHA, and $DRY (dry_run, default false)
+release() { # $1=fixture repo; uses $OCI, $CV, $AV, $SHA, $DRY (dry_run, default false), and $EVENT/$AVI
+  # EVENT and AVI are the event and the app_version INPUT the step's env carries. They default to a tag push
+  # that passed no app_version, which is what every arm below but the app-version gate's models; the step
+  # reads them unconditionally, so a harness that left them unset would die under `set -u` instead.
   DRY_RUN="${DRY:-false}" CHART_VERSION="$CV" APP_VERSION="$AV" CHART_ROOT=. OCI_REPO="$OCI" \
+    EVENT_NAME="${EVENT:-push}" APP_VERSION_INPUT="${AVI:-}" \
     CHART_VERSION_GUARD="$here/guard.sh" SHIP_CD="$here/ship-cd.sh" CHART_PUSH="$root/.github/actions/chart-push/push.sh" REGISTRY_HOST=ghcr.io REGISTRY_USERNAME="" REGISTRY_PASSWORD="" \
     GIT_SHA="$SHA" SRC_URL="https://github.com/krateo-platformops/fixture" SRC_REF="$CV" \
     run_step "$tmp/release.sh" "$1"
@@ -186,6 +190,22 @@ expect "release (placeholders): re-run of tag 1.0.0 skips" 0 "+skipped: svc-1.0.
 AV=1.0.1
 release "$src_tag"
 expect "release (placeholders): re-run with a newer APP_VERSION is refused" fail "+appVersion: 1.0.1" "+pushed nothing"
+
+# The app-version input gate. A dispatched PUBLISH of a chart that authors APP_VERSION must name the app
+# version: the default is the latest semver tag of the app repo, which on a dispatch is the version this
+# release REPLACES. That it is refused BEFORE anything is pushed is a claim only the registry can settle,
+# so it is made here and not only in release_oci_appversion_test.py.
+CV=1.0.2 AV=1.0.1 SHA=f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7
+EVENT=workflow_dispatch release "$src_tag"
+expect "release (gate): a dispatched publish with app_version at its default is refused" fail \
+  "+must pass app_version" "+Nothing is pushed" "-Pushing"
+expect "release (gate): ... and svc 1.0.2 never reached the registry" any "=$(digest svc 1.0.2)=absent"
+DRY=true EVENT=workflow_dispatch release "$src_tag"
+expect "release (gate): the same dispatch as a rehearsal is not refused" 0 \
+  "+dry run: nothing pushed" "-must pass app_version"
+EVENT=workflow_dispatch AVI=1.0.1 release "$src_tag"
+expect "release (gate): the same dispatch naming app_version publishes" 0 \
+  "+Pushing" "-must pass app_version" "+done: pushed 1"
 
 # --- release-oci: CompositionDefinitions ship inside the package ---------------------------------
 

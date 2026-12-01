@@ -125,8 +125,15 @@ def fixture(work, source_chart, packaged_chart):
     return tgz
 
 
-def helm_stub(work, published_chart):
-    """`helm show chart <ref> --version <v>` serves what the registry holds, or fails like an unreachable one."""
+def helm_stub(work, published_chart, ref=None, version=None):
+    """`helm show chart <ref> --version <v>`: the registry, as a registry behaves.
+
+    It serves the arm's published chart only when ASKED FOR THE RIGHT ONE, and otherwise fails the way a
+    registry fails on a chart it does not hold. Without that, a check that read back the wrong chart, or the
+    wrong version of the right chart, would be served the arm's answer anyway and every arm would pass.
+    `published_chart` None is a registry that cannot be reached at all. Chart.yaml goes to stdout and helm's
+    own `Pulled:`/`Digest:` lines to stderr, measured against ghcr.io on 2026-12-01.
+    """
     d = os.path.join(work, "bin")
     os.makedirs(d, exist_ok=True)
     p = os.path.join(d, "helm")
@@ -136,8 +143,14 @@ def helm_stub(work, published_chart):
     else:
         open(os.path.join(d, "published.yaml"), "w").write(published_chart)
         body = ('#!/usr/bin/env bash\n'
-                'if [ "${1:-}" = show ] && [ "${2:-}" = chart ]; then cat "$(dirname "$0")/published.yaml"; exit 0; fi\n'
-                'echo "stub helm: unexpected argv: $*" >&2\nexit 1\n')
+                'if [ "${1:-}" = show ] && [ "${2:-}" = chart ] && [ "${3:-}" = %s ] \\\n'
+                '   && [ "${4:-}" = --version ] && [ "${5:-}" = %s ]; then\n'
+                '  echo "Pulled: ${3#oci://}:${5}" >&2\n'
+                '  cat "$(dirname "$0")/published.yaml"\n'
+                '  exit 0\n'
+                'fi\n'
+                'echo "Error: ${*} : chart not found: the registry holds %s at %s" >&2\n'
+                'exit 1\n') % (shq(ref), shq(version), ref, version)
     open(p, "w").write(body)
     os.chmod(p, 0o755)
     return d
@@ -205,7 +218,7 @@ def verify_prog(case, source=SOURCE, expect=EXPECT_BLOCK, check=CHECK):
     elif src_app is None:
         pub = CHART.format(v=cv)
     tgz = fixture(work, src, pkg)
-    helm_stub(work, pub)
+    helm_stub(work, pub, ref="%s/demo" % OCI, version=cv)
     out = os.path.join(work, "gh-output")
     return prelude(work, tgz, cv, av) + "\n".join([
         source,
@@ -221,7 +234,7 @@ def gate_prog(case, source=SOURCE, gate=GATE):
     work = tempfile.mkdtemp()
     src = APPV.format(v="CHART_VERSION", a=src_app) if src_app is not None else CHART.format(v="CHART_VERSION")
     tgz = fixture(work, src, src)
-    helm_stub(work, src)
+    helm_stub(work, None)  # the gate runs before any push; it must never consult the registry
     return prelude(work, tgz, "1.8.0-rc.1", "1.7.0") + "\n".join([
         "EVENT_NAME=%s" % shq(event),
         "APP_VERSION_INPUT=%s" % shq(given),
@@ -275,8 +288,10 @@ bad += arms()
 COMPARE = 'if [ "${pub}" != "${want}" ]; then'
 SKIP = 'if [ "${source}" = none ]; then'
 UNREADABLE = 'if [ "${rc}" != 0 ]; then'
+ASKED = '--version "${version}"'
 GATE_IF = re.search(r"(?s)^if \[ \"\$\{#appimg_charts\[@\]\}\".*?; then$", GATE, re.M)
-for literal, name in ((COMPARE, "the comparison"), (SKIP, "the skip"), (UNREADABLE, "the unreadable-registry control")):
+for literal, name in ((COMPARE, "the comparison"), (SKIP, "the skip"), (UNREADABLE, "the unreadable-registry control"),
+                      (ASKED, "the version asked of the registry")):
     if CHECK.count(literal) != 1:
         measurement_failed("%s is not written exactly once in the published appVersion check: %r" % (name, literal))
 if not GATE_IF:
@@ -291,6 +306,8 @@ MUTANTS = [
     ("compared against the chart version, not the resolved app version",
      dict(check=CHECK.replace(COMPARE, 'if [ "${pub}" != "${version}" ]; then'))),
     ("the unreadable-registry control removed", dict(check=CHECK.replace(UNREADABLE, "if false; then"))),
+    ("the registry asked for the RESOLVED value as if it were the chart version",
+     dict(check=CHECK.replace(ASKED, '--version "${want}"'))),
     ("the published appVersion check deleted", dict(check="true")),
     ("the app-version input gate deleted", dict(gate="true")),
 ]
