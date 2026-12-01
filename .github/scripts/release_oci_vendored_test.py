@@ -124,6 +124,39 @@ check("c. false: archives are not checked and nothing fails", rc == 0)
 rc, out, calls = run("false", {"Chart.yaml": NODEPS})
 check("c. false, a chart without dependencies runs no helm", rc == 0 and calls == [])
 
+# The committed fixture the CI rehearsal-free arm uses: complete passes, and without its archive fails by name.
+FIX = os.path.join(ROOT, ".github", "scripts", "testdata", "release-oci-vendored", "chart")
+fixture = {}
+for dp, _, fs in os.walk(FIX):
+    for f in fs:
+        fixture[os.path.relpath(os.path.join(dp, f), FIX)] = None
+check("the fixture has Chart.yaml, Chart.lock and its archive",
+      {"Chart.yaml", "Chart.lock", "charts/vendored-dep-1.0.0.tgz"} <= set(fixture))
+
+
+def run_fixture(drop=None):
+    w = tempfile.mkdtemp()
+    chart = os.path.join(w, "mychart")
+    import shutil
+    shutil.copytree(FIX, chart)
+    if drop:
+        os.remove(os.path.join(chart, drop))
+    log = os.path.join(w, "helm.log"); open(log, "w").close()
+    bin_ = os.path.join(w, "bin"); os.mkdir(bin_)
+    open(os.path.join(bin_, "helm"), "w").write(FAKE_HELM)
+    os.chmod(os.path.join(bin_, "helm"), 0o755)
+    r = subprocess.run(["bash", "--noprofile", "--norc", "-c", f"set -euo pipefail\nd=mychart\n{STATEMENT}"], cwd=w,
+                       capture_output=True, text=True, env={"PATH": bin_ + ":" + os.environ["PATH"],
+                       "VENDORED_DEPENDENCIES": "true", "HELM_LOG": log})
+    return r.returncode, r.stdout + r.stderr, open(log).read().splitlines()
+
+
+rc, out, calls = run_fixture()
+check("a. the committed fixture, vendored: passes, helm never called", rc == 0 and calls == [])
+rc, out, calls = run_fixture("charts/vendored-dep-1.0.0.tgz")
+check("b. the committed fixture without its archive: fails naming it",
+      rc == 1 and "mychart/charts/vendored-dep-1.0.0.tgz is missing" in out and calls == [])
+
 # Structure
 import yaml
 wf = yaml.safe_load(TEXT)

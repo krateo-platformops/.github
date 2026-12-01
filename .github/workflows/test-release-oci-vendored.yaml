@@ -5,14 +5,15 @@
 #     no Chart.lock (fails with the named error, helm never called), and the default false (the old build/update/
 #     warn behaviour, unchanged). The mutant that turns the failure into a pass is caught by the same script
 #     (.github/scripts/release_oci_vendored_test.py).
-#  2. rehearsal: the REAL release-oci.yaml is called with `vendored_dependencies: true` over a fixture chart whose
-#     only dependency is committed as an archive at an unreachable repository (https://charts.invalid): a build
-#     could not have succeeded, so a green run with the dependency inside the package is the archive being used.
-#     Nothing is pushed (dry_run true).
+#     It also runs that statement over the committed fixture (complete: passes; its archive removed: fails by name).
+#  2. package: `helm package` over the committed fixture, whose only dependency is an archive at an unreachable
+#     repository (https://charts.invalid): it packages with the archive inside and without any dependency command.
 #
-# The missing-archive case cannot be a RED job here without turning this repository's CI red (a called workflow
-# cannot be made to expect its own failure); its proof is the unit arm above, which runs the same statement and
-# asserts the exit status and the message.
+# There is deliberately NO rehearsal that calls the real release-oci.yaml: it holds the concurrency group
+# `release-oci-package-and-push-<repository>`, which allows one running and one pending run, and a third
+# caller (test-release-oci-mode and test-release-oci-ref already call it) has its package-and-push cancelled.
+# The missing-archive case cannot be a RED job here without turning this repository's CI red either; its proof
+# is the unit arm, which runs the same statement and asserts the exit status and the message.
 name: test-release-oci-vendored
 
 on:
@@ -51,36 +52,21 @@ jobs:
           /tmp/venv/bin/pip install --quiet "pyyaml==6.0.2"
           PYTHONDONTWRITEBYTECODE=1 /tmp/venv/bin/python -I .github/scripts/release_oci_vendored_test.py .
 
-  rehearsal:
-    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
-    permissions:
-      contents: read
-      packages: write
-    uses: ./.github/workflows/release-oci.yaml
-    with:
-      chart_root: .github/scripts/testdata/release-oci-vendored/chart
-      chart_version: 0.0.0-vendoredtest
-      app_version: 0.0.0
-      index_channel: none
-      dry_run: "true"
-      vendored_dependencies: true
-
-  rehearsal-proof:
-    needs: [rehearsal]
+  # What `helm package` does with the committed fixture, as the packaging step would run it after the check:
+  # it packages WITHOUT any dependency build, because it never fetches, and the archive is inside the package.
+  package:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          name: release-oci-charts
-          path: proof
-      - name: the package was built and carries the vendored archive
-        env:
-          MODE: ${{ needs.rehearsal.outputs.mode }}
+          persist-credentials: false
+      - name: the fixture packages with its vendored archive and no dependency build
         run: |
           set -euo pipefail
-          ls -l proof
-          pkg=proof/release-oci-vendored-fixture-0.0.0-vendoredtest.tgz
-          [ "$(find proof -name '*.tgz' | wc -l)" = 1 ] && [ -f "${pkg}" ]
-          [ "${MODE}" = dry-run ] || { echo "::error::mode is '${MODE}', want dry-run"; exit 1; }
-          tar -tzf "${pkg}" | grep -x 'release-oci-vendored-fixture/charts/vendored-dep-1.0.0.tgz'
-          echo "ok: packaged with the committed archive, mode ${MODE}"
+          work="$(mktemp -d)"
+          cp -r .github/scripts/testdata/release-oci-vendored/chart "${work}/chart"
+          sed -i "s/CHART_VERSION/0.0.0-vendoredtest/" "${work}/chart/Chart.yaml"
+          helm package "${work}/chart" -d "${work}/dist"
+          tar -tzf "${work}/dist/release-oci-vendored-fixture-0.0.0-vendoredtest.tgz" \
+            | grep -x 'release-oci-vendored-fixture/charts/vendored-dep-1.0.0.tgz'
+          echo "ok: packaged with the committed archive; no helm dependency command was run"
