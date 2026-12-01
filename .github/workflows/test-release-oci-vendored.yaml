@@ -1,0 +1,72 @@
+# NOT reusable: this repo's own check of release-oci.yaml's `vendored_dependencies` input.
+#
+#  1. unit: the dependency statement of the packaging step is run as written (a stand-in `helm` records its calls)
+#     over: vendored with every archive present (passes, helm never called), vendored with one archive missing or
+#     no Chart.lock (fails with the named error, helm never called), and the default false (the old build/update/
+#     warn behaviour, unchanged). The mutant that turns the failure into a pass is caught by the same script
+#     (.github/scripts/release_oci_vendored_test.py).
+#     It also runs that statement over the committed fixture (complete: passes; its archive removed: fails by name).
+#  2. package: `helm package` over the committed fixture, whose only dependency is an archive at an unreachable
+#     repository (https://charts.invalid): it packages with the subchart, expanded from the archive, inside and without any dependency command.
+#
+# There is deliberately NO rehearsal that calls the real release-oci.yaml: it holds the concurrency group
+# `release-oci-package-and-push-<repository>`, which allows one running and one pending run, and a third
+# caller (test-release-oci-mode and test-release-oci-ref already call it) has its package-and-push cancelled.
+# The missing-archive case cannot be a RED job here without turning this repository's CI red either; its proof
+# is the unit arm, which runs the same statement and asserts the exit status and the message.
+name: test-release-oci-vendored
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/release-oci.yaml"
+      - ".github/workflows/chart-images.yaml"
+      - ".github/workflows/test-release-oci-vendored.yaml"
+      - ".github/scripts/release_oci_vendored_test.py"
+      - ".github/scripts/testdata/release-oci-vendored/**"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/release-oci.yaml"
+      - ".github/workflows/chart-images.yaml"
+      - ".github/workflows/test-release-oci-vendored.yaml"
+      - ".github/scripts/release_oci_vendored_test.py"
+      - ".github/scripts/testdata/release-oci-vendored/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: vendored passes with every archive, fails naming a missing one; false is unchanged
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install --quiet "pyyaml==6.0.2"
+          PYTHONDONTWRITEBYTECODE=1 /tmp/venv/bin/python -I .github/scripts/release_oci_vendored_test.py .
+
+  # What `helm package` does with the committed fixture, as the packaging step would run it after the check:
+  # it packages WITHOUT any dependency build, because it never fetches, and the archive is inside the package.
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: the fixture packages with its vendored archive and no dependency build
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          cp -r .github/scripts/testdata/release-oci-vendored/chart "${work}/chart"
+          sed -i "s/CHART_VERSION/0.0.0-vendoredtest/" "${work}/chart/Chart.yaml"
+          helm package "${work}/chart" -d "${work}/dist"
+          tar -tzf "${work}/dist/release-oci-vendored-fixture-0.0.0-vendoredtest.tgz" \
+            | grep -x 'release-oci-vendored-fixture/charts/vendored-dep/Chart.yaml'
+          echo "ok: packaged with the vendored subchart from the committed archive; no helm dependency command was run"

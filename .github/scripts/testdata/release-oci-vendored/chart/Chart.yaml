@@ -1,0 +1,10 @@
+apiVersion: v2
+name: release-oci-vendored-fixture
+description: Fixture for test-release-oci-vendored.yaml. Never published, the run that uses it is always a dry run.
+type: application
+version: CHART_VERSION
+appVersion: "0.0.0"
+dependencies:
+  - name: vendored-dep
+    version: 1.0.0
+    repository: https://charts.invalid
