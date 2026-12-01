@@ -71,13 +71,13 @@ jobs:
       # dependency is at an unreachable repository, so nothing could be fetched even if helm tried.)
       - name: real helm package refuses a declared dependency that is absent from charts/
         run: |
-          set -uo pipefail
+          set +e -u
           for variant in with-lock without-lock; do
             work="$(mktemp -d)"
             cp -r .github/scripts/testdata/release-oci-vendored/chart "${work}/chart"
             sed -i "s/CHART_VERSION/0.0.0-vendoredtest/" "${work}/chart/Chart.yaml"
             rm "${work}/chart/charts/vendored-dep-1.0.0.tgz"
-            [ "${variant}" = without-lock ] && rm "${work}/chart/Chart.lock"
+            if [ "${variant}" = without-lock ]; then rm "${work}/chart/Chart.lock"; fi
             out="$(helm package "${work}/chart" -d "${work}/dist" 2>&1)"; rc=$?
             echo "--- ${variant}: helm package exit ${rc}"; echo "${out}"
             if [ "${rc}" -eq 0 ]; then
