@@ -19,10 +19,18 @@ Arms (absent, empty and failed are three different states and must not collapse)
     4  re-run                     -> the claim step still reclaims a fallback body (new marker AND the legacy
                                      sentence) and still refuses to touch distilled notes
     5  order                      -> claim < publish < red, red last
+    announce (the sinks fire only when the run created the release, or when told to):
+    6  auto + created             -> both sinks fire            7  auto + reclaimed -> neither fires, summary says why
+    8  true + reclaimed           -> both fire                  9  false + created  -> neither fires
+    10 empty announce             -> exit 1                     11 invalid value    -> exit 1, value printed
+    12 fallback guard             -> ok=fallback announces nothing under any announce value
+    (arm names carry their own numbers below; the sinks' `if:` is read from the workflow and evaluated.)
 
-Then four mutants, each of which must make the named arms fail: generation forced to always fail (arm 1),
+Then eight mutants, each of which must make the named arms fail. The original four: generation forced to always fail (arm 1),
 forced to always succeed (arms 2 and 3), the red step deleted (arm 2), and the factual body replaced by the
-old apology (arm 2).
+old apology (arm 2). The announce four: the claim's created signal forced to always say created (arm A2),
+forced to always say reclaimed (arm A1), the new gate deleted from both sinks (arms A2 and A4), and `false`
+made to announce (arm A4).
 
 Exits 2 when the workflow, a block or a tool cannot be read: a setup failure must not look like a subject
 failure.
@@ -69,8 +77,19 @@ def step_if(marker):
     measurement_failed("no step contains the %r block" % marker)
 
 
-BLOCKS = {n: block(n) for n in ("claim", "result", "publish", "red")}
+BLOCKS = {n: block(n) for n in ("validate", "claim", "announce", "result", "publish", "red")}
 IFS = {n: step_if("# BEGIN " + n) for n in BLOCKS}
+
+
+def sink_if(name):
+    for s in STEPS:
+        if s.get("name") == name:
+            return s["if"]
+    measurement_failed("no step named %r" % name)
+
+
+# The sinks' own `if:`, read from the workflow. Their non-announce conjuncts are configuration, held true here.
+SINKS = {n: sink_if(n) for n in ("Post to Slack", "Send to the cross-org feed")}
 
 for tool in ("bash",):
     try:
@@ -101,13 +120,19 @@ def truth(expr, outputs):
         for k, v in outs.items():
             e = e.replace("steps.%s.outputs.%s" % (sid, k), repr(v))
     e = re.sub(r"steps\.\w+\.outputs\.\w+", "''", e)
+    e = re.sub(r"inputs\.\w+", "True", e)
+    e = e.replace("env.SLACK_HOOK != ''", "True").replace("env.FEED_TOKEN != ''", "True")
     e = e.replace("&&", " and ")
     return bool(eval(e, {"__builtins__": {}}, {})) if e.strip() != "true" else True
 
 
-def run_job(blocks, ifs, gen, notes, steps=("claim", "result", "publish", "red"), existing=None,
-            prev="1.2.2", log_text=None, claimed_in=None):
-    """Run the workflow's blocks in order. Returns dict: red, body, calls, outputs."""
+ALL = ("validate", "claim", "announce", "result", "publish", "red")
+
+
+def run_job(blocks, ifs, gen, notes, steps=ALL, existing=None,
+            prev="1.2.2", log_text=None, announce="auto"):
+    """Run the workflow's blocks in order. Returns dict: red, body, calls, outputs, summary, sinks."""
+    ifs_sinks = ifs.get("_sinks", SINKS)
     with tempfile.TemporaryDirectory() as work:
         os.makedirs(os.path.join(work, ".release-notes"))
         os.makedirs(os.path.join(work, "bin"))
@@ -125,32 +150,41 @@ def run_job(blocks, ifs, gen, notes, steps=("claim", "result", "publish", "red")
         open(calls, "w").close()
         outputs = {"gen": {"outcome": gen}}
         red = False
+        summary = os.path.join(work, "summary.out")
+        log = ""
         for name in steps:
             out_file = os.path.join(work, "out_" + name)
             open(out_file, "w").close()
             if name == "claim":
                 cond = True
             else:
-                cond = truth(ifs[name], {"claim": outputs.get("claim", {}), "result": outputs.get("result", {})})
+                cond = truth(ifs[name], outputs)
             if not cond:
                 continue
             env = dict(os.environ, PATH=os.path.join(work, "bin") + ":" + os.environ["PATH"], LC_ALL="C",
                        GITHUB_OUTPUT=out_file, RUNNER_TEMP=runner_temp, STUB_LOG=calls, STUB_BODY=body,
                        TAG="1.2.3", GEN=gen, PREV=prev, REPO="krateo-platformops/demo-chart",
-                       SERVER_URL="https://github.com")
+                       SERVER_URL="https://github.com", ANNOUNCE_INPUT=announce, GITHUB_STEP_SUMMARY=summary,
+                       CREATED=outputs.get("claim", {}).get("created", ""))
             env.pop("EXISTING_BODY", None)
             if existing is not None and name == "claim":
                 env["EXISTING_BODY"] = existing
             r = subprocess.run(["bash", "-c", "set -euo pipefail\n" + blocks[name]], cwd=work, env=env,
                                capture_output=True, text=True)
+            log += r.stdout + r.stderr
             if r.returncode != 0:
                 red = True
+                if name == "validate":  # GitHub skips every later step once one fails
+                    return {"red": True, "refused": True, "log": log, "outputs": outputs, "calls": [], "body": None,
+                            "summary": "", "sinks": {}}
             outputs[name] = dict(l.split("=", 1) for l in open(out_file).read().splitlines() if "=" in l)
-        return {"red": red, "outputs": outputs, "calls": open(calls).read().splitlines(),
-                "body": open(body).read() if os.path.exists(body) else None}
+        sinks = {n: truth(ifs_sinks[n], outputs) for n in SINKS}
+        return {"red": red, "refused": False, "log": log, "outputs": outputs, "calls": open(calls).read().splitlines(),
+                "body": open(body).read() if os.path.exists(body) else None,
+                "summary": open(summary).read() if os.path.exists(summary) else "", "sinks": sinks}
 
 
-def arms(blocks=BLOCKS, ifs=IFS, steps=("claim", "result", "publish", "red")):
+def arms(blocks=BLOCKS, ifs=IFS, steps=ALL):
     res = {}
     run = lambda **kw: run_job(blocks, ifs, **dict({"steps": steps}, **kw))
 
@@ -203,6 +237,33 @@ def arms(blocks=BLOCKS, ifs=IFS, steps=("claim", "result", "publish", "red")):
                                   ("hand-written", "my own words", "false")):
         r = run(gen="success", notes=NOTES, existing=existing, steps=("claim",))
         check("4 reclaim", r["outputs"]["claim"].get("claimed") == want, "%s -> claimed=%s" % (label, r["outputs"]["claim"]))
+
+    # The announce arms. "created" = no release existed; "reclaimed" = a fallback body was there.
+    both = lambda r: all(r["sinks"].values())
+    none = lambda r: not any(r["sinks"].values())
+    r = run(gen="success", notes=NOTES, announce="auto")
+    check("A1 auto+created", both(r), "both sinks must fire: %r" % r["sinks"])
+    check("A1 auto+created", "announce: yes (reason: input=auto, release was created)" in r["summary"], "summary %r" % r["summary"])
+    r = run(gen="success", notes=NOTES, existing=fb, announce="auto")
+    check("A2 auto+reclaimed", none(r), "neither sink may fire: %r" % r["sinks"])
+    check("A2 auto+reclaimed", "announce: no (reason: input=auto, release was reclaimed)" in r["summary"], "summary %r" % r["summary"])
+    check("A2 auto+reclaimed", r["body"] == "<!-- krateo-release-notes -->\n\n" + NOTES, "the body must still be repaired")
+    r = run(gen="success", notes=NOTES, existing=fb, announce="true")
+    check("A3 true+reclaimed", both(r), "both sinks must fire: %r" % r["sinks"])
+    check("A3 true+reclaimed", "announce: yes (reason: input=true)" in r["summary"], "summary %r" % r["summary"])
+    r = run(gen="success", notes=NOTES, announce="false")
+    check("A4 false+created", none(r), "neither sink may fire: %r" % r["sinks"])
+    check("A4 false+created", "announce: no (reason: input=false)" in r["summary"], "summary %r" % r["summary"])
+    r = run(gen="success", notes=NOTES, announce="")
+    check("A5 empty", r["refused"] and r["red"], "empty announce must exit 1")
+    check("A5 empty", not r["calls"], "nothing may be claimed before the refusal: %r" % r["calls"])
+    r = run(gen="success", notes=NOTES, announce="maybe")
+    check("A6 invalid", r["refused"] and "maybe" in r["log"], "invalid announce must exit 1 naming the value: %r" % r["log"])
+    for val in ("auto", "true", "false"):
+        for label, kw in (("created", {}), ("reclaimed", dict(existing=fb))):
+            r = run(gen="failure", notes=None, announce=val, **kw)
+            check("A7 fallback", r["outputs"]["result"].get("ok") == "fallback" and none(r),
+                  "announce=%s %s: a fallback run must announce nothing: %r" % (val, label, r["sinks"]))
     return res
 
 
@@ -214,7 +275,11 @@ def structure():
     for n in (claim, pub, red):
         if n not in pos:
             return [(False, "step %r is missing" % n)]
-    return [(pos[claim] < pos[pub] < pos[red], "order claim<publish<red"),
+    val, ann = "Validate announce", "Resolve announce"
+    if val not in pos or ann not in pos:
+        return [(False, "step %r or %r is missing" % (val, ann))]
+    return [(pos[val] < pos[claim] < pos[ann] < pos[pub], "order validate<claim<announce<publish"),
+            (pos[claim] < pos[pub] < pos[red], "order claim<publish<red"),
             (pos[red] == len(names) - 1, "red is the last step"),
             (STEPS[pos[red]].get("if") == "steps.result.outputs.ok == 'fallback'", "red runs on fallback only")]
 
@@ -273,11 +338,25 @@ always_fail = dict(BLOCKS, result=GATE_RE.sub("if false; then", BLOCKS["result"]
 always_ok = dict(BLOCKS, result=GATE_RE.sub("if true; then", BLOCKS["result"]))
 apology = dict(BLOCKS, result=BLOCKS["result"].replace(
     'echo "- Version: $TAG"', 'echo "Generated notes are unavailable for this release. The usage limit was hit."'))
+CREATED_RE = re.compile(r'created=(true|false)')
+if len(CREATED_RE.findall(BLOCKS["claim"])) != 2 or "say=false; why=\"input=false\"" not in BLOCKS["announce"]:
+    measurement_failed("the claim's created outputs or the announce block's false branch were not found; mutants cannot be built")
+created_true = dict(BLOCKS, claim=CREATED_RE.sub("created=true", BLOCKS["claim"]))
+created_false = dict(BLOCKS, claim=CREATED_RE.sub("created=false", BLOCKS["claim"]))
+GATE = " && steps.announce.outputs.announce == 'true'"
+if any(GATE not in v for v in SINKS.values()):
+    measurement_failed("the announce gate is not in both sinks' if:; the gate mutant cannot be built")
+nogate = {k: v.replace(GATE, "") for k, v in SINKS.items()}
+false_says = dict(BLOCKS, announce=BLOCKS["announce"].replace('say=false; why="input=false"', 'say=true; why="input=false"'))
 allgood = all([
     mutant("generation always fails", blocks=always_fail, expect=("1",)),
     mutant("generation always succeeds", blocks=always_ok, expect=("2", "3")),
-    mutant("red step deleted", steps=("claim", "result", "publish"), expect=("2",)),
+    mutant("red step deleted", steps=tuple(s for s in ALL if s != "red"), expect=("2",)),
     mutant("factual body replaced by apology", blocks=apology, expect=("2",)),
+    mutant("created always says created", blocks=created_true, expect=("A2",)),
+    mutant("created always says reclaimed", blocks=created_false, expect=("A1",)),
+    mutant("announce gate deleted", ifs=dict(IFS, _sinks=nogate), expect=("A2", "A4")),
+    mutant("false announces", blocks=false_says, expect=("A4",)),
 ])
 if not allgood:
     print("MUTANT MISSED: an arm does not discriminate")
