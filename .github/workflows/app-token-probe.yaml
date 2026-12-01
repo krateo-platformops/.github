@@ -18,6 +18,12 @@
 #                                                            grant). krateo-agentiko has no public package.
 #   4 GET /orgs/{org}/packages/container/<impossible name>   source B CONTROL: must 404. Without it a 200 on arm 3
 #                                                            cannot be told from an endpoint that answers anything.
+#
+# 2026-12 REGISTRY JOB (`registry`, below): a SIBLING JOB in this file, not a new file, so it reuses the same
+# dispatch, the same App secrets and the same never-fail contract. QUESTION: ghcr.io is a different service from the
+# REST API; can a krateo-pin-ci installation token log in to it and pull a PRIVATE chart? Arms per org: 1 helm registry
+# login with the app token; 2 pull a PRIVATE chart (THE QUESTION); 3 CONTROL, must succeed: pull a PUBLIC chart;
+# 4 CONTROL, must fail: pull the private chart at 99.99.99. Like the job above this REPORTS and ALWAYS EXITS 0.
 # Package names are slash-containing (charts/portal) and must be URL-encoded (%2F).
 name: app-token-probe
 on:
@@ -96,5 +102,78 @@ jobs:
             run_org krateo-platformops "$TOK_PLATFORMOPS" "charts%2Fportal" "charts%2Fkrateo-oas-gitops"
             run_org krateo-blueprints "$TOK_BLUEPRINTS" "charts%2Fcert-manager-issuers" "charts%2Ftrial-reaper"
             run_org krateo-agentiko "$TOK_AGENTIKO" "" "charts%2Fkagent"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          exit 0
+  registry:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mint token for krateo-platformops
+        id: app-token-platformops
+        continue-on-error: true
+        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
+        with:
+          app-id: ${{ secrets.PIN_CI_APP_ID }}
+          private-key: ${{ secrets.PIN_CI_APP_KEY }}
+          owner: krateo-platformops
+      - name: Mint token for krateo-blueprints
+        id: app-token-blueprints
+        continue-on-error: true
+        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
+        with:
+          app-id: ${{ secrets.PIN_CI_APP_ID }}
+          private-key: ${{ secrets.PIN_CI_APP_KEY }}
+          owner: krateo-blueprints
+      - name: Mint token for krateo-agentiko
+        id: app-token-agentiko
+        continue-on-error: true
+        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
+        with:
+          app-id: ${{ secrets.PIN_CI_APP_ID }}
+          private-key: ${{ secrets.PIN_CI_APP_KEY }}
+          owner: krateo-agentiko
+      - name: Registry probe (prints status + message, never fails)
+        env:
+          TOK_PLATFORMOPS: ${{ steps.app-token-platformops.outputs.token }}
+          TOK_BLUEPRINTS: ${{ steps.app-token-blueprints.outputs.token }}
+          TOK_AGENTIKO: ${{ steps.app-token-agentiko.outputs.token }}
+        run: |
+          export LC_ALL=C
+          set +e   # the runner shell is bash -e; a failing helm arm must be recorded, not abort the script
+          one() { # label cmd... -> sets RES (OK/FAIL) and MSG (single line)
+            local out rc label=$1; shift
+            out=$(mktemp)
+            "$@" >"$out" 2>&1 </dev/null; rc=$?
+            if [ "$rc" -eq 0 ]; then RES=OK; else RES=FAIL; fi
+            MSG=$(tr '\n|' '  ' < "$out" | cut -c1-300)
+            rm -f "$out"
+          }
+          run_org() { # org token publicchart publicver privchart privver
+            local org=$1 tok=$2 d r1 m1 r2 m2 r3 m3 r4 m4 v
+            if [ -z "$tok" ]; then echo "| $org | MINT | token empty | - | - | - |"; return; fi
+            d=$(mktemp -d)
+            export HELM_REGISTRY_CONFIG="$d/reg.json"
+            mkdir -p "$d/p" "$d/u" "$d/i"
+            one login sh -c 'printf %s "$1" | helm registry login ghcr.io -u x-access-token --password-stdin' _ "$tok"; r1=$RES; m1=$MSG
+            one priv helm pull "oci://ghcr.io/$org/charts/$5" --version "$6" -d "$d/p"; r2=$RES; m2=$MSG
+            if [ -n "$3" ]; then one pub helm pull "oci://ghcr.io/$org/charts/$3" --version "$4" -d "$d/u"; r3=$RES; m3=$MSG; else r3=n/a; m3="no public chart"; fi
+            one imp helm pull "oci://ghcr.io/$org/charts/$5" --version 99.99.99 -d "$d/i"; r4=$RES; m4=$MSG
+            echo "| $org | 1 login | $r1 | $m1 |"
+            echo "| $org | 2 PRIVATE pull $5 $6 | $r2 | $m2 |"
+            echo "| $org | 3 PUBLIC control ${3:--} $4 (must OK) | $r3 | $m3 |"
+            echo "| $org | 4 impossible control $5 99.99.99 (must FAIL) | $r4 | $m4 |"
+            if [ "$r3" = FAIL ]; then v="VOID (public control failed; nothing concluded)"
+            elif [ "$r1" = FAIL ]; then v="login fails: an App token is not a registry credential"
+            elif [ "$r2" = OK ] && [ "$r4" = FAIL ]; then v="APP TOKEN WORKS FOR THE REGISTRY (private pull OK, impossible version failed)"
+            elif [ "$r2" = OK ]; then v="VOID (private pull OK but impossible-version control also OK)"
+            else v="login OK, private pull FAILS: registry accepts token but not for private content"; fi
+            echo "| $org | **VERDICT** | - | $v |"
+            rm -rf "$d"
+          }
+          {
+            echo '| org | arm | result | message |'
+            echo '|---|---|---|---|'
+            run_org krateo-platformops "$TOK_PLATFORMOPS" portal 1.8.264 krateo-oas-gitops 0.1.2
+            run_org krateo-blueprints "$TOK_BLUEPRINTS" cert-manager-issuers 0.18.1 trial-reaper 0.2.81
+            run_org krateo-agentiko "$TOK_AGENTIKO" "" "" kagent 0.1.27
           } | tee -a "$GITHUB_STEP_SUMMARY"
           exit 0
