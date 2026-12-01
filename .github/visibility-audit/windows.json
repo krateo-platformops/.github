@@ -47,6 +47,36 @@
       "start": "2026-12-01T20:15Z",
       "end": "2026-12-02T04:15Z",
       "reason": "fresh-history recut (rename -> new public repo -> first publish re-links the GHCR packages -> flip public); schedule moved from 2026-12-03 to tonight, relayed by acmp as Diego's direct decision in their session -- NOT confirmed to me directly"
+    },
+    {
+      "repo": "release-feed",
+      "start": "2026-12-01T21:40Z",
+      "end": "2026-12-02T06:00Z",
+      "reason": "fresh-history recut (rename -> new public repo -> first publish re-links the GHCR packages -> flip public); second batch, approved by Diego in acmp's session. ADDED AT 21:52Z, AFTER the renames at 21:45-21:48Z: I told acmp the windows were in place and they were not, so the first renames fell outside a window that did not exist. Start is 21:40Z to cover them honestly."
+    },
+    {
+      "repo": "cloudnative-pg-blueprint",
+      "start": "2026-12-01T21:40Z",
+      "end": "2026-12-02T06:00Z",
+      "reason": "fresh-history recut (rename -> new public repo -> first publish re-links the GHCR packages -> flip public); second batch, approved by Diego in acmp's session. ADDED AT 21:52Z, AFTER the renames at 21:45-21:48Z: I told acmp the windows were in place and they were not, so the first renames fell outside a window that did not exist. Start is 21:40Z to cover them honestly."
+    },
+    {
+      "repo": "external-secrets-blueprint",
+      "start": "2026-12-01T21:40Z",
+      "end": "2026-12-02T06:00Z",
+      "reason": "fresh-history recut (rename -> new public repo -> first publish re-links the GHCR packages -> flip public); second batch, approved by Diego in acmp's session. ADDED AT 21:52Z, AFTER the renames at 21:45-21:48Z: I told acmp the windows were in place and they were not, so the first renames fell outside a window that did not exist. Start is 21:40Z to cover them honestly."
+    },
+    {
+      "repo": "acme-events-shoot",
+      "start": "2026-12-01T21:40Z",
+      "end": "2026-12-02T06:00Z",
+      "reason": "fresh-history recut (rename -> new public repo -> first publish re-links the GHCR packages -> flip public); second batch, approved by Diego in acmp's session. ADDED AT 21:52Z, AFTER the renames at 21:45-21:48Z: I told acmp the windows were in place and they were not, so the first renames fell outside a window that did not exist. Start is 21:40Z to cover them honestly."
+    },
+    {
+      "repo": "oas-gitops",
+      "start": "2026-12-01T21:40Z",
+      "end": "2026-12-02T06:00Z",
+      "reason": "fresh-history recut (rename -> new public repo -> first publish re-links the GHCR packages -> flip public); second batch, approved by Diego in acmp's session. ADDED AT 21:52Z, AFTER the renames at 21:45-21:48Z: I told acmp the windows were in place and they were not, so the first renames fell outside a window that did not exist. Start is 21:40Z to cover them honestly."
     }
   ]
 }
