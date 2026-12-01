@@ -23,7 +23,8 @@ except OSError as err:
     print("FAILED MEASUREMENT: cannot read %s: %s" % (SRC_PATH, err))
     sys.exit(2)
 
-TODAY = datetime.date(2026, 12, 1)
+UTC = datetime.timezone.utc
+TODAY = datetime.datetime(2026, 12, 1, tzinfo=UTC)  # the audit's clock is an aware UTC datetime
 
 
 def load(src):
@@ -82,8 +83,8 @@ ALLOW = [{"name": "krateo-acmp", "reason": "owner-set permanent exception"}]
 NOWIN = []
 
 
-def go(ns, fake, allow=ALLOW, windows=NOWIN, orgs=("o",)):
-    rep, full = ns["run_audit"](fake, list(orgs), allow, windows, TODAY)
+def go(ns, fake, allow=ALLOW, windows=NOWIN, orgs=("o",), now=TODAY):
+    rep, full = ns["run_audit"](fake, list(orgs), allow, windows, now)
     return rep.rc(), rep, full
 
 
@@ -92,7 +93,9 @@ def text(rep):
 
 
 def window(repo_, start, end):
-    return {"repo": repo_, "start": start, "end": end, "reason": "rename in flight"}
+    # dates here are WHOLE UTC DAYS, the meaning a bare date has in a windows file
+    return {"repo": repo_, "start": datetime.datetime.combine(start, datetime.time(0, 0, 0), UTC),
+            "end": datetime.datetime.combine(end, datetime.time(23, 59, 59), UTC), "reason": "rename in flight"}
 
 
 D = datetime.date
@@ -379,6 +382,91 @@ def _(ns):
     return r.returncode == 2 and "no credential for" in r.stdout and "could NOT authenticate" in r.stdout
 
 
+# ---- hour-granular windows (the audit runs at 03:47 UTC; a maintenance window is a few daytime hours)
+def load_win(ns, entries):
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+        json.dump({"windows": entries}, f)
+    try:
+        return ns["load_windows"](f.name)
+    finally:
+        os.unlink(f.name)
+
+
+def W(start, end):
+    return {"repo": "n-archive", "start": start, "end": end, "reason": "recut"}
+
+
+def at(h, m=0, day=2):
+    return datetime.datetime(2026, 12, day, h, m, tzinfo=UTC)
+
+
+def mismatch_at(ns, entries, now):
+    f2 = one([repo("n-archive", True)], [pkg("n", "public", "n-archive")], listing=["n"])
+    return go(ns, f2, windows=load_win(ns, entries), now=now)
+
+
+HOURS = [W("2026-12-02T09:00Z", "2026-12-02T15:00:00+00:00")]
+
+
+@arm("hours: a window 09:00Z..15:00Z is ACTIVE at 12:00Z and downgrades the mismatch to a note")
+def _(ns):
+    rc, rep, _m = mismatch_at(ns, HOURS, at(12))
+    return rc == 0 and "EXPECTED (window" in "\n".join(rep.notes) and not rep.findings
+
+
+@arm("hours: the same window at 03:47Z, BEFORE it opens, is a FINDING (NOT YET STARTED)")
+def _(ns):
+    rc, rep, _m = mismatch_at(ns, HOURS, at(3, 47))
+    return rc == 1 and "NOT YET STARTED" in text(rep) and "LEAK" in text(rep) and "EXPECTED" not in text(rep)
+
+
+@arm("hours: the same window at 15:01Z, AFTER it closes, is a FINDING (EXPIRED)")
+def _(ns):
+    rc, rep, _m = mismatch_at(ns, HOURS, at(15, 1))
+    return rc == 1 and "EXPIRED" in text(rep) and "EXPECTED" not in text(rep)
+
+
+@arm("hours: a BARE-DATE window still covers its whole UTC day, 00:00:00 and 23:59:59, and not the day around it")
+def _(ns):
+    day = [W("2026-12-02", "2026-12-02")]
+    edge = datetime.datetime(2026, 12, 2, 23, 59, 59, tzinfo=UTC)
+    ins = [mismatch_at(ns, day, n)[0] for n in (at(0, 0), at(3, 47), edge)]
+    out = [mismatch_at(ns, day, n)[0] for n in (at(23, 59, 1) - datetime.timedelta(days=1), edge + datetime.timedelta(seconds=1))]
+    return ins == [0, 0, 0] and out == [1, 1]
+
+
+@arm("hours: a timestamp with NO TIMEZONE is Broken, never an assumed zone, and the CLI exits 2")
+def _(ns):
+    try:
+        load_win(ns, [W("2026-12-02T09:00", "2026-12-02T15:00Z")])
+        return False
+    except ns["Broken"] as e:
+        broken = "NO TIMEZONE" in str(e)
+    d = tempfile.mkdtemp()
+    al, wi = os.path.join(d, "a.json"), os.path.join(d, "w.json")
+    json.dump({"exceptions": []}, open(al, "w"))
+    json.dump({"windows": [W("2026-12-02T09:00Z", "2026-12-02T15:00")]}, open(wi, "w"))
+    rc = ns["main"](["audit", "--allowlist", al, "--windows", wi, "--out-map", os.path.join(d, "m"),
+                     "--now", "2026-12-02T12:00:00Z"], client=one([repo("a", False)], [pkg("a", "public", "a")]))
+    return broken and rc == 2
+
+
+@arm("hours: a timestamp window whose end is before its start is Broken")
+def _(ns):
+    try:
+        load_win(ns, [W("2026-12-02T15:00Z", "2026-12-02T09:00Z")])
+        return False
+    except ns["Broken"] as e:
+        return "ends before it starts" in str(e)
+
+
+@arm("hours: a +02:00 offset is compared in UTC (11:00+02:00 is 09:00Z, so active at 09:30Z, not at 08:59Z)")
+def _(ns):
+    w = [W("2026-12-02T11:00+02:00", "2026-12-02T13:00+02:00")]
+    return mismatch_at(ns, w, at(9, 30))[0] == 0 and mismatch_at(ns, w, at(8, 59))[0] == 1
+
+
+
 def arms(src, report=False):
     ns = load(src)
     caught = []
@@ -404,11 +492,16 @@ MUTANTS = [
     ("an empty org passes", "if not repos:\n        rep.failures.append", "if False:\n        rep.failures.append", "ZERO repos"),
     ("a missing baseline reads as no changes", 'return BROKEN, ["NO BASELINE', 'return OK, ["NO BASELINE', "MISSING baseline"),
     ("the A\\B diff is deleted", "for name in a_minus_b:", "for name in []:", "A\\B + UNLINKED"),
-    ("an expired window stays suppressed", '\n        if w and w["start"] <= today <= w["end"]:', '\n        if w and w["start"] <= today:', "EXPIRED window"),
+    ("an expired window stays suppressed", '\n        if w and w["start"] <= now <= w["end"]:', '\n        if w and w["start"] <= now:', "EXPIRED window"),
     ("A\\B collapsed: every one a finding", 'elif link and link in rv:', 'elif False:', "A\\B + LINKED"),
     ("A\\B collapsed: every one a note", 'elif link and link in rv:', 'elif True:', "A\\B + UNLINKED"),
     ("a missing credential exits 0", '        except Broken as e:\n            rep.failures.append("%s: %s" % (org, e))',
      '        except AuthBroken:\n            pass\n        except Broken as e:\n            rep.failures.append("%s: %s" % (org, e))', "AUTH: a MISSING"),
+    ("a bare date's end is 00:00 not 23:59:59", "datetime.time(23, 59, 59) if is_end", "datetime.time(0, 0, 0) if is_end", "BARE-DATE window"),
+    ("the time part is ignored (dates compared)", "    return dt.astimezone(UTC)\n",
+     "    d = dt.astimezone(UTC)\n    return d.replace(hour=23, minute=59, second=59) if is_end else d.replace(hour=0, minute=0, second=0)\n", "BEFORE it opens"),
+    ("a zoneless timestamp is assumed UTC", '        raise Broken("%s %r has NO TIMEZONE; write Z or an offset, a zone is never assumed" % (what, s))',
+     "        dt = dt.replace(tzinfo=UTC)", "NO TIMEZONE"),
     ("the allowlist reason requirement is dropped", "if not isinstance(r, str) or not r.strip():", "if False:", "WITHOUT a reason"),
 ]
 print()
