@@ -174,6 +174,9 @@ def arms(blocks=BLOCKS, ifs=IFS, steps=("claim", "result", "publish", "red")):
         check("2 failure", "https://github.com/krateo-platformops/demo-chart/compare/1.2.2...1.2.3" in b,
               "%s: range link" % label)
         check("2 failure", SUBJECTS.strip() in b, "%s: subjects" % label)
+        # "demo-chart" above is satisfied by the HEADING, not by a chart claim. Do not restore a Chart: line
+        # to "fix" that: a repository name is not a chart name.
+        check("2 failure", not re.search(r"chart\s*:", b, re.I), "%s: no Chart: label (repo name is not a chart name)" % label)
         body_wo_url = b.replace("krateo-platformops/demo-chart", "").replace("<!-- krateo-release-notes:fallback -->", "")
         check("2 failure", not APOLOGY.search(body_wo_url.replace("Commits in this tag", "")),
               "%s: apology/limit/tooling wording in %r" % (label, body_wo_url))

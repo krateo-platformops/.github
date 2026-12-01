@@ -337,8 +337,9 @@ jobs:
             echo "::warning title=Release notes not generated::Generation for $TAG did not produce notes (step outcome: $GEN). Read the Generate step's log before assuming a cause: an expired CLAUDE_CODE_OAUTH_TOKEN is one possibility (regenerate with 'claude setup-token' and update the org secret), but so is a model error or a malformed range. The release was created with a factual body, this run ends red so the missing notes are seen, and a re-run of this workflow will replace that body."
           fi
           # Facts only. The hidden marker is what lets a re-run replace this body (see the claim step);
-          # it renders as nothing. The workflow has no chart name in hand (release-oci discovers one
-          # or many), so the chart is named by its repository.
+          # it renders as nothing. There is deliberately NO "Chart:" line: this workflow has no chart
+          # name in hand, and a repository name is not one (frontend-crd ships frontend-crds; a
+          # multi-chart repository has no single answer). The heading names the repository, truthfully.
           if [ -n "$PREV" ]; then
             RANGE_LINK="[$PREV...$TAG]($SERVER_URL/$REPO/compare/$PREV...$TAG)"
           else
@@ -348,7 +349,6 @@ jobs:
             echo "**${REPO##*/}** $TAG"
             echo
             echo "- Version: $TAG"
-            echo "- Chart: ${REPO##*/}"
             echo "- Changes: $RANGE_LINK"
             echo
             echo "Commits in this tag:"
