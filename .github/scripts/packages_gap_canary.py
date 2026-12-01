@@ -166,6 +166,89 @@ def rest(token, path):
 
 
 def discover_private_chart(token):
+    """-> (org, name, version, why) for a PRIVATE chart package that has at least one tagged version.
+
+    SEARCHED ACROSS ALL THREE ORGS, in this order, because the supply of private charts is not stable:
+    krateo-platformops and krateo-blueprints are both having their last private charts recut public,
+    while krateo-agentiko is private by an explicit standing decision, so its charts are the durable
+    source. Searching one org would leave this arm permanently VOID the day that org runs out.
+
+    Returning (None, None, None, reason) makes the arm VOID, which is the honest answer when no
+    private chart exists anywhere -- but it should now take a policy change, not a single recut.
+    """
+    if not token:
+        return None, None, None, "no credential to discover with"
+    tried = []
+    for org in ("krateo-agentiko", "krateo-platformops", "krateo-blueprints"):
+        code, pkgs = rest_json(token, "/orgs/%s/packages?package_type=container&per_page=100" % org)
+        if code != 200 or not isinstance(pkgs, list):
+            tried.append("%s:HTTP %s" % (org, code))
+            continue
+        private = [x for x in pkgs
+                   if x.get("visibility") == "private" and x.get("name", "").startswith("charts/")]
+        if not private:
+            tried.append("%s:no private charts" % org)
+            continue
+        for x in sorted(private, key=lambda y: y["name"]):
+            short = x["name"].split("/", 1)[1]
+            vcode, vers = rest_json(token, "/orgs/%s/packages/container/%s/versions?per_page=20"
+                                    % (org, x["name"].replace("/", "%2F")))
+            if vcode != 200 or not isinstance(vers, list):
+                continue
+            for v in vers:
+                tags = ((v.get("metadata") or {}).get("container") or {}).get("tags") or []
+                if tags:
+                    return org, short, tags[0], "%s/charts/%s@%s" % (org, short, tags[0])
+        tried.append("%s:no tagged version" % org)
+    return None, None, None, "no private chart in any org (" + "; ".join(tried) + ")"
+
+
+def rest_json(token, path):
+    """-> (status or None, parsed body or None). Same request shape as rest(), but returns the BODY.
+
+    rest() deliberately returns only a COUNT, because the arms must not branch on content. Discovery
+    does need the items, so it gets its own accessor rather than widening rest()'s contract.
+    """
+    if not token:
+        return None, None
+    req = urllib.request.Request("https://api.github.com" + path, headers={
+        "Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "packages-gap-canary"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            code, body = r.status, r.read()
+    except urllib.error.HTTPError as e:
+        code, body = e.code, b""
+    except Exception:
+        return None, None
+    try:
+        return code, (json.loads(body) if body else None)
+    except ValueError:
+        return code, None
+
+
+def rest(token, path):
+    """-> (status or None, items or None, request id). Never raises, never prints the token."""
+    if not token:
+        return None, None, "-"
+    req = urllib.request.Request("https://api.github.com" + path, headers={
+        "Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "packages-gap-canary"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            code, body, rid = r.status, r.read(), r.headers.get("X-GitHub-Request-Id", "-")
+    except urllib.error.HTTPError as e:
+        code, body, rid = e.code, b"", e.headers.get("X-GitHub-Request-Id", "-")
+    except Exception:
+        return None, None, "-"
+    try:
+        j = json.loads(body) if body else None
+    except ValueError:
+        j = None
+    return code, (len(j) if isinstance(j, list) else None), rid
+
+
+def discover_private_chart(token):
     """-> (name, version, why) for a PRIVATE container package that has at least one tagged version.
 
     Pinning a chart here is what we are avoiding: the control must be private, and any single named
@@ -193,7 +276,7 @@ def discover_private_chart(token):
     return None, None, "no PRIVATE chart with a tagged version"
 
 
-def helm_pull(token, chart, version):
+def helm_pull(token, org, chart, version):
     """-> content | refused | unreachable. FAIL is 'refused' only when the output names an authorization failure."""
     if not token:
         return "unreachable", "no credential"
@@ -212,7 +295,7 @@ def helm_pull(token, chart, version):
         rc, msg = run(["helm", "registry", "login", "ghcr.io", "-u", "x-access-token", "--password-stdin"], token)
         if rc != 0:
             return "unreachable", "login: " + msg.replace("\n", " ")[:300]
-        rc, msg = run(["helm", "pull", "oci://ghcr.io/%s/charts/%s" % (ORG, chart), "--version", version,
+        rc, msg = run(["helm", "pull", "oci://ghcr.io/%s/charts/%s" % (org, chart), "--version", version,
                        "-d", os.path.join(d, "out")])
         return classify_pull(rc, msg), msg.replace("\n", " ")[:300]
     except Exception as e:
@@ -247,14 +330,14 @@ def main():
     log("REST     control(PAT) HTTP %s %s | subject(App) HTTP %s %s | App token sanity (/repos) HTTP %s -> %s"
         % (ca, ctl, sa, sub, sc, rest_state))
     # Registry arm
-    chart, version, why = discover_private_chart(pat)
+    corg, chart, version, why = discover_private_chart(pat)
     log("REGISTRY control chart: %s" % why)
     if not chart:
         rc_, rm = "unreachable", why
         rs_, rsm = "unreachable", "not probed: no control chart"
     else:
-        rc_, rm = helm_pull(pat, chart, version)
-        rs_, rsm = helm_pull(app, chart, version)
+        rc_, rm = helm_pull(pat, corg, chart, version)
+        rs_, rsm = helm_pull(app, corg, chart, version)
     reg_state = arm_state(rc_, rs_)
     log("REGISTRY control(PAT) %s | subject(App) %s -> %s" % (rc_, rs_, reg_state))
     log("  control detail: %s" % rm)
