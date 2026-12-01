@@ -1,0 +1,57 @@
+# NOT reusable: this repo's own test of the ref audit (.github/scripts/ref_audit_test.py: the three legal forms, a
+# bare @main, a float inside workflow_call, a float for the publisher, a float with no reason, zero repos, zero
+# files, auth failures, the printed counts, and mutants of the pinned checker and of the audit, each required to be
+# caught by the arm aimed at it). It fetches the checker at the commit ref-audit.yaml pins, so it needs the network.
+name: test-ref-audit
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/ref-audit.yaml"
+      - ".github/workflows/test-ref-audit.yaml"
+      - ".github/scripts/ref_audit.py"
+      - ".github/scripts/ref_audit_test.py"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/ref-audit.yaml"
+      - ".github/workflows/test-ref-audit.yaml"
+      - ".github/scripts/ref_audit.py"
+      - ".github/scripts/ref_audit_test.py"
+
+permissions:
+  contents: read
+
+jobs:
+  ref-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: the audit's arms against the pinned checker, and its mutants
+        run: |
+          set -euo pipefail
+          PYTHONDONTWRITEBYTECODE=1 python3 -I .github/scripts/ref_audit_test.py .
+      - name: the audit holds no write permission and uses the visibility App, three mint steps, no new secret
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import re
+          t = open(".github/workflows/ref-audit.yaml").read()
+          bad = []
+          if re.search(r"^\s*[a-z-]+:\s*write\b", t, re.M):
+              bad.append("a write permission")
+          for s in ("VISIBILITY_AUDIT_APP_ID", "VISIBILITY_AUDIT_APP_KEY"):
+              if t.count("secrets." + s) != 3:
+                  bad.append("%s is not used by exactly three mint steps" % s)
+          if len(set(re.findall(r"secrets\.(\w+)", t))) != 2:
+              bad.append("a secret other than the two App credentials is referenced")
+          cron = re.findall(r'cron:\s*"([^"]+)"', t)
+          if cron != ["23 4 * * *"] or "47 3 * * *" in t.split("name: ref-audit")[1]:
+              bad.append("schedule is %r; it must not collide with visibility-audit's 47 3 * * *" % cron)
+          if bad:
+              raise SystemExit("FAIL: " + "; ".join(bad))
+          print("ok: read-only, three mints, two secrets, 04:23 UTC")
+          PY

@@ -1,0 +1,94 @@
+# NOT reusable: THE audit of the shared-workflow REF CONTRACT across krateo-platformops, krateo-blueprints and
+# krateo-agentiko. The contract (krateo-blueprints/charts PUBLISHING.md rule 9) has three legal forms:
+#   @<40-hex> # X.Y.Z   |   @<40-hex> # main YYYY-MM-DD   |   @main # floating: YYYY-MM-DD <reason>  (recorded;
+#   krateo orgs only; refused for the publisher and inside any `on: workflow_call` file)
+# It is enforced per repository by `pinned-uses` in krateo-blueprints/charts. Measured 2026-12-01: that name appears 13
+# times in krateo-platformops, 79 in krateo-blueprints and ZERO in krateo-agentiko (31 non-archived repositories, no
+# ref enforcement at all). This is the one org-wide audit that closes it without 31 per-repository PRs.
+#
+# IT DOES NOT REIMPLEMENT THE CHECKER. pinned-uses.yaml is a reusable workflow, which checks out its caller and so
+# cannot be aimed at another repository. Its logic is one inline python heredoc; the audit fetches that file at the
+# commit below, extracts the heredoc, and runs it in a checkout of every repository. The verdict is the checker's.
+# Everything the checker enforces (rule 14's bare chart push, `secrets: inherit` across orgs, pin-comment agreement)
+# is therefore reported too: that is the checker, not a choice made here.
+#
+#   Findings are reported GROUPED BY RULE and the verdict header names the count per rule: this audit reports
+#   everything the checker enforces, so no single rule's name is the verdict.
+#   exit 1  a finding         exit 2  a BROKEN MEASUREMENT (zero repos, zero workflow files, unreadable file, failed
+#   clone, auth failure, failed fetch of the checker). 2 outranks 1. A broken audit must never read as a clean estate.
+#
+# AUTH: the same GitHub App as visibility-audit.yaml (VISIBILITY_AUDIT_APP_ID / _KEY), one mint step per org. THE APP
+# HOLDS metadata: read, packages: read AND contents: read. contents: read is for THIS workflow: the checker reads a
+# repository's workflow files, scripts and Makefiles, and a clone is how it sees them. Until the App holds it this run
+# exits 2 with AUTH named, which is correct and not a regression.
+# ONE App, not two (decided by the repository owner). Two Apps would be narrower per credential, but both private keys
+# would live in the same org secret store, readable by workflows in the same repo: whoever can read one can read both,
+# so two Apps would be least-privilege theatre unless the secrets were genuinely separated.
+#
+# 04:23 UTC daily: visibility-audit runs at 03:47, so the two never overlap on the shared REST quota or the App's
+# installation tokens. Logic: .github/scripts/ref_audit.py; tests: test-ref-audit.yaml.
+name: ref-audit
+
+on:
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Mint a read-only token for krateo-platformops
+        id: app-token-platformops
+        continue-on-error: true
+        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
+        with:
+          app-id: ${{ secrets.VISIBILITY_AUDIT_APP_ID }}
+          private-key: ${{ secrets.VISIBILITY_AUDIT_APP_KEY }}
+          owner: krateo-platformops
+      - name: Mint a read-only token for krateo-blueprints
+        id: app-token-blueprints
+        continue-on-error: true
+        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
+        with:
+          app-id: ${{ secrets.VISIBILITY_AUDIT_APP_ID }}
+          private-key: ${{ secrets.VISIBILITY_AUDIT_APP_KEY }}
+          owner: krateo-blueprints
+      - name: Mint a read-only token for krateo-agentiko
+        id: app-token-agentiko
+        continue-on-error: true
+        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
+        with:
+          app-id: ${{ secrets.VISIBILITY_AUDIT_APP_ID }}
+          private-key: ${{ secrets.VISIBILITY_AUDIT_APP_KEY }}
+          owner: krateo-agentiko
+      # A step that failed to mint leaves an empty output; the audit turns an empty credential into exit 2 for that
+      # org, named AUTH in the summary. Nothing here is allowed to read as "nothing to report".
+      - name: Run krateo-blueprints/charts' pinned-uses checker over every repository
+        env:
+          # The checker's commit: the same charts commit release-oci.yaml pins. Move it with a reviewed bump; the
+          # suite (test-ref-audit.yaml) runs its arms against whatever this points at.
+          PINNED_USES_REF: cf6280d1bd70b0bce31eea55cfb7d2aebd5102fc # main 2026-12-01
+          REF_AUDIT_TOKEN_KRATEO_PLATFORMOPS: ${{ steps.app-token-platformops.outputs.token }}
+          REF_AUDIT_TOKEN_KRATEO_BLUEPRINTS: ${{ steps.app-token-blueprints.outputs.token }}
+          REF_AUDIT_TOKEN_KRATEO_AGENTIKO: ${{ steps.app-token-agentiko.outputs.token }}
+        run: |
+          set -uo pipefail
+          export LC_ALL=C
+          python3 -I .github/scripts/ref_audit.py --out-uses ref-audit-uses.json
+          rc=$?
+          echo "ref audit exit code: $rc (0 clean, 1 findings, 2 broken measurement)"
+          exit "$rc"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: ref-audit-uses
+          path: ref-audit-uses.json
+          if-no-files-found: ignore
+          retention-days: 7
