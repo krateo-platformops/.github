@@ -7,17 +7,23 @@
 #   exit 2  a BROKEN MEASUREMENT (zero repos, zero packages, undeterminable visibility, bad allowlist/window,
 #           no token, no baseline). A broken audit must never read as a clean estate.
 #
-# AUTH is a GitHub App, not a PAT: secrets VISIBILITY_AUDIT_APP_ID + VISIBILITY_AUDIT_APP_KEY (the same idiom as
-# PIN_CI_APP_ID/PIN_CI_APP_KEY in krateo-platformops/installer's check-pin-ci.yaml: one create-github-app-token
-# step per org, continue-on-error, so a missing installation degrades ONE org to exit 2 instead of hiding it).
-# The App is READ-ONLY (metadata: read, packages: read, contents: read; no packages write, no contents write),
-# installed on all three orgs and revocable per org; each run exchanges it for a short-lived token per org.
-# contents: read is here for ref-audit.yaml, which reuses this App and clones repositories. ONE App, not two (owner's
-# decision): two would be narrower per credential, but both private keys would sit in the same org secret store,
-# readable by workflows in the same repo, so whoever can read one can read both; two Apps would be least-privilege
-# theatre unless the secrets were genuinely separated. Until the App exists and is
-# installed, THIS RUN EXITS 2 EVERY DAY. That is correct behaviour (an audit that cannot authenticate must never
-# look like a clean estate), not a regression.
+# AUTH is a GitHub App, not a PAT: secrets PIN_CI_APP_ID + PIN_CI_APP_KEY (org secrets at visibility=all, the same
+# credential krateo-platformops/installer's check-pin-ci.yaml uses), one create-github-app-token step per org,
+# continue-on-error, so a missing installation degrades ONE org to exit 2 instead of hiding it.
+# THE APP is `krateo-pin-ci`: owned by krateo-platformops, public, installed on krateo-platformops, krateo-blueprints
+# and krateo-agentiko at repos=all, holding checks: read, contents: read, metadata: read and packages: read. It is
+# READ-ONLY (no write grant of any kind); each run exchanges it for a short-lived token per org.
+# WHY SHARED RATHER THAN DEDICATED: a dedicated App was planned and never created. krateo-pin-ci already held
+# contents: read across all three orgs, so adding packages: read is a MARGINAL widening of a credential that already
+# carries the more sensitive permission. A WRITE grant would not have been acceptable on a shared credential, and none
+# is held. Two Apps would also be least-privilege theatre: both private keys would sit in the same org secret store,
+# readable by workflows in the same repo. THE COST, stated plainly: the App's name no longer describes all its jobs
+# (pin checking, this visibility audit, and ref-audit.yaml).
+# contents: read is also what ref-audit.yaml needs (it clones repositories).
+# FIRST-RUN STATE: until packages: read is added to the App, authentication SUCCEEDS (the App exists and is
+# installed) but the packages call returns HTTP 403. That is exit 2 with INSUFFICIENTLY SCOPED named, never a finding
+# and never a pass (arm "AUTH: a 403 arriving from the PACKAGES endpoint ..."). If the App or an installation is
+# missing instead, the affected org's token mint fails and the run exits 2 as well.
 #
 # THE DAILY RUN NEVER WRITES. The baseline branch is written only by an explicit dispatch with seed_baseline:
 # an audit that advances its own baseline silently forgets what it flagged yesterday.
@@ -51,24 +57,24 @@ jobs:
         continue-on-error: true
         uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
         with:
-          app-id: ${{ secrets.VISIBILITY_AUDIT_APP_ID }}
-          private-key: ${{ secrets.VISIBILITY_AUDIT_APP_KEY }}
+          app-id: ${{ secrets.PIN_CI_APP_ID }}
+          private-key: ${{ secrets.PIN_CI_APP_KEY }}
           owner: krateo-platformops
       - name: Mint a read-only token for krateo-blueprints
         id: app-token-blueprints
         continue-on-error: true
         uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
         with:
-          app-id: ${{ secrets.VISIBILITY_AUDIT_APP_ID }}
-          private-key: ${{ secrets.VISIBILITY_AUDIT_APP_KEY }}
+          app-id: ${{ secrets.PIN_CI_APP_ID }}
+          private-key: ${{ secrets.PIN_CI_APP_KEY }}
           owner: krateo-blueprints
       - name: Mint a read-only token for krateo-agentiko
         id: app-token-agentiko
         continue-on-error: true
         uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
         with:
-          app-id: ${{ secrets.VISIBILITY_AUDIT_APP_ID }}
-          private-key: ${{ secrets.VISIBILITY_AUDIT_APP_KEY }}
+          app-id: ${{ secrets.PIN_CI_APP_ID }}
+          private-key: ${{ secrets.PIN_CI_APP_KEY }}
           owner: krateo-agentiko
       # A step that failed to mint leaves an empty output; the audit turns an empty credential into exit 2
       # for that org, named AUTH in the summary. Nothing here is allowed to read as "nothing to report".

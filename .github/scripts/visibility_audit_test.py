@@ -106,7 +106,7 @@ ARMS_RUN = 0
 # The number of arms this suite runs. A suite that silently stops running an arm looks exactly like a suite that
 # passed, so the count is declared here and compared with the number actually executed (arms_guard, at the end).
 # Adding or removing an arm means changing this number in the same commit, on purpose. Idea: oasgen-provider.
-EXPECTED_ARMS = 37
+EXPECTED_ARMS = 38
 
 
 def arms_guard(ran):
@@ -381,6 +381,22 @@ def _(ns):
     rep, s = _auth_run(ns, _real(ns, {"o": "t"}, 403, '{"message":"Resource not accessible by integration"}'))
     rl, _s = _auth_run(ns, _real(ns, {"o": "t"}, 403, '{"message":"API rate limit exceeded"}'))
     return rep.rc() == 2 and "INSUFFICIENTLY SCOPED" in text(rep) and "could NOT authenticate" in s and "INSUFFICIENTLY" not in text(rl) and rl.rc() == 2
+
+
+@arm("AUTH: a 403 arriving from the PACKAGES endpoint (repos listing succeeds) is exit 2 naming the scope, not a finding, not a pass")
+def _(ns):
+    # The expected first-run state of krateo-pin-ci before packages: read is added: the token authenticates and the
+    # repos call answers 200; only /packages is refused.
+    class C(ns["Client"]):
+        def _req(self, url, org, data=None):
+            self.token_for(org)
+            if "/packages" in url:
+                return 403, '{"message":"You need at least read:packages scope or packages: read permission"}'
+            return 200, json.dumps([repo("a", False)])
+    c = C({"o": "t"})
+    rep, s = _auth_run(ns, c)
+    return (rep.rc() == 2 and not rep.findings and "INSUFFICIENTLY SCOPED" in text(rep) and "HTTP 403" in text(rep)
+            and "could NOT authenticate" in s and "RESULT: exit 2" in s and "every org authenticated" not in s)
 
 
 @arm("AUTH: a good run says every org authenticated, so the AUTH line is not a constant")
