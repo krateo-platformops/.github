@@ -1,0 +1,37 @@
+# NOT reusable: this repo's own check that release-notes.yaml never publishes an apology or a tooling-status
+# sentence as a release body, and that a failed generation still creates the release (with a factual body) and
+# THEN ends the run red (.github/scripts/release_notes_fallback_test.py: the workflow's own claim, result,
+# publish and red blocks run as written, in step order, against a stubbed `gh`, over success, failure and
+# empty output, plus four mutants).
+name: test-release-notes-fallback
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/release-notes.yaml"
+      - ".github/workflows/test-release-notes-fallback.yaml"
+      - ".github/scripts/release_notes_fallback_test.py"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/release-notes.yaml"
+      - ".github/workflows/test-release-notes-fallback.yaml"
+      - ".github/scripts/release_notes_fallback_test.py"
+
+permissions:
+  contents: read
+
+jobs:
+  release-notes-fallback:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: a failed generation publishes facts, never an apology, and ends the run red
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install --quiet "pyyaml==6.0.2"
+          PYTHONDONTWRITEBYTECODE=1 /tmp/venv/bin/python -I .github/scripts/release_notes_fallback_test.py .
