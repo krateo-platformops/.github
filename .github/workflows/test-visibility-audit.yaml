@@ -1,0 +1,77 @@
+# NOT reusable: this repo's own test of the visibility audit (.github/scripts/visibility_audit_test.py: the four
+# rule cases, the allowlist with and without a reason, A-minus-B and B-minus-A, zero repos and undeterminable
+# visibility as exit 2, the missing baseline as exit 2, active and expired windows, and five mutants each
+# required to be caught by the arm aimed at it).
+name: test-visibility-audit
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/visibility-audit.yaml"
+      - ".github/workflows/test-visibility-audit.yaml"
+      - ".github/scripts/visibility_audit.py"
+      - ".github/scripts/visibility_audit_test.py"
+      - ".github/visibility-audit/**"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/visibility-audit.yaml"
+      - ".github/workflows/test-visibility-audit.yaml"
+      - ".github/scripts/visibility_audit.py"
+      - ".github/scripts/visibility_audit_test.py"
+      - ".github/visibility-audit/**"
+
+permissions:
+  contents: read
+
+jobs:
+  visibility-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: the audit's rule, sources, exit codes, baseline and windows, and its mutants
+        run: |
+          set -euo pipefail
+          PYTHONDONTWRITEBYTECODE=1 python3 -I .github/scripts/visibility_audit_test.py .
+      - name: the shipped allowlist and windows files are valid
+        run: |
+          set -euo pipefail
+          PYTHONDONTWRITEBYTECODE=1 python3 -I - <<'PY'
+          import importlib.util
+          s = importlib.util.spec_from_file_location("va", ".github/scripts/visibility_audit.py")
+          m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+          print(len(m.load_allowlist(".github/visibility-audit/allowlist.json")), "allowlist entries valid")
+          print(len(m.load_windows(".github/visibility-audit/windows.json")), "windows valid")
+          PY
+      - name: the daily run holds no write permission and no standing credential; only the seed job writes
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install --quiet "pyyaml==6.0.2"
+          PYTHONDONTWRITEBYTECODE=1 /tmp/venv/bin/python -I - <<'PY'
+          import yaml
+          t = open(".github/workflows/visibility-audit.yaml").read()
+          d = yaml.safe_load(t)
+          bad = []
+          top = d.get("permissions") or {}
+          if any(v == "write" for v in top.values()):
+              bad.append("top-level write permission")
+          for name, j in d["jobs"].items():
+              w = [k for k, v in (j.get("permissions") or {}).items() if v == "write"]
+              if w and name != "seed-baseline":
+                  bad.append("job %s holds write: %s" % (name, w))
+          seed = d["jobs"]["seed-baseline"]
+          if "inputs.seed_baseline" not in seed["if"]:
+              bad.append("seed-baseline is not gated on the dispatch input")
+          if "VISIBILITY_AUDIT_TOKEN}" in t or "secrets.VISIBILITY_AUDIT_TOKEN " in t:
+              bad.append("the PAT secret is still referenced")
+          for s in ("VISIBILITY_AUDIT_APP_ID", "VISIBILITY_AUDIT_APP_KEY"):
+              if t.count("secrets." + s) != 3:
+                  bad.append("%s is not used by exactly three mint steps" % s)
+          if bad:
+              raise SystemExit("FAIL: " + "; ".join(bad))
+          print("ok: only seed-baseline writes; three App mint steps; no PAT")
+          PY
