@@ -328,16 +328,55 @@ def _(ns):
     return rc == 0 and "1 repos audited" in s and "A-minus-B 0" in s and "B-minus-A 0" in s and "1 via the listing (A)" in s and "1 via per-name probe (B)" in s and "0 finding(s)" in s and "RESULT: exit 0" in s
 
 
-@arm("CLI: no token is exit 2, never a pass")
+def _real(ns, tokens, status=None, body=""):
+    """The REAL Client, with the network replaced by a canned answer (or none: nothing is sent without a credential)."""
+    class C(ns["Client"]):
+        def _req(self, url, org, data=None):
+            self.token_for(org)  # the real credential gate runs first, exactly as in production
+            return status, body
+    return C(tokens)
+
+
+def _auth_run(ns, client):
+    rep, _full = ns["run_audit"](client, ["o"], ALLOW, NOWIN, TODAY)
+    return rep, ns["summary"](rep)
+
+
+@arm("AUTH: a MISSING credential is exit 2, named AUTH, and the summary says so")
+def _(ns):
+    rep, s = _auth_run(ns, _real(ns, {}))
+    return rep.rc() == 2 and "no credential for o" in text(rep) and "could NOT authenticate" in s and "RESULT: exit 2" in s
+
+
+@arm("AUTH: an EXPIRED credential (401) is exit 2, named as rejected")
+def _(ns):
+    rep, s = _auth_run(ns, _real(ns, {"o": "t"}, 401, '{"message":"Bad credentials"}'))
+    return rep.rc() == 2 and "REJECTED" in text(rep) and "could NOT authenticate" in s
+
+
+@arm("AUTH: an INSUFFICIENTLY SCOPED credential (403) is exit 2, named as such, and a rate limit is not mistaken for it")
+def _(ns):
+    rep, s = _auth_run(ns, _real(ns, {"o": "t"}, 403, '{"message":"Resource not accessible by integration"}'))
+    rl, _s = _auth_run(ns, _real(ns, {"o": "t"}, 403, '{"message":"API rate limit exceeded"}'))
+    return rep.rc() == 2 and "INSUFFICIENTLY SCOPED" in text(rep) and "could NOT authenticate" in s and "INSUFFICIENTLY" not in text(rl) and rl.rc() == 2
+
+
+@arm("AUTH: a good run says every org authenticated, so the AUTH line is not a constant")
+def _(ns):
+    rc, rep, _m = go(ns, one([repo("a", False)], [pkg("a", "public", "a")]))
+    return rc == 0 and "every org authenticated" in ns["summary"](rep)
+
+
+@arm("CLI: no credential in the environment is exit 2, never a pass")
 def _(ns):
     d = tempfile.mkdtemp()
     al, wi = os.path.join(d, "a.json"), os.path.join(d, "w.json")
     json.dump({"exceptions": ALLOW}, open(al, "w"))
     json.dump({"windows": []}, open(wi, "w"))
-    env = {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "GITHUB_STEP_SUMMARY")}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("VISIBILITY_AUDIT_TOKEN") and k != "GITHUB_STEP_SUMMARY"}
     r = subprocess.run([sys.executable, "-I", SRC_PATH, "audit", "--allowlist", al, "--windows", wi, "--out-map", os.path.join(d, "m")],
                        capture_output=True, text=True, env=env)
-    return r.returncode == 2 and "GH_TOKEN is not set" in r.stdout
+    return r.returncode == 2 and "no credential for" in r.stdout and "could NOT authenticate" in r.stdout
 
 
 def arms(src, report=False):
@@ -368,6 +407,8 @@ MUTANTS = [
     ("an expired window stays suppressed", '\n        if w and w["start"] <= today <= w["end"]:', '\n        if w and w["start"] <= today:', "EXPIRED window"),
     ("A\\B collapsed: every one a finding", 'elif link and link in rv:', 'elif False:', "A\\B + LINKED"),
     ("A\\B collapsed: every one a note", 'elif link and link in rv:', 'elif True:', "A\\B + UNLINKED"),
+    ("a missing credential exits 0", '        except Broken as e:\n            rep.failures.append("%s: %s" % (org, e))',
+     '        except AuthBroken:\n            pass\n        except Broken as e:\n            rep.failures.append("%s: %s" % (org, e))', "AUTH: a MISSING"),
     ("the allowlist reason requirement is dropped", "if not isinstance(r, str) or not r.strip():", "if False:", "WITHOUT a reason"),
 ]
 print()

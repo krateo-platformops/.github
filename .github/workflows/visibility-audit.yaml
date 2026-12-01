@@ -7,9 +7,16 @@
 #   exit 2  a BROKEN MEASUREMENT (zero repos, zero packages, undeterminable visibility, bad allowlist/window,
 #           no token, no baseline). A broken audit must never read as a clean estate.
 #
-# Needs a secret VISIBILITY_AUDIT_TOKEN: a token that can read the private repos and packages of all three
-# organisations (repo + read:packages). The job token cannot see other organisations, so without it the
-# audit exits 2 rather than passing on what it could see.
+# AUTH is a GitHub App, not a PAT: secrets VISIBILITY_AUDIT_APP_ID + VISIBILITY_AUDIT_APP_KEY (the same idiom as
+# PIN_CI_APP_ID/PIN_CI_APP_KEY in krateo-platformops/installer's check-pin-ci.yaml: one create-github-app-token
+# step per org, continue-on-error, so a missing installation degrades ONE org to exit 2 instead of hiding it).
+# The App is READ-ONLY (metadata: read, packages: read; no contents, no packages write), installed on all three
+# orgs and revocable per org; each run exchanges it for a short-lived token per org. Until the App exists and is
+# installed, THIS RUN EXITS 2 EVERY DAY. That is correct behaviour (an audit that cannot authenticate must never
+# look like a clean estate), not a regression.
+#
+# THE DAILY RUN NEVER WRITES. The baseline branch is written only by an explicit dispatch with seed_baseline:
+# an audit that advances its own baseline silently forgets what it flagged yesterday.
 #
 # 03:47 UTC daily: off the hour (the :00 cron herd), and well before the working day of the people who share
 # the 5000/hour REST quota. Logic: .github/scripts/visibility_audit.py; tests: test-visibility-audit.yaml.
@@ -35,9 +42,37 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Mint a read-only token for krateo-platformops
+        id: app-token-platformops
+        continue-on-error: true
+        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
+        with:
+          app-id: ${{ secrets.VISIBILITY_AUDIT_APP_ID }}
+          private-key: ${{ secrets.VISIBILITY_AUDIT_APP_KEY }}
+          owner: krateo-platformops
+      - name: Mint a read-only token for krateo-blueprints
+        id: app-token-blueprints
+        continue-on-error: true
+        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
+        with:
+          app-id: ${{ secrets.VISIBILITY_AUDIT_APP_ID }}
+          private-key: ${{ secrets.VISIBILITY_AUDIT_APP_KEY }}
+          owner: krateo-blueprints
+      - name: Mint a read-only token for krateo-agentiko
+        id: app-token-agentiko
+        continue-on-error: true
+        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
+        with:
+          app-id: ${{ secrets.VISIBILITY_AUDIT_APP_ID }}
+          private-key: ${{ secrets.VISIBILITY_AUDIT_APP_KEY }}
+          owner: krateo-agentiko
+      # A step that failed to mint leaves an empty output; the audit turns an empty credential into exit 2
+      # for that org, named AUTH in the summary. Nothing here is allowed to read as "nothing to report".
       - name: Audit repository versus package visibility (two sources)
         env:
-          GH_TOKEN: ${{ secrets.VISIBILITY_AUDIT_TOKEN }}
+          VISIBILITY_AUDIT_TOKEN_KRATEO_PLATFORMOPS: ${{ steps.app-token-platformops.outputs.token }}
+          VISIBILITY_AUDIT_TOKEN_KRATEO_BLUEPRINTS: ${{ steps.app-token-blueprints.outputs.token }}
+          VISIBILITY_AUDIT_TOKEN_KRATEO_AGENTIKO: ${{ steps.app-token-agentiko.outputs.token }}
         run: |
           set -uo pipefail
           export LC_ALL=C
@@ -57,15 +92,15 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  # Its own job so it can be reviewed and disabled on its own. State: a dedicated branch (visibility-audit-state),
-  # one file baseline.json, one commit per accepted change: durable, diffable, no expiry (an artifact would
-  # expire and turn into "no baseline" on its own).
+  # Its own job so it can be reviewed and disabled on its own. READ-ONLY. State: a dedicated branch
+  # (visibility-audit-state), one file baseline.json, one commit per accepted change: durable, diffable, no expiry
+  # (an artifact would expire and turn into "no baseline" on its own). Only seed-baseline below ever writes it.
   visibility-changes:
     needs: audit
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -75,38 +110,44 @@ jobs:
         with:
           name: visibility-map
       - name: Read the baseline from the state branch
-        id: base
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
           if git ls-remote --exit-code --heads "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" visibility-audit-state >/dev/null 2>&1; then
             git clone -q --depth 1 --branch visibility-audit-state "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" /tmp/state
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
           fi
       - name: Flag a visibility change that came without a chart version change
-        id: changes
         run: |
           set -uo pipefail
           export LC_ALL=C
           python3 -I .github/scripts/visibility_audit.py changes \
             --baseline /tmp/state/baseline.json --current visibility-map.json
           rc=$?
-          echo "rc=$rc" >> "$GITHUB_OUTPUT"
           echo "visibility change exit code: $rc (0 none, 1 finding, 2 NO BASELINE or broken)"
           exit "$rc"
-      # Seed (or acknowledge) only on an explicit dispatch, and only from a map that completed.
-      - name: Seed or advance the baseline (dispatch with seed_baseline only)
-        if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.seed_baseline }}
+
+  # The ONLY writer, and only on an explicit dispatch with seed_baseline. The scheduled run has no write
+  # permission anywhere.
+  seed-baseline:
+    needs: audit
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.seed_baseline }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: visibility-map
+      - name: Seed or advance the baseline
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           test -s visibility-map.json
           url="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          if [ "${{ steps.base.outputs.present }}" = true ]; then
+          if git ls-remote --exit-code --heads "$url" visibility-audit-state >/dev/null 2>&1; then
+            git clone -q --depth 1 --branch visibility-audit-state "$url" /tmp/state
             cp visibility-map.json /tmp/state/baseline.json
             cd /tmp/state
           else

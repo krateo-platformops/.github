@@ -20,6 +20,10 @@ absent from the listing; cert-replay-hop appears once in the same listing, so th
 B\\A is a FINDING. A\\B is a NOTE (counted) when the package is linked to a readable repo, because the rule is
 still applied through the link; it is a FINDING when the package is unlinked (unauditable). No cause for the omission is asserted.
 
+AUTH: one short-lived GitHub App installation token per org (VISIBILITY_AUDIT_TOKEN_<ORG>), read-only
+(metadata + packages); the audit never writes. A missing, rejected (401: expired/revoked) or insufficiently
+scoped (403) credential is an AUTH failure: exit 2, named in the summary.
+
 EXIT CODES: 0 clean, 1 findings (rule breaks), 2 broken measurement or invalid input. 2 wins over 1:
 a broken audit must never read as a clean estate, and an estate with findings it could not fully
 measure must not read as "just findings". Zero repos, zero packages, an undeterminable visibility,
@@ -47,16 +51,39 @@ class Broken(Exception):
     pass
 
 
+class AuthBroken(Broken):
+    """The audit could not authenticate for an org: no credential, a rejected (expired/revoked) one, or one
+    too narrow to read what it must. Always exit 2, and named as AUTH in the summary: an audit that cannot
+    authenticate must never look like a clean estate."""
+
+
+def token_env(org):
+    return "VISIBILITY_AUDIT_TOKEN_" + org.upper().replace("-", "_")
+
+
 # ---------------------------------------------------------------- client
 class Client:
     """The only thing that touches the network. Tests substitute a fake with the same four methods."""
 
-    def __init__(self, token, api="https://api.github.com", raw="https://raw.githubusercontent.com"):
-        self.token, self.api, self.rawhost = token, api.rstrip("/"), raw.rstrip("/")
+    def __init__(self, tokens, api="https://api.github.com", raw="https://raw.githubusercontent.com"):
+        self.tokens, self.api, self.rawhost = tokens, api.rstrip("/"), raw.rstrip("/")
         self.calls = 0
 
-    def _req(self, url, data=None):
-        h = {"Authorization": "Bearer " + self.token, "Accept": "application/vnd.github+json",
+    def token_for(self, org):
+        t = self.tokens.get(org)
+        if not t:
+            raise AuthBroken("AUTH: no credential for %s (%s is empty or unset; the App token for that org was not minted)" % (org, token_env(org)))
+        return t
+
+    def _auth(self, org, st, body):
+        """401 = the credential was REJECTED (expired or revoked); 403 'not accessible' = INSUFFICIENT SCOPE."""
+        if st == 401:
+            raise AuthBroken("AUTH: the credential for %s was REJECTED (HTTP 401: expired or revoked)" % org)
+        if st == 403 and "rate limit" not in body.lower():
+            raise AuthBroken("AUTH: the credential for %s is INSUFFICIENTLY SCOPED (HTTP 403: %s)" % (org, body[:100]))
+
+    def _req(self, url, org, data=None):
+        h = {"Authorization": "Bearer " + self.token_for(org), "Accept": "application/vnd.github+json",
              "User-Agent": "krateo-visibility-audit"}
         r = urllib.request.Request(url, data=data, headers=h)
         try:
@@ -70,7 +97,9 @@ class Client:
     def get(self, path):
         """-> (status, json). Only 200 and 404 are answers; a 403/429 is a refusal, never 'absent'."""
         self.calls += 1
-        st, body = self._req(self.api + path)
+        org = path.split("/")[2]
+        st, body = self._req(self.api + path, org)
+        self._auth(org, st, body)
         if st not in (200, 404):
             raise Broken("GET %s -> HTTP %s (%s)" % (path, st, body[:120]))
         try:
@@ -90,11 +119,12 @@ class Client:
                 return out
             page += 1
 
-    def graphql(self, query):
-        st, body = self._req(self.api + "/graphql", json.dumps({"query": query}).encode())
+    def graphql(self, query, org):
+        st, body = self._req(self.api + "/graphql", org, json.dumps({"query": query}).encode())
         if st >= 500:  # one bounded retry for a gateway error; a second failure is a broken measurement
             time.sleep(5)
-            st, body = self._req(self.api + "/graphql", json.dumps({"query": query}).encode())
+            st, body = self._req(self.api + "/graphql", org, json.dumps({"query": query}).encode())
+        self._auth(org, st, body)
         if st != 200:
             raise Broken("graphql -> HTTP %s" % st)
         d = json.loads(body)
@@ -103,7 +133,8 @@ class Client:
         return d["data"]
 
     def raw(self, org, repo, path):
-        st, body = self._req("%s/%s/%s/HEAD/%s" % (self.rawhost, org, repo, path))
+        st, body = self._req("%s/%s/%s/HEAD/%s" % (self.rawhost, org, repo, path), org)
+        self._auth(org, st, body)
         if st != 200:
             raise Broken("raw %s/%s:%s -> HTTP %s" % (org, repo, path, st))
         return body
@@ -120,7 +151,7 @@ class Client:
                 'r%d: repository(owner:%s,name:%s){root:object(expression:"HEAD:"){...on Tree{entries{name}}} %s}'
                 % (n, json.dumps(org), json.dumps(r), "".join(dirq("d%d" % i, d) for i, d in enumerate(CHART_DIRS)))
                 for n, r in enumerate(batch)) + "}"
-            data = self.graphql(q)
+            data = self.graphql(q, org)
             for n, r in enumerate(batch):
                 node = data.get("r%d" % n)
                 if node is None:
@@ -354,6 +385,9 @@ def summary(rep, calls=None):
     for title, rows in (("Measurement failures (exit 2)", rep.failures), ("Findings (exit 1)", rep.findings), ("Notes", rep.notes)):
         if rows:
             L += ["", "### " + title] + ["- " + r for r in rows]
+    auth = [f for f in rep.failures if f.find("AUTH:") >= 0]
+    L.insert(2, "Authentication: %s." % ("%d org(s) could NOT authenticate (no, rejected or insufficiently scoped credential); this is exit 2, not a clean estate" % len(auth)
+                                         if auth else "every org authenticated"))
     L += ["", "RESULT: exit %d" % rc]
     return "\n".join(L)
 
@@ -414,10 +448,8 @@ def main(argv=None, client=None):
             allow, windows = load_allowlist(args.allowlist), load_windows(args.windows)
             today = parse_date(args.today, "--today") if args.today else datetime.datetime.now(datetime.timezone.utc).date()
             if client is None:
-                tok = os.environ.get("GH_TOKEN", "")
-                if not tok:
-                    raise Broken("GH_TOKEN is not set; the audit cannot read other organisations' private repos")
-                client = Client(tok, os.environ.get("GITHUB_API_URL", "https://api.github.com"))
+                client = Client({o: os.environ.get(token_env(o), "") for o in DEFAULT_ORGS + [x for x in args.orgs.split(",") if x]},
+                                os.environ.get("GITHUB_API_URL", "https://api.github.com"))
             rep, full = run_audit(client, [o for o in args.orgs.split(",") if o], allow, windows, today)
         except Broken as e:
             rep = Report()

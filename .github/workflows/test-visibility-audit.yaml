@@ -46,3 +46,32 @@ jobs:
           print(len(m.load_allowlist(".github/visibility-audit/allowlist.json")), "allowlist entries valid")
           print(len(m.load_windows(".github/visibility-audit/windows.json")), "windows valid")
           PY
+      - name: the daily run holds no write permission and no standing credential; only the seed job writes
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install --quiet "pyyaml==6.0.2"
+          PYTHONDONTWRITEBYTECODE=1 /tmp/venv/bin/python -I - <<'PY'
+          import yaml
+          t = open(".github/workflows/visibility-audit.yaml").read()
+          d = yaml.safe_load(t)
+          bad = []
+          top = d.get("permissions") or {}
+          if any(v == "write" for v in top.values()):
+              bad.append("top-level write permission")
+          for name, j in d["jobs"].items():
+              w = [k for k, v in (j.get("permissions") or {}).items() if v == "write"]
+              if w and name != "seed-baseline":
+                  bad.append("job %s holds write: %s" % (name, w))
+          seed = d["jobs"]["seed-baseline"]
+          if "inputs.seed_baseline" not in seed["if"]:
+              bad.append("seed-baseline is not gated on the dispatch input")
+          if "VISIBILITY_AUDIT_TOKEN}" in t or "secrets.VISIBILITY_AUDIT_TOKEN " in t:
+              bad.append("the PAT secret is still referenced")
+          for s in ("VISIBILITY_AUDIT_APP_ID", "VISIBILITY_AUDIT_APP_KEY"):
+              if t.count("secrets." + s) != 3:
+                  bad.append("%s is not used by exactly three mint steps" % s)
+          if bad:
+              raise SystemExit("FAIL: " + "; ".join(bad))
+          print("ok: only seed-baseline writes; three App mint steps; no PAT")
+          PY
