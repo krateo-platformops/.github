@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""release-oci.yaml: `index_channel: auto` and `index_charts`.
+
+Runs the marked blocks of the workflow as written (never a copy):
+  1. index preflight: auto is accepted (with the blueprints registry and a token), a typo is refused, auto without
+     a token or with another registry is refused, index_charts with none or with a malformed name is refused,
+     and the token is never printed;
+  2. index selection + index gate call + index charts output, over a real directory of charts and a gate stub that
+     records what it was asked to check: the derived channel of each chart, the per-channel gate, the selection,
+     a misspelt selection, a selection of nothing, and the single-channel / no-selection path (one gate call over
+     `dist`, as before);
+  3. structure: every `index_channel` test in the file lands `auto` on the indexed side.
+Each refusal arm has a control that is accepted by the same harness, so a harness that refuses everything cannot pass.
+"""
+import json, os, re, subprocess, sys, tempfile, textwrap
+import yaml
+
+ROOT = sys.argv[1] if len(sys.argv) > 1 else "."
+TEXT = open(os.path.join(ROOT, ".github", "workflows", "release-oci.yaml")).read()
+bad = []
+ARMS = 0
+EXPECTED_ARMS = 36
+
+
+def blk(begin, end):
+    m = re.search(r"\n[ \t]*# BEGIN " + begin + r".*?\n(.*?)\n[ \t]*# END " + end, TEXT, re.S)
+    if not m:
+        sys.exit("VOID: block '%s' is not marked" % begin)
+    return textwrap.dedent(m.group(1))
+
+
+def check(label, ok, detail=""):
+    global ARMS
+    ARMS += 1
+    print(("ok   " if ok else "FAIL ") + label)
+    if not ok:
+        bad.append(label)
+        if detail:
+            print(textwrap.indent(detail, "      "))
+
+
+# 1. preflight ---------------------------------------------------------------------------------------------
+TOKEN = "ghp_" + "A1b2C3d4" * 4
+BP = "oci://ghcr.io/krateo-blueprints/charts"
+PO = "oci://ghcr.io/krateo-platformops/charts"
+pre = blk("index preflight", "index preflight")
+
+
+def preflight(channel, token=TOKEN, oci=BP, caller="krateo-blueprints/x", charts=None):
+    env = {"PATH": os.environ["PATH"], "INDEX_CHANNEL": channel, "CHARTS_PUBLISH_TOKEN": token, "OCI_REPO": oci,
+           "CALLER_REPO": caller}
+    if charts is not None:
+        env["INDEX_CHARTS"] = charts
+    p = subprocess.run(["bash", "-c", pre], env=env, capture_output=True, text=True)
+    return p.returncode, p.stdout + p.stderr
+
+
+for label, kw, refused in (
+    ("auto with a token and the blueprints registry", dict(channel="auto"), False),
+    ("auto from outside krateo-blueprints with the blueprints registry", dict(channel="auto", caller="krateo-agentiko/y"), False),
+    ("a typo (blueprint) is still refused", dict(channel="blueprint"), True),
+    ("an uppercase channel (Auto) is refused", dict(channel="Auto"), True),
+    ("auto without a token", dict(channel="auto", token=""), True),
+    ("auto with a trailing-newline token", dict(channel="auto", token=TOKEN + "\n"), True),
+    ("auto with krateo-platformops' registry", dict(channel="auto", oci=PO), True),
+    ("blueprints with index_charts", dict(channel="blueprints", charts="a b"), False),
+    ("auto with index_charts", dict(channel="auto", charts="a  b"), False),
+    ("index_charts empty on none", dict(channel="none", token="", oci=PO, caller="krateo-platformops/z", charts=""), False),
+    ("index_charts blank on none", dict(channel="none", token="", oci=PO, caller="krateo-platformops/z", charts="  "), False),
+    ("index_charts with none", dict(channel="none", token="", oci=PO, caller="krateo-platformops/z", charts="a"), True),
+    ("index_charts with a comma", dict(channel="auto", charts="a,b"), True),
+    ("index_charts with a quote", dict(channel="auto", charts="a 'b"), True),
+):
+    rc, out = preflight(**kw)
+    leaked = kw.get("token", TOKEN).strip() and kw.get("token", TOKEN).strip() in out
+    check(("refuses: " if refused else "accepts: ") + label, ((rc != 0) if refused else (rc == 0)) and not leaked, out)
+
+# 2. selection, gate and output, over real charts -----------------------------------------------------------
+sel = blk("index selection", "index selection")
+gate = blk("index gate call", "index gate call")
+outb = blk("index charts output", "index charts output")
+work = tempfile.mkdtemp()
+# <name> -> (has a CompositionDefinition, krateo.io/kind annotation)
+CHARTS = {"app": (True, ""), "pageset": (True, "page-set"), "operator": (False, ""), "operator-crds": (False, ""), "other": (True, "something-else")}
+for name, (hascd, kind) in CHARTS.items():
+    os.makedirs(os.path.join(work, name))
+    ann = f"annotations:\n  krateo.io/kind: {kind}\n" if kind else ""
+    open(os.path.join(work, name, "Chart.yaml"), "w").write(f"apiVersion: v2\nname: {name}\nversion: 1.0.0\n{ann}")
+    os.makedirs(os.path.join(work, "dist"), exist_ok=True)
+    open(os.path.join(work, "dist", f"{name}-1.0.0.tgz"), "w").write("x")
+GATE_STUB = os.path.join(work, "gate-stub.sh")
+open(GATE_STUB, "w").write('#!/usr/bin/env bash\necho "GATE channel=${CHANNEL} dir=$(basename "$1") files=$(ls "$1" | tr "\\n" " ")"\n'
+                           '[ "${GATE_FAIL:-}" = "${CHANNEL}" ] && exit 1\nexit 0\n')
+
+
+def harness(channel, charts_sel="", gate_fail="", skip_blocks=(), pushed=None):
+    names = list(CHARTS)
+    cd = "\n".join(f'cd_of["{n}"]="{"x/compositiondefinition.yaml" if CHARTS[n][0] else ""}"' for n in names)
+    tg = " ".join(f'[{n}]="{work}/dist/{n}-1.0.0.tgz"' for n in names)
+    ok_names = names if pushed is None else pushed
+    okd = " ".join(f"[{n}]=1" for n in ok_names)
+    parts = {"sel": sel, "gate": gate, "out": outb}
+    body = "\n".join("" if k in skip_blocks else v for k, v in parts.items())
+    prog = (f'set -euo pipefail\ncd "{work}"\ncharts=({" ".join(names)})\ndeclare -A cd_of=()\n{cd}\n'
+            f'declare -A tgz_of=({tg})\ndeclare -A ok_of=({okd})\nGITHUB_REPOSITORY=o/r\nGITHUB_OUTPUT="{work}/out"; : > "$GITHUB_OUTPUT"\n{body}\n')
+    # tar -xzOf of a real archive is needed by the output block; build real ones for the pushed charts
+    for n in names:
+        subprocess.run(["tar", "czf", f"dist/{n}-1.0.0.tgz", f"{n}/Chart.yaml"], cwd=work, check=True)
+    env = {"PATH": os.environ["PATH"], "INDEX_CHANNEL": channel, "INDEX_CHARTS": charts_sel, "INDEX_GATE": GATE_STUB,
+           "GATE_FAIL": gate_fail}
+    p = subprocess.run(["bash", "-c", prog], env=env, capture_output=True, text=True)
+    o = open(f"{work}/out").read()
+    m = re.search(r"^index_charts=(.*)$", o, re.M)
+    return p.returncode, p.stdout + p.stderr, (json.loads(m.group(1)) if m else None)
+
+
+def chmap(res):
+    return {e["name"]: e["channel"] for e in (res or [])}
+
+
+rc, out, res = harness("auto")
+want = {"app": "blueprints", "pageset": "pages", "operator": "operators", "operator-crds": "operators", "other": "blueprints"}
+check("auto derives blueprints / pages / operators per chart", rc == 0 and chmap(res) == want, out + str(res))
+gl = [l for l in out.splitlines() if l.startswith("GATE")]
+check("auto gates each channel's charts, in its own directory, for that channel",
+      len(gl) == 3 and "GATE channel=blueprints dir=blueprints files=app-1.0.0.tgz other-1.0.0.tgz" in gl[0]
+      and "GATE channel=pages dir=pages files=pageset-1.0.0.tgz" in gl[1]
+      and "GATE channel=operators dir=operators files=operator-1.0.0.tgz operator-crds-1.0.0.tgz" in gl[2], out)
+rc, out, _ = harness("auto", gate_fail="pages")
+check("auto: a channel the gate refuses stops the release before the push", rc != 0 and "refuse these charts in pages" in out, out)
+rc, out, _ = harness("auto", gate_fail="pages", skip_blocks=("gate",))
+check("control: without the gate call the same refusal is not seen", rc == 0, out)
+
+rc, out, res = harness("blueprints")
+gl = [l for l in out.splitlines() if l.startswith("GATE")]
+check("a fixed channel with no selection: ONE gate call over dist, every chart indexed in that channel",
+      rc == 0 and gl == ["GATE channel=blueprints dir=dist files=app-1.0.0.tgz operator-1.0.0.tgz operator-crds-1.0.0.tgz other-1.0.0.tgz pageset-1.0.0.tgz "]
+      and set(chmap(res).values()) == {"blueprints"} and len(res) == 5, out + str(res))
+for ch in ("pages", "operators"):
+    rc, out, res = harness(ch)
+    check(f"a fixed channel ({ch}) is applied to every chart, never derived", rc == 0 and set(chmap(res).values()) == {ch} and len(res) == 5, out)
+rc, out, res = harness("none")
+check("none: no gate call and nothing indexed", rc == 0 and "GATE" not in out and res == [], out + str(res))
+
+rc, out, res = harness("blueprints", charts_sel="app other")
+gl = [l for l in out.splitlines() if l.startswith("GATE")]
+check("index_charts: only the named charts are gated and indexed; the rest are not",
+      rc == 0 and sorted(chmap(res)) == ["app", "other"] and gl == ["GATE channel=blueprints dir=blueprints files=app-1.0.0.tgz other-1.0.0.tgz "], out + str(res))
+rc, out, res = harness("auto", charts_sel="operator pageset")
+check("auto with index_charts: derived channel, restricted to the named charts",
+      rc == 0 and chmap(res) == {"operator": "operators", "pageset": "pages"}, out + str(res))
+rc, out, res = harness("auto", charts_sel="pageset")
+gl = [l for l in out.splitlines() if l.startswith("GATE")]
+check("an unindexed chart is not put through the gate", rc == 0 and len(gl) == 1 and "operator" not in gl[0], out)
+rc, out, _ = harness("auto", charts_sel="app apps")
+check("index_charts naming a chart that was not discovered is refused", rc != 0 and "'apps'" in out and "Nothing is pushed" in out, out)
+rc, out, _ = harness("auto", charts_sel="app", skip_blocks=())
+check("control: the same call with every name real is accepted", rc == 0, out)
+rc, out, res = harness("auto", pushed=["app", "operator"])
+check("the output lists only charts that were pushed (a failed push is never indexed)", rc == 0 and sorted(chmap(res)) == ["app", "operator"], out)
+rc, out, res = harness("auto", charts_sel="app", pushed=["operator"])
+check("a selected chart that was not pushed yields nothing to index", rc == 0 and res == [], out + str(res))
+rc, out, res = harness("blueprints", charts_sel="   ")
+check("blank index_charts is unset: everything indexed", rc == 0 and len(res) == 5, out)
+
+# 3. structure ---------------------------------------------------------------------------------------------
+wf = yaml.safe_load(TEXT)
+jobs = wf["jobs"]
+on = wf.get(True) or wf.get("on")
+inputs = on["workflow_call"]["inputs"]
+check("index_charts is an optional string input defaulting to empty", inputs.get("index_charts", {}).get("default") == "" and inputs["index_charts"]["type"] == "string" and not inputs["index_charts"].get("required"))
+check("index_channel is still required", inputs["index_channel"].get("required") is True)
+lines = [l for l in TEXT.splitlines() if re.search(r"INDEX_CHANNEL|index_channel", l) and not l.lstrip().startswith("#")]
+# every test against none is "is not none" (indexed side, auto included) or "is none"; none of them lists channels by name
+named = [l for l in lines if re.search(r"blueprints\|pages\|operators", l) and "auto" not in l]
+check("every channel list in executable code names auto (the only lists are the validation and the registry rule)", named == [], "\n".join(named))
+pa = jobs["publish-index-pages"]["needs"]; po = jobs["publish-index-operators"]["needs"]
+check("the auto publishes are chained, never concurrent", "publish-index-blueprints" in pa and {"publish-index-blueprints", "publish-index-pages"} <= set(po))
+check("publish-index (fixed channel) is skipped for auto and the auto jobs for a fixed channel",
+      "!= 'auto'" in jobs["publish-index"]["if"] and all("== 'auto'" in jobs[j]["if"] for j in ("publish-index-blueprints", "publish-index-pages", "publish-index-operators")))
+pins = re.findall(r"uses:\s*krateo-blueprints/charts/\.github/(?:workflows/release-preflight\.yaml|workflows/publish-chart\.yaml|actions/index-gate)@([0-9a-f]{40})", TEXT)
+check("every charts-repo use (including the three added) is one 40-hex pin", len(pins) == 6 and len(set(pins)) == 1)
+print("arms: %d of %d" % (ARMS, EXPECTED_ARMS))
+if ARMS != EXPECTED_ARMS:
+    print("UNREADABLE SUITE: arm count differs"); sys.exit(2)
+if bad:
+    print("%d failed" % len(bad)); sys.exit(1)
+print("all hold")

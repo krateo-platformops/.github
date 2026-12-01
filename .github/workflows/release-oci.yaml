@@ -304,23 +304,53 @@
 # `false` publishes); and `ref: <full SHA>`, the commit the version was derived from. Without `ref` a dispatch
 # would package the head of the branch it ran on while stamping a version derived from the requested commit.
 #
-# index_channel (REQUIRED, 2.0.0): blueprints, pages, operators, or none. A chart left out of the
+# index_channel (REQUIRED, 2.0.0): blueprints, pages, operators, auto, or none. A chart left out of the
 # krateo-blueprints index must be a statement someone wrote (`none`), not an omitted input: an optional
 # check silently protects nothing for a caller who forgets it, and that is how a chart ends up pushed but
-# never indexed (github-provider-kog#111). For any channel but none, before anything is pushed:
+# never indexed (github-provider-kog#111). Any other value is an INDEXED release, `auto` included. For any
+# channel but none, before anything is pushed:
 #   • the index-preflight job refuses an absent `charts_publish_token` secret and one containing whitespace
 #     anywhere (a trailing newline breaks the publisher after the push). It tests presence and shape only and
 #     never prints or uses the value: a green check does NOT prove the token is valid or correctly scoped;
 #   • every package passes the index's own content gate (krateo-blueprints/charts index-gate, the definition
 #     publish-chart runs: right channel, complete archive, sources, plain version), so a chart the index
 #     would refuse never reaches the registry.
-# And after the push (not in a dry run), EVERY chart of the release is indexed here, so one call both
-# pushes and indexes: the collect job pulls each back from GHCR at its version, so the index stores the
+# And after the push (not in a dry run), EVERY chart of the release is indexed here (unless `index_charts`
+# narrows the set, below), so one call both pushes and indexes: the collect job pulls each back from GHCR at its version, so the index stores the
 # registry's exact bytes (PUBLISHING.md rule 1; a repackage has fresh mtimes), and publish-index calls
 # krateo-blueprints/charts publish-chart with them. A chart skipped as already published IS sent too: if an
 # earlier run pushed it and then failed to index it, re-running the release is what finishes that half-done
 # release, and the publisher is idempotent for the repository that owns a version (it re-stores the same
 # bytes, and an already-indexed version changes nothing). It refuses only another repository's version.
+#
+# index_channel: auto (3.2.0), for a repository whose charts belong to MORE THAN ONE channel in one release. A
+# fixed channel is applied to every chart this workflow discovers, so such a repository could not call it at all.
+# With `auto` the channel is derived PER CHART from the chart's own content, by the rule PUBLISHING.md rule 2
+# states ("the channel follows from the content") and five repositories already carried in their own release
+# workflow before this one took it over (krateo-blueprints rook-ceph-blueprint, seaweedfs-blueprint,
+# ingress-blueprint, mariadb-operator-blueprint, rabbitmq-operator-blueprint):
+#   • the chart ships no CompositionDefinition            -> operators
+#   • it ships one and Chart.yaml carries the annotation
+#     `krateo.io/kind: page-set`                          -> pages
+#   • it ships one, anything else                         -> blueprints
+# "Ships a CompositionDefinition" is the same question the packaging step already asks (ship-cd.sh `source`: a
+# compositiondefinition.yaml beside Chart.yaml, or in its parent), and the annotation is read from the chart's
+# own source Chart.yaml. Each channel's charts are then put through the index's own content gate for THAT
+# channel before anything is pushed, and indexed by one publish-chart call per channel after the push. The
+# calls run one after another, never together: they share the index's single concurrency group, which keeps
+# only one waiting run, so two at once would cancel one. A channel that fails stops the ones after it; the
+# charts are already in the registry and a re-run finishes the rest (the publisher is idempotent).
+# `auto` is an indexed release in every respect: charts_publish_token is required, `ref` is refused, a
+# pre-release is refused, and oci_repo must be the krateo-blueprints registry (an `auto` release may contain
+# blueprints or pages, which are installed from there). A typo such as `blueprint` is still refused.
+#
+# index_charts (3.2.0, optional): a space-separated list of chart names (the `name:` in each Chart.yaml). Empty
+# (the default) is exactly the behaviour above: every discovered chart is indexed. When set, ONLY those charts
+# are indexed (and gated, and collected); every other discovered chart is still packaged and pushed to GHCR
+# with the same guards, but is deliberately not indexed. For a repository that publishes some charts to the
+# registry only. Every name must be a chart this release discovered, so a misspelling is refused before anything
+# is pushed instead of silently leaving a chart out of the index; it is refused with index_channel none (there is
+# nothing to select from), and it must leave at least one chart to index (to index nothing, use none).
 #
 # Migrating to 3.0.0 (dry_run is `auto | true | false`; an empty value is refused):
 #   `auto` publishes only on a push of a tag. Every other trigger rehearses, so a caller that releases from
@@ -396,9 +426,13 @@ on:
         type: string
         default: "auto"
       index_channel:
-        description: "The krateo-blueprints index channel these charts are published to: blueprints, pages, operators, or none (deliberately not indexed). Required (see the header)."
+        description: "The krateo-blueprints index channel these charts are published to: blueprints, pages, operators, none (deliberately not indexed), or auto (the channel is derived per chart from its content: no CompositionDefinition is operators, krateo.io/kind page-set is pages, otherwise blueprints). Required (see the header)."
         type: string
         required: true
+      index_charts:
+        description: "Optional, space-separated chart names. When set, only these charts are indexed; every other discovered chart is pushed to GHCR but not indexed. Empty (default): every discovered chart is indexed. Not with index_channel none. See the header."
+        type: string
+        default: ""
       preflight_working_directory:
         description: "Directory holding hack/release-preflight, relative to the repository root (PUBLISHING.md rule 12)."
         type: string
@@ -422,7 +456,7 @@ on:
 
     secrets:
       charts_publish_token:
-        description: "CHARTS_PUBLISH_TOKEN, required for any index_channel but none. Checked for presence and shape only, never used here."
+        description: "CHARTS_PUBLISH_TOKEN, required for any index_channel but none (auto included). Checked for presence and shape only, never used here."
         required: false
 
 permissions:
@@ -479,7 +513,7 @@ jobs:
           if [ -n "${REF_INPUT}" ]; then
             # Two refusals, NOT redundant: each catches a case the other lets through. A tag push with ref and
             # index_channel none passes the index rule and is caught only by the tag rule; a dispatch with
-            # index_channel blueprints (or pages, operators) and ref passes the tag rule and is caught only by
+            # index_channel blueprints (or pages, operators, auto) and ref passes the tag rule and is caught only by
             # the index rule. Each message names the rule that fired.
             if [ "${EVENT_NAME}" = push ] && [ "${REF_TYPE}" = tag ]; then
               echo "::error::ref is not allowed on a tag push: a tag release publishes the tag's own commit. Nothing is built or pushed."; exit 1
@@ -517,6 +551,7 @@ jobs:
       - name: Index channel and token
         env:
           INDEX_CHANNEL: ${{ inputs.index_channel }}
+          INDEX_CHARTS: ${{ inputs.index_charts }}
           CHARTS_PUBLISH_TOKEN: ${{ secrets.charts_publish_token }}
           OCI_REPO: ${{ inputs.oci_repo }}
           # The CALLING repository (in a reusable workflow the github context is the caller's), so the
@@ -526,13 +561,27 @@ jobs:
           # BEGIN index preflight (.github/scripts/release_oci_index_test.py runs it, and deletes it)
           set -euo pipefail
           case "${INDEX_CHANNEL}" in
-            blueprints|pages|operators|none) ;;
-            *) echo "::error::index_channel '${INDEX_CHANNEL}' is not blueprints, pages, operators or none. Nothing is pushed."; exit 1 ;;
+            blueprints|pages|operators|auto|none) ;;
+            *) echo "::error::index_channel '${INDEX_CHANNEL}' is not blueprints, pages, operators, auto or none. Nothing is pushed."; exit 1 ;;
           esac
+          # index_charts selects among the charts that are indexed, so it means nothing with none, and its
+          # names are plain chart names (a name is matched against the discovered charts later, here only its
+          # shape is checked, so a stray comma or quote is named rather than silently never matching).
+          ic="${INDEX_CHARTS:-}"
+          if [ -n "${ic//[[:space:]]/}" ]; then
+            if [ "${INDEX_CHANNEL}" = none ]; then
+              echo "::error::index_charts is set but index_channel is none: nothing is indexed, so there is nothing to select. Drop index_charts, or name the channel. Nothing is pushed."; exit 1
+            fi
+            for n in ${ic}; do
+              if ! [[ "${n}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+                echo "::error::index_charts entry '${n}' is not a chart name (letters, digits, '.', '_' and '-'; separate names with spaces). Nothing is pushed."; exit 1
+              fi
+            done
+          fi
           # Where these charts are pushed, checked for EVERY channel and before the `none` early exit below,
           # because publishing into the wrong organisation is silent: every step stays green and the charts
           # simply land in someone else's registry.
-          #   blueprints|pages: a blueprint or a page set is installed from the krateo-blueprints registry (its
+          #   blueprints|pages|auto: a blueprint or a page set is installed from the krateo-blueprints registry (its
           #     CompositionDefinition names it), so it is pushed there whoever calls. oci_repo's default is
           #     krateo-platformops', and taking it would push into the wrong organisation. Compared as written
           #     (an old org name still resolves).
@@ -543,7 +592,7 @@ jobs:
           #     github.repository rather than a hard-coded org, so the check is satisfiable in every
           #     organisation that calls this workflow.
           case "${INDEX_CHANNEL}" in
-            blueprints|pages)
+            blueprints|pages|auto)
               if [ "${OCI_REPO%/}" != "oci://ghcr.io/krateo-blueprints/charts" ]; then
                 echo "::error::index_channel ${INDEX_CHANNEL} publishes to oci://ghcr.io/krateo-blueprints/charts, but oci_repo is '${OCI_REPO}' (its default is krateo-platformops'). Set oci_repo explicitly. Nothing is pushed."
                 exit 1
@@ -609,6 +658,8 @@ jobs:
       # Every chart of this release, as a JSON array of {name, version}: pushed by this run, or already
       # published with identical contents (see the header).
       release_charts: ${{ steps.release.outputs.release_charts }}
+      # The subset of release_charts that is INDEXED, each with the channel it goes to: [{name, version, channel}].
+      index_charts: ${{ steps.release.outputs.index_charts }}
     runs-on: ubuntu-latest
     # One check-and-push at a time per repository. Without it, two releases of one repo that overlap,
     # e.g. two tags pushed close together, or a tag and a workflow_dispatch, could both find a
@@ -806,6 +857,7 @@ jobs:
           SRC_REF: ${{ needs.mode.outputs.src_ref }}
           DRY_RUN: ${{ needs.mode.outputs.dry_run }}
           INDEX_CHANNEL: ${{ inputs.index_channel }}
+          INDEX_CHARTS: ${{ inputs.index_charts }}
           INDEX_GATE: ${{ steps.index-gate.outputs.path }}
           VENDORED_DEPENDENCIES: ${{ inputs.vendored_dependencies }}
         run: |
@@ -838,6 +890,8 @@ jobs:
           dist_without_cd="$(mktemp -d)"
           declare -A tgz_of=()
           declare -A without_cd_of=()
+          # The CompositionDefinition each chart ships ('' when none): what `index_channel: auto` derives from.
+          declare -A cd_of=()
           # Which placeholder each chart's appVersion authored, and the value this run resolves for it (see
           # "appVersion, after the push" in the header). appimg_charts holds the charts the app-version input
           # gate below is conditional on.
@@ -1019,6 +1073,7 @@ jobs:
             # package is what tells "published before the file shipped" apart from "changed without a
             # bump". It is never pushed. A chart without one is packaged exactly as before.
             cd_src="$(bash "${SHIP_CD}" source "${d}")"
+            cd_of["${d}"]="${cd_src}"
             if [ -n "${cd_src}" ]; then
               hidden=""
               if [ "${cd_src}" -ef "${d}/compositiondefinition.yaml" ]; then
@@ -1134,16 +1189,103 @@ jobs:
           fi
           # END app-version input gate
 
+          # BEGIN index selection (.github/scripts/release_oci_index_channel_test.py runs it)
+          # Which channel each chart is indexed in ('' = not indexed), decided ONCE, before anything is pushed, and
+          # read again after the push (the `index_charts` output) so the gate and the publisher cannot disagree.
+          #   none            -> '' for every chart
+          #   blueprints|pages|operators -> that channel for every chart
+          #   auto            -> derived from the chart's content (see the header): no CompositionDefinition is
+          #                      operators, krateo.io/kind page-set is pages, anything else is blueprints
+          # then `index_charts`, when set, empties the channel of every chart not named in it. A name that is no
+          # discovered chart is refused: a typo must not leave a chart out of the index in silence.
+          ic="${INDEX_CHARTS:-}"
+          declare -A channel_of=()
+          declare -A name_of=()
+          for d in "${charts[@]}"; do
+            name_of["${d}"]="$(yq -r '.name' "${d}/Chart.yaml")"
+            case "${INDEX_CHANNEL:-none}" in
+              none) ch="" ;;
+              auto)
+                if [ -z "${cd_of[${d}]:-}" ]; then
+                  ch=operators
+                elif [ "$(yq -r '.annotations."krateo.io/kind" // ""' "${d}/Chart.yaml")" = page-set ]; then
+                  ch=pages
+                else
+                  ch=blueprints
+                fi ;;
+              *) ch="${INDEX_CHANNEL}" ;;
+            esac
+            channel_of["${d}"]="${ch}"
+          done
+          if [ -n "${ic//[[:space:]]/}" ]; then
+            for n in ${ic}; do
+              found=""
+              for d in "${charts[@]}"; do
+                if [ "${name_of[${d}]}" = "${n}" ]; then found=1; fi
+              done
+              if [ -z "${found}" ]; then
+                known=""
+                for d in "${charts[@]}"; do known="${known} ${name_of[${d}]}"; done
+                echo "::error::index_charts names '${n}', which is not a chart this release discovered (discovered:${known}). Nothing is pushed."
+                exit 1
+              fi
+            done
+            selected=0
+            for d in "${charts[@]}"; do
+              keep=""
+              for n in ${ic}; do
+                if [ "${name_of[${d}]}" = "${n}" ]; then keep=1; fi
+              done
+              if [ -z "${keep}" ]; then
+                if [ -n "${channel_of[${d}]}" ]; then echo "not indexed (not in index_charts): ${name_of[${d}]}"; fi
+                channel_of["${d}"]=""
+              else
+                selected=$(( selected + 1 ))
+              fi
+            done
+            if [ "${selected}" -eq 0 ]; then
+              echo "::error::index_charts selects no chart. To index nothing, call with index_channel: none. Nothing is pushed."
+              exit 1
+            fi
+          fi
+          # END index selection
+
           # BEGIN index gate call (.github/scripts/release_oci_index_test.py checks its place and guard)
           # The index's own rules, on every package, before anything is pushed (see the header). The input is
           # required, so the default below is never reached in a release; it exists for the step's self-tests.
           if [ "${INDEX_CHANNEL:-none}" != none ]; then
-            echo "::group::index gate (${INDEX_CHANNEL})"
-            if ! CHANNEL="${INDEX_CHANNEL}" SRC="${GITHUB_REPOSITORY}" bash "${INDEX_GATE}" dist; then
-              echo "::error::the index would refuse these charts in ${INDEX_CHANNEL} (above). Nothing is pushed."
-              exit 1
+            if [ "${INDEX_CHANNEL}" != auto ] && [ -z "${ic//[[:space:]]/}" ]; then
+              # A fixed channel and no selection: every package, one gate, exactly as before.
+              echo "::group::index gate (${INDEX_CHANNEL})"
+              if ! CHANNEL="${INDEX_CHANNEL}" SRC="${GITHUB_REPOSITORY}" bash "${INDEX_GATE}" dist; then
+                echo "::error::the index would refuse these charts in ${INDEX_CHANNEL} (above). Nothing is pushed."
+                exit 1
+              fi
+              echo "::endgroup::"
+            else
+              # Derived channels and/or a selection: the gate takes one channel and one directory, so each
+              # channel's INDEXED packages are staged on their own and gated for that channel. A package that
+              # is not indexed is not staged: the index will never see it, so its rules do not apply to it.
+              gate_stage="$(mktemp -d)"
+              for ch in blueprints pages operators; do
+                mkdir -p "${gate_stage}/${ch}"
+                staged=0
+                for d in "${charts[@]}"; do
+                  if [ "${channel_of[${d}]}" = "${ch}" ]; then
+                    cp "${tgz_of[${d}]}" "${gate_stage}/${ch}/"
+                    staged=$(( staged + 1 ))
+                  fi
+                done
+                if [ "${staged}" -gt 0 ]; then
+                  echo "::group::index gate (${ch}, ${staged} chart(s))"
+                  if ! CHANNEL="${ch}" SRC="${GITHUB_REPOSITORY}" bash "${INDEX_GATE}" "${gate_stage}/${ch}"; then
+                    echo "::error::the index would refuse these charts in ${ch} (above). Nothing is pushed."
+                    exit 1
+                  fi
+                  echo "::endgroup::"
+                fi
+              done
             fi
-            echo "::endgroup::"
           fi
           # END index gate call
 
@@ -1264,6 +1406,20 @@ jobs:
           echo "release_charts=${release_charts}" >> "${GITHUB_OUTPUT:-/dev/null}"
           echo "to index: ${release_charts}"
           # END release charts output
+
+          # BEGIN index charts output (.github/scripts/release_oci_index_channel_test.py runs it)
+          # The charts publish-index indexes: those of release_charts that have a channel (see `index selection`),
+          # each with it. For a fixed channel and no index_charts this is release_charts, with the channel added.
+          index_charts='[]'
+          for d in "${charts[@]}"; do
+            if [ -n "${ok_of[${d}]:-}" ] && [ -n "${channel_of[${d}]:-}" ]; then
+              meta="$(tar -xzOf "${tgz_of[${d}]}" "$(yq -r '.name' "${d}/Chart.yaml")/Chart.yaml")"
+              index_charts="$(jq -c --arg n "$(yq -r '.name' <<< "${meta}")" --arg v "$(yq -r '.version' <<< "${meta}")" --arg c "${channel_of[${d}]}" '. + [{name: $n, version: $v, channel: $c}]' <<< "${index_charts}")"
+            fi
+          done
+          echo "index_charts=${index_charts}" >> "${GITHUB_OUTPUT:-/dev/null}"
+          echo "to index: ${index_charts}"
+          # END index charts output
 
           # BEGIN appVersion expectations (.github/scripts/release_oci_appversion_test.py runs it)
           # What the step after the push verifies against the registry: for every chart published at this version,
@@ -1549,18 +1705,21 @@ jobs:
           path: dist/*.tgz
           if-no-files-found: error
 
-  # Pull back from GHCR exactly the release's charts (pushed by this run or already published), so the index stores
-  # the registry's bytes (see the header).
+  # Pull back from GHCR exactly the charts to INDEX (every chart of the release, or the `index_charts` selection),
+  # so the index stores the registry's bytes (see the header).
   collect:
     needs: [mode, package-and-push]
-    if: ${{ inputs.index_channel != 'none' && needs.mode.outputs.dry_run != 'true' && needs.package-and-push.outputs.release_charts != '[]' }}
+    if: ${{ inputs.index_channel != 'none' && needs.mode.outputs.dry_run != 'true' && needs.package-and-push.outputs.release_charts != '[]' && needs.package-and-push.outputs.index_charts != '[]' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: read
+    outputs:
+      # The channels that have charts to index, as a JSON array: what `auto` publishes, one call per channel.
+      channels: ${{ steps.pull.outputs.channels }}
     env:
       OCI_REPO: ${{ inputs.oci_repo }}
-      RELEASE_CHARTS: ${{ needs.package-and-push.outputs.release_charts }}
+      INDEX_CHARTS_JSON: ${{ needs.package-and-push.outputs.index_charts }}
     steps:
       - name: Helm setup
         uses: azure/setup-helm@v5.0.0
@@ -1568,35 +1727,105 @@ jobs:
           version: v3.19.0
       - name: Registry login
         run: echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
-      - name: Pull every chart of the release back, and assert the set
+      - name: Pull every chart to index back, and assert the set
+        id: pull
         run: |
           set -euo pipefail
           mkdir -p index-dist
           want=()
-          while IFS=$'\t' read -r name version; do
+          while IFS=$'\t' read -r name version channel; do
             helm pull "${OCI_REPO}/${name}" --version "${version}" -d index-dist
             want+=("${name}-${version}.tgz")
-          done < <(jq -r '.[] | [.name, .version] | @tsv' <<< "${RELEASE_CHARTS}")
+            # Also filed by channel, for `index_charts` callers that index more than one (auto): the flat
+            # directory above is what a fixed channel publishes, unchanged.
+            mkdir -p "index-dist-${channel}"
+            cp "index-dist/${name}-${version}.tgz" "index-dist-${channel}/"
+          done < <(jq -r '.[] | [.name, .version, .channel] | @tsv' <<< "${INDEX_CHARTS_JSON}")
           got="$(find index-dist -maxdepth 1 -type f -name '*.tgz' -exec basename {} \; | sort | tr '\n' ' ')"
           exp="$(printf '%s\n' "${want[@]}" | sort | tr '\n' ' ')"
           if [ "${got}" != "${exp}" ]; then
             echo "::error::pulled back '${got}', expected exactly '${exp}'"; exit 1
           fi
           echo "to index: ${got}"
+          echo "channels=$(jq -c '[.[].channel] | unique' <<< "${INDEX_CHARTS_JSON}")" >> "${GITHUB_OUTPUT}"
       - uses: actions/upload-artifact@v4
+        if: ${{ inputs.index_channel != 'auto' }}
         with:
           name: release-oci-index
           path: index-dist/*.tgz
           if-no-files-found: error
+      # `auto`: one artifact per channel that has charts, each holding only that channel's packages, because
+      # publish-chart indexes the whole of one artifact into one channel.
+      - uses: actions/upload-artifact@v4
+        if: ${{ inputs.index_channel == 'auto' && contains(fromJSON(steps.pull.outputs.channels), 'blueprints') }}
+        with:
+          name: release-oci-index-blueprints
+          path: index-dist-blueprints/*.tgz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: ${{ inputs.index_channel == 'auto' && contains(fromJSON(steps.pull.outputs.channels), 'pages') }}
+        with:
+          name: release-oci-index-pages
+          path: index-dist-pages/*.tgz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: ${{ inputs.index_channel == 'auto' && contains(fromJSON(steps.pull.outputs.channels), 'operators') }}
+        with:
+          name: release-oci-index-operators
+          path: index-dist-operators/*.tgz
+          if-no-files-found: error
 
   # The org's one index publisher, pinned by commit (PUBLISHING.md rule 9): it receives the publish token.
+  # A fixed channel: one call, as always.
   publish-index:
     needs: [collect]
+    if: ${{ needs.collect.result == 'success' && inputs.index_channel != 'auto' }}
     uses: krateo-blueprints/charts/.github/workflows/publish-chart.yaml@cf6280d1bd70b0bce31eea55cfb7d2aebd5102fc # main 2026-12-01
     with:
       source_repo: ${{ github.repository }}
       git_tag: ${{ inputs.chart_version || github.ref_name }}
       channel: ${{ inputs.index_channel }}
       artifact: release-oci-index
+    secrets:
+      PUBLISH_TOKEN: ${{ secrets.charts_publish_token }}
+
+  # `index_channel: auto`: the same publisher, once per channel that has charts, in a fixed order and ONE AT A TIME
+  # (each needs the one before): publish-chart's concurrency group keeps one running and one waiting run, so
+  # three calls started together would cancel one. `!cancelled()` plus the result test, rather than the
+  # implicit success(), because a channel with no charts is skipped and must not stop the ones after it; a
+  # channel that FAILED does stop them.
+  publish-index-blueprints:
+    needs: [collect]
+    if: ${{ needs.collect.result == 'success' && inputs.index_channel == 'auto' && contains(fromJSON(needs.collect.outputs.channels || '[]'), 'blueprints') }}
+    uses: krateo-blueprints/charts/.github/workflows/publish-chart.yaml@cf6280d1bd70b0bce31eea55cfb7d2aebd5102fc # main 2026-12-01
+    with:
+      source_repo: ${{ github.repository }}
+      git_tag: ${{ inputs.chart_version || github.ref_name }}
+      channel: blueprints
+      artifact: release-oci-index-blueprints
+    secrets:
+      PUBLISH_TOKEN: ${{ secrets.charts_publish_token }}
+
+  publish-index-pages:
+    needs: [collect, publish-index-blueprints]
+    if: ${{ !cancelled() && needs.collect.result == 'success' && inputs.index_channel == 'auto' && contains(fromJSON(needs.collect.outputs.channels || '[]'), 'pages') && (needs.publish-index-blueprints.result == 'success' || needs.publish-index-blueprints.result == 'skipped') }}
+    uses: krateo-blueprints/charts/.github/workflows/publish-chart.yaml@cf6280d1bd70b0bce31eea55cfb7d2aebd5102fc # main 2026-12-01
+    with:
+      source_repo: ${{ github.repository }}
+      git_tag: ${{ inputs.chart_version || github.ref_name }}
+      channel: pages
+      artifact: release-oci-index-pages
+    secrets:
+      PUBLISH_TOKEN: ${{ secrets.charts_publish_token }}
+
+  publish-index-operators:
+    needs: [collect, publish-index-blueprints, publish-index-pages]
+    if: ${{ !cancelled() && needs.collect.result == 'success' && inputs.index_channel == 'auto' && contains(fromJSON(needs.collect.outputs.channels || '[]'), 'operators') && (needs.publish-index-blueprints.result == 'success' || needs.publish-index-blueprints.result == 'skipped') && (needs.publish-index-pages.result == 'success' || needs.publish-index-pages.result == 'skipped') }}
+    uses: krateo-blueprints/charts/.github/workflows/publish-chart.yaml@cf6280d1bd70b0bce31eea55cfb7d2aebd5102fc # main 2026-12-01
+    with:
+      source_repo: ${{ github.repository }}
+      git_tag: ${{ inputs.chart_version || github.ref_name }}
+      channel: operators
+      artifact: release-oci-index-operators
     secrets:
       PUBLISH_TOKEN: ${{ secrets.charts_publish_token }}
