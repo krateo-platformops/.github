@@ -441,8 +441,10 @@ jobs:
       # already visible on the release and in git; committing it to the CHANGELOG and announcing it in
       # Slack would spread noise that has to be cleaned up by hand later.
       - name: Post to Slack
+        # Same shape as the feed step below, with an extra layer of silence: `curl -sS` WITHOUT
+        # --fail exits 0 on an HTTP 4xx/5xx, so a rejected webhook looked identical to a delivered
+        # one even before continue-on-error. --fail makes curl exit non-zero, and the rc is checked.
         if: steps.result.outputs.ok == 'true' && steps.announce.outputs.announce == 'true' && inputs.slack && env.SLACK_HOOK != ''
-        continue-on-error: true
         env:
           HOOK: ${{ secrets.SLACK_RELEASE_WEBHOOK }}
           REPO: ${{ github.repository }}
@@ -450,6 +452,8 @@ jobs:
           TAG: ${{ steps.gate.outputs.tag }}
         run: |
           set -euo pipefail
+          # The marker must not pre-exist, or a stale one reports a failure that did not happen.
+          rm -f "$RUNNER_TEMP/slack.bad"
           # A Slack section block caps at 3000 chars; send a lede and link out rather than a wall.
           head -c 2400 .release-notes/notes.md > "$RUNNER_TEMP/slack.md"
           jq -n --arg t "$REPO $TAG" --arg u "$URL" --rawfile n "$RUNNER_TEMP/slack.md" \
@@ -457,11 +461,21 @@ jobs:
                {type:"header",  text:{type:"plain_text", text:$t}},
                {type:"section", text:{type:"mrkdwn",     text:$n}},
                {type:"context", elements:[{type:"mrkdwn", text:("<"+$u+"|release>")}]}]}' \
-            | curl -sS -X POST -H 'content-type: application/json' --data-binary @- "$HOOK" >/dev/null
+            | curl -sS --fail-with-body -X POST -H 'content-type: application/json' \
+                --data-binary @- "$HOOK" >"$RUNNER_TEMP/slack.out" 2>&1 || echo "FAILED" > "$RUNNER_TEMP/slack.bad"
+          if [ -f "$RUNNER_TEMP/slack.bad" ]; then
+            echo "::warning title=Slack release post not delivered::the webhook rejected the post. The release itself is fine. Check SLACK_RELEASE_WEBHOOK."
+            sed -e "s#https://hooks.slack.com/[A-Za-z0-9/]*#***#g" "$RUNNER_TEMP/slack.out" | head -5
+          fi
 
       - name: Send to the cross-org feed
+        # The guard tests whether the token is SET, which is not whether it WORKS. An expired token
+        # is still a non-empty string, so this step ran and 401'd on every release for six weeks
+        # (RELEASE_FEED_TOKEN expired 2026-10-23) while every run stayed green, because
+        # continue-on-error swallowed it. Absence of complaints was not evidence of absence of
+        # breakage: nobody COULD notice. A failed dispatch still must not fail a release -- the feed
+        # is a comms artifact, not infrastructure -- so this exits 0, but it ANNOUNCES the failure.
         if: steps.result.outputs.ok == 'true' && steps.announce.outputs.announce == 'true' && inputs.aggregate && env.FEED_TOKEN != ''
-        continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.RELEASE_FEED_TOKEN }}
           FEED_IN: ${{ inputs.feed_repo }}
@@ -477,7 +491,26 @@ jobs:
             '{event_type:"release-note", client_payload:{repo:$repo, tag:$tag, notes:$notes}}' \
             > "$RUNNER_TEMP/dispatch.json"
           echo "filing to $FEED"
-          gh api "repos/$FEED/dispatches" --input "$RUNNER_TEMP/dispatch.json"
+          # rc to a FILE, read immediately: never `$?` after a pipe.
+          set +e
+          gh api "repos/$FEED/dispatches" --input "$RUNNER_TEMP/dispatch.json" >"$RUNNER_TEMP/feed.out" 2>&1
+          echo $? > "$RUNNER_TEMP/feed.rc"
+          set -e
+          rc=$(cat "$RUNNER_TEMP/feed.rc")
+          if [ "$rc" -ne 0 ]; then
+            echo "::warning title=Release feed not updated::dispatch to $FEED failed (exit $rc). The release itself is fine; the aggregated feed is NOT updated. The likeliest cause is an expired or revoked RELEASE_FEED_TOKEN."
+            {
+              echo "### Release feed NOT updated"
+              echo ""
+              echo "Dispatch to \`$FEED\` exited $rc. The release succeeded; the feed did not receive it."
+              echo ""
+              echo "<pre>"
+              sed -e "s/gh[pous]_[A-Za-z0-9]\{10,\}/***/g" "$RUNNER_TEMP/feed.out" | head -20
+              echo "</pre>"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "feed updated"
+          fi
 
       # LAST ON PURPOSE. By here the release exists and carries its factual body, so ending the run red
       # costs nothing but attention, and attention is the point: without it a fallback release looks
