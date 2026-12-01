@@ -46,6 +46,21 @@ def classify_http(code, n_items):
     return "unreachable"          # None (network), 429, 5xx, anything unexpected
 
 
+def classify_pull(rc, out):
+    """helm pull (exit code, FULL combined output) -> content | refused | unreachable.
+
+    CLASSIFY ON THE REGISTRY'S RESPONSE, NOT ON THE EXIT CODE. helm prints `Pulled:` and a `Digest:` once the
+    registry has served the manifest; what it does with the bytes afterwards (writing the .tgz) is irrelevant to
+    the question this arm asks, and a local disk error exits non-zero after a SUCCESSFUL authenticated fetch.
+    """
+    if "Pulled:" in out and "Digest:" in out:
+        return "content"
+    low = out.lower()
+    if rc != 0 and any(w in low for w in ("403", "401", "denied", "unauthorized", "forbidden")):
+        return "refused"
+    return "content" if rc == 0 else "unreachable"
+
+
 def arm_state(control, subject, sanity="ok"):
     """control/subject in {content, refused, unreachable}; sanity = subject credential is alive (ok|bad)."""
     if control != "content":
@@ -78,6 +93,12 @@ def self_test():
         (c(None, None) == "unreachable", "network error"),
         (c(502, None) == "unreachable", "5xx"),
         (c(429, None) == "unreachable", "rate limit"),
+        (classify_pull(1, "Pulled: ghcr.io/o/charts/x:1\nDigest: sha256:ab\nError: open /tmp/x.tgz: no such file or directory") == "content",
+         "Pulled+Digest with a non-zero exit (local write error) is content"),
+        (classify_pull(1, "Error: ... response status code 403: denied") == "refused", "denied is refused"),
+        (classify_pull(1, "Error: dial tcp: i/o timeout") == "unreachable", "network error"),
+        (classify_pull(1, "Error: open /tmp/x.tgz: no such file or directory") == "unreachable", "disk error without Pulled"),
+        (classify_pull(0, "") == "content", "clean exit"),
         (arm_state("content", "refused") == "open", "normal"),
         (arm_state("content", "content") == "closed", "gap closed"),
         (arm_state("refused", "refused") == "void", "control refused -> VOID, not open"),
@@ -127,22 +148,19 @@ def helm_pull(token):
     for k in ("CANARY_APP_TOKEN", "CANARY_PAT"):
         env.pop(k, None)
 
+    os.makedirs(os.path.join(d, "out"), exist_ok=True)   # tidiness only: classification does not depend on it
+
     def run(cmd, stdin=None):
         p = subprocess.run(cmd, input=stdin, capture_output=True, text=True, env=env, timeout=180)
-        return p.returncode, (p.stdout + p.stderr).replace(token, "***").replace("\n", " ")[:300]
+        return p.returncode, (p.stdout + p.stderr).replace(token, "***")
 
     try:
         rc, msg = run(["helm", "registry", "login", "ghcr.io", "-u", "x-access-token", "--password-stdin"], token)
         if rc != 0:
-            return "unreachable", "login: " + msg
+            return "unreachable", "login: " + msg.replace("\n", " ")[:300]
         rc, msg = run(["helm", "pull", "oci://ghcr.io/%s/charts/%s" % (ORG, CHART), "--version", CHART_VERSION,
                        "-d", os.path.join(d, "out")])
-        if rc == 0:
-            return "content", "pulled"
-        low = msg.lower()
-        if "403" in low or "401" in low or "denied" in low or "unauthorized" in low or "forbidden" in low:
-            return "refused", msg
-        return "unreachable", msg
+        return classify_pull(rc, msg), msg.replace("\n", " ")[:300]
     except Exception as e:
         return "unreachable", type(e).__name__
 
