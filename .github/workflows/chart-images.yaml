@@ -17,6 +17,17 @@
 # than the one it ran on passes it, so the check reads what ships.
 #
 # Version resolution mirrors release-oci.yaml exactly, so what is checked is what would ship.
+#
+# vendored_dependencies (optional boolean, default false): for a repository that commits its Helm subcharts as
+# archives, the same input release-oci.yaml has. false is today's behaviour, byte for byte: a chart with
+# `dependencies:` is built with `helm dependency build`, else `helm dependency update`, and if both fail it only
+# warns and renders what is there. With true no chart is built or updated and nothing is downloaded, and every
+# chart is checked before it is rendered: each dependency in its Chart.lock must have
+# `charts/<name>-<version>.tgz`, and a chart that declares `dependencies:` in Chart.yaml but has no Chart.lock is
+# refused. Any miss fails the job with `::error::<chart>: vendored_dependencies is true but <archive> is missing
+# ...`, naming the chart and the archive; a Chart.lock yq cannot parse fails too. This removes the
+# warn-and-continue path for these callers: a gate that checked nothing must not read as passing. The check lives
+# in the `# BEGIN vendored check` block and is run as written by .github/scripts/chart_images_vendored_test.py.
 name: chart-images
 
 on:
@@ -38,6 +49,10 @@ on:
         description: "The commit whose charts are checked: a full SHA, or empty for the caller's own commit (github.sha), exactly as before. release-oci passes the commit it packages, so the images checked are those of the charts that ship."
         type: string
         default: ""
+      vendored_dependencies:
+        description: "true: the repository vendors its Helm subcharts (charts/<name>-<version>.tgz next to a Chart.lock). The gate then runs NO `helm dependency build/update`, and FAILS naming the chart and the archive if any Chart.lock dependency has no archive, or a chart declares dependencies but has no Chart.lock. false (default): unchanged, every chart is built with `helm dependency build || update` as before. See `vendored_dependencies` in the header."
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -73,6 +88,7 @@ jobs:
           CHART_VERSION_IN: ${{ inputs.chart_version }}
           APP_VERSION_IN: ${{ inputs.app_version }}
           CHART_ROOT: ${{ inputs.chart_root }}
+          VENDORED_DEPENDENCIES: ${{ inputs.vendored_dependencies }}
         run: |
           set -euo pipefail
 
@@ -132,7 +148,27 @@ jobs:
             fi
             # Build dependencies as release-oci does: a chart whose dependencies are not vendored fails
             # to render, and a chart that does not render has no images to check.
-            if grep -q '^dependencies:' "$work/$name/Chart.yaml"; then
+            if [ "${VENDORED_DEPENDENCIES}" = true ]; then
+              # BEGIN vendored check (.github/scripts/chart_images_vendored_test.py runs it as written)
+              # vendored_dependencies: no build, no update, no download. The archives the lock names must
+              # already be in the chart, or this is an error: never a warning, never an unchecked chart.
+              if [ -f "$work/$name/Chart.lock" ]; then
+                # Read first, so a lock yq cannot parse fails the step (set -e) instead of reading as "no
+                # dependencies": a process substitution would hide that exit status.
+                deps="$(yq -r '.dependencies[]? | .name + "-" + .version' "$work/$name/Chart.lock")"
+                while IFS= read -r dep; do
+                  [ -n "${dep}" ] || continue
+                  if [ ! -f "$work/$name/charts/${dep}.tgz" ]; then
+                    echo "::error::${name}: vendored_dependencies is true but ${name}/charts/${dep}.tgz is missing (Chart.lock lists ${dep}). Vendor the archive; nothing is downloaded and an incomplete chart is not checked."
+                    exit 1
+                  fi
+                done <<< "${deps}"
+              elif grep -q '^dependencies:' "$work/$name/Chart.yaml"; then
+                echo "::error::${name}: vendored_dependencies is true and Chart.yaml declares dependencies, but ${name}/Chart.lock is missing, so the archives it needs cannot be named. Commit Chart.lock with the vendored archives."
+                exit 1
+              fi
+              # END vendored check
+            elif grep -q '^dependencies:' "$work/$name/Chart.yaml"; then
               helm dependency build "$work/$name" >/dev/null 2>&1 || helm dependency update "$work/$name" >/dev/null 2>&1 \
                 || echo "::warning::${name}: helm dependency build/update failed"
             fi
