@@ -17,6 +17,36 @@
       "start": "2026-12-01T18:00Z",
       "end": "2026-12-02T00:00Z",
       "reason": "fresh-history recut (rename -> new public repo -> first publish re-links the GHCR packages -> flip public)"
+    },
+    {
+      "repo": "showback",
+      "start": "2026-12-01T20:15Z",
+      "end": "2026-12-02T04:15Z",
+      "reason": "fresh-history recut (rename -> new public repo -> first publish re-links the GHCR packages -> flip public); schedule moved from 2026-12-03 to tonight, relayed by acmp as Diego's direct decision in their session -- NOT confirmed to me directly"
+    },
+    {
+      "repo": "kyverno-blueprint",
+      "start": "2026-12-01T20:15Z",
+      "end": "2026-12-02T04:15Z",
+      "reason": "fresh-history recut (rename -> new public repo -> first publish re-links the GHCR packages -> flip public); schedule moved from 2026-12-03 to tonight, relayed by acmp as Diego's direct decision in their session -- NOT confirmed to me directly"
+    },
+    {
+      "repo": "krateo-auth-blueprint",
+      "start": "2026-12-01T20:15Z",
+      "end": "2026-12-02T04:15Z",
+      "reason": "fresh-history recut (rename -> new public repo -> first publish re-links the GHCR packages -> flip public); schedule moved from 2026-12-03 to tonight, relayed by acmp as Diego's direct decision in their session -- NOT confirmed to me directly"
+    },
+    {
+      "repo": "zendesk-provider-kog",
+      "start": "2026-12-01T20:15Z",
+      "end": "2026-12-02T04:15Z",
+      "reason": "fresh-history recut (rename -> new public repo -> first publish re-links the GHCR packages -> flip public); schedule moved from 2026-12-03 to tonight, relayed by acmp as Diego's direct decision in their session -- NOT confirmed to me directly"
+    },
+    {
+      "repo": "saas",
+      "start": "2026-12-01T20:15Z",
+      "end": "2026-12-02T04:15Z",
+      "reason": "fresh-history recut (rename -> new public repo -> first publish re-links the GHCR packages -> flip public); schedule moved from 2026-12-03 to tonight, relayed by acmp as Diego's direct decision in their session -- NOT confirmed to me directly"
     }
   ]
 }
