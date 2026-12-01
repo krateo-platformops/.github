@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Audit package-versus-repository visibility across the Krateo organisations. It reports and fails; it changes nothing.
 
-    visibility_audit.py audit   --allowlist F --windows F --out-map F [--orgs a,b,c] [--today YYYY-MM-DD]
+    visibility_audit.py audit   --allowlist F --windows F --out-map F [--orgs a,b,c] [--now ISO-TIMESTAMP | --today YYYY-MM-DD]
     visibility_audit.py changes --baseline F --current F
 
 THE RULE (set by the repository owner): package visibility FOLLOWS repository visibility.
@@ -196,11 +196,34 @@ def load_allowlist(path):
     return ents
 
 
-def parse_date(s, what):
+UTC = datetime.timezone.utc
+_BARE_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def parse_when(s, what, is_end=False):
+    """A window bound or a clock reading, as an aware UTC datetime. Everything is compared in UTC.
+
+    Accepted: a bare date YYYY-MM-DD, or an ISO 8601 timestamp WITH a zone (2026-12-02T09:00Z,
+    2026-12-02T09:00:00+00:00). A timestamp with no zone is Broken: an assumed zone is a silent default.
+
+    A BARE DATE keeps the meaning it always had, the whole UTC day: as a start it is 00:00:00 of that day,
+    as an end it is 23:59:59 of that day (both inclusive).
+    """
+    if not isinstance(s, str):
+        raise Broken("%s is not an ISO date or timestamp: %r" % (what, s))
+    if _BARE_DATE.match(s):
+        try:
+            d = datetime.date.fromisoformat(s)
+        except ValueError:
+            raise Broken("%s is not an ISO date or timestamp: %r" % (what, s))
+        return datetime.datetime.combine(d, datetime.time(23, 59, 59) if is_end else datetime.time(0, 0, 0), UTC)
     try:
-        return datetime.date.fromisoformat(s)
-    except (TypeError, ValueError):
-        raise Broken("%s is not an ISO date: %r" % (what, s))
+        dt = datetime.datetime.fromisoformat(s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s)
+    except ValueError:
+        raise Broken("%s is not an ISO date or timestamp: %r" % (what, s))
+    if dt.tzinfo is None:
+        raise Broken("%s %r has NO TIMEZONE; write Z or an offset, a zone is never assumed" % (what, s))
+    return dt.astimezone(UTC)
 
 
 def load_windows(path):
@@ -216,7 +239,8 @@ def load_windows(path):
             raise Broken("window for %s has NO END DATE; an open-ended window is a permanent exception" % w["repo"])
         if not isinstance(w.get("reason"), str) or not w["reason"].strip():
             raise Broken("window for %s has no reason" % w["repo"])
-        s, e = parse_date(w.get("start"), "window start of " + w["repo"]), parse_date(w["end"], "window end of " + w["repo"])
+        s = parse_when(w.get("start"), "window start of " + w["repo"])
+        e = parse_when(w["end"], "window end of " + w["repo"], is_end=True)
         if e < s:
             raise Broken("window for %s ends before it starts" % w["repo"])
         out.append({"repo": w["repo"], "start": s, "end": e, "reason": w["reason"]})
@@ -239,7 +263,7 @@ class Report:
         return BROKEN if self.failures else (FINDINGS if self.findings else OK)
 
 
-def audit_org(client, org, allow, windows, today, rep):
+def audit_org(client, org, allow, windows, now, rep):
     c = rep.counts[org] = {"repos": 0, "A": 0, "B": 0, "A-B": 0, "A-B unlinked": 0, "B-A": 0}
     repos = client.paginate("/orgs/%s/repos?type=all" % org)
     if not repos:
@@ -300,8 +324,8 @@ def audit_org(client, org, allow, windows, today, rep):
         w = next((w for w in windows if w["repo"] == link), None)
         if ex:
             rep.notes.append("ALLOWED %s/%s (A\\B): %s" % (org, name, ex["reason"]))
-        elif w and w["start"] <= today <= w["end"]:
-            rep.notes.append("EXPECTED (window %s..%s) %s/%s (A\\B): %s" % (w["start"], w["end"], org, name, w["reason"]))
+        elif w and w["start"] <= now <= w["end"]:
+            rep.notes.append("EXPECTED (window %s..%s) %s/%s (A\\B): %s" % (w["start"].isoformat(), w["end"].isoformat(), org, name, w["reason"]))
         elif link and link in rv:
             # LINKED: rule B missed the name, but the rule still applies to this package through its repo link
             # (the loop below), so nothing is unaudited. A note, counted; red here would make the audit
@@ -345,21 +369,21 @@ def audit_org(client, org, allow, windows, today, rep):
             rep.notes.append("ALLOWED %s -- %s" % (msg, ex["reason"]))
             continue
         w = next((w for w in windows if w["repo"] in (repo, derived)), None)
-        if w and w["start"] <= today <= w["end"]:
-            rep.notes.append("EXPECTED (window %s..%s) %s -- %s" % (w["start"], w["end"], msg, w["reason"]))
+        if w and w["start"] <= now <= w["end"]:
+            rep.notes.append("EXPECTED (window %s..%s) %s -- %s" % (w["start"].isoformat(), w["end"].isoformat(), msg, w["reason"]))
         elif w:
             rep.findings.append("%s -- the declared window %s..%s is %s, so this is a finding again (%s)" % (
-                msg, w["start"], w["end"], "EXPIRED" if today > w["end"] else "NOT YET STARTED", w["reason"]))
+                msg, w["start"].isoformat(), w["end"].isoformat(), "EXPIRED" if now > w["end"] else "NOT YET STARTED", w["reason"]))
         else:
             rep.findings.append(msg)
     return pmap
 
 
-def run_audit(client, orgs, allow, windows, today):
+def run_audit(client, orgs, allow, windows, now):
     rep, full = Report(), {}
     for org in orgs:
         try:
-            for k, v in audit_org(client, org, allow, windows, today, rep).items():
+            for k, v in audit_org(client, org, allow, windows, now, rep).items():
                 full["%s/%s" % (org, k)] = v
         except Broken as e:
             rep.failures.append("%s: %s" % (org, e))
@@ -434,7 +458,8 @@ def main(argv=None, client=None):
     a.add_argument("--windows", required=True)
     a.add_argument("--out-map", required=True)
     a.add_argument("--orgs", default=",".join(DEFAULT_ORGS))
-    a.add_argument("--today", default=None)
+    a.add_argument("--now", default=None, help="the instant the run decides windows against (ISO timestamp with a zone); default: the wall clock")
+    a.add_argument("--today", default=None, help="a bare date YYYY-MM-DD: the run's clock is 00:00:00 UTC of that day; mutually exclusive with --now")
     c = sub.add_parser("changes")
     c.add_argument("--baseline", required=True)
     c.add_argument("--current", required=True)
@@ -446,11 +471,16 @@ def main(argv=None, client=None):
     else:
         try:
             allow, windows = load_allowlist(args.allowlist), load_windows(args.windows)
-            today = parse_date(args.today, "--today") if args.today else datetime.datetime.now(datetime.timezone.utc).date()
+            if args.now and args.today:
+                raise Broken("--now and --today are mutually exclusive")
+            # How a run decides "now": --now, else --today (00:00:00 UTC of that date), else the wall clock in UTC,
+            # truncated to the second so a bare-date end of 23:59:59 has no sub-second gap after it.
+            now = (parse_when(args.now, "--now") if args.now else parse_when(args.today, "--today") if args.today
+                   else datetime.datetime.now(UTC).replace(microsecond=0))
             if client is None:
                 client = Client({o: os.environ.get(token_env(o), "") for o in DEFAULT_ORGS + [x for x in args.orgs.split(",") if x]},
                                 os.environ.get("GITHUB_API_URL", "https://api.github.com"))
-            rep, full = run_audit(client, [o for o in args.orgs.split(",") if o], allow, windows, today)
+            rep, full = run_audit(client, [o for o in args.orgs.split(",") if o], allow, windows, now)
         except Broken as e:
             rep = Report()
             rep.failures.append(str(e))

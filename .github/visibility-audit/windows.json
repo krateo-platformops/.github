@@ -1,1 +1,22 @@
-{"windows": []}
+{
+  "windows": [
+    {
+      "repo": "cmp-usage-collector",
+      "start": "2026-12-02T09:00Z",
+      "end": "2026-12-02T15:00Z",
+      "reason": "fresh-history recut (rename -> new public repo -> first publish re-links the GHCR packages -> flip public)"
+    },
+    {
+      "repo": "access-review",
+      "start": "2026-12-02T09:00Z",
+      "end": "2026-12-02T15:00Z",
+      "reason": "fresh-history recut (rename -> new public repo -> first publish re-links the GHCR packages -> flip public)"
+    },
+    {
+      "repo": "krateo-selfservice-blueprint",
+      "start": "2026-12-02T13:00Z",
+      "end": "2026-12-02T19:00Z",
+      "reason": "fresh-history recut (rename -> new public repo -> first publish re-links the GHCR packages -> flip public)"
+    }
+  ]
+}
