@@ -141,6 +141,71 @@
 #     The post-push check above stays as the backstop for what no pre-push check can see — a stamping defect
 #     between the value this run resolved and the value the registry ends up serving.
 #
+# Anonymous resolution, after the push: this file now holds THREE read-backs, answering three DIFFERENT
+# questions. The two that existed cannot answer the third:
+#   • chart-push's push.sh reads every pushed manifest back AS THE AUTHENTICATED PUSHER — "are the bytes the
+#     registry serves the bytes this run uploaded?";
+#   • the `Verify every published chart's appVersion` step reads appVersion back through this job's `helm
+#     registry login`, deliberately — "is the VALUE this run resolved the value consumers get?";
+#   • neither asks whether an UNAUTHENTICATED client can resolve the chart AT ALL. A GHCR package that is
+#     PRIVATE resolves perfectly for both of them, so both stay green on a chart nobody else can pull.
+# That third question is the consumer's, and the reason it matters is already written down in this repository,
+# in preflight-refs.yaml's header: that workflow "resolves ANONYMOUSLY, on purpose. The child cluster's kubelet
+# and core-provider pull WITHOUT credentials, so anonymous resolution tests what they will actually experience:
+# a chart that resolves for a logged-in maintainer but 404s anonymously is still broken in production." It
+# applies the idea to PINNED references on a SCHEDULE; nothing applied it to a chart a release JUST PUBLISHED.
+# So, after the push and in publish mode only, `Resolve every published chart ANONYMOUSLY`:
+#
+#   • sends NO credentials. It is not `helm show chart`: the registry's own token and manifest endpoints are
+#     asked directly, with curl, exactly as preflight-refs does, because helm collapses every failure into one
+#     "failed to download chart" and the four outcomes below must be told apart. Anonymity is therefore by
+#     CONSTRUCTION — no Authorization header is ever sent, no credential is in the step's env, and no auth
+#     state anywhere is read or changed, so nothing later in the job inherits anything (`helm registry logout`
+#     would have mutated the login this job's other steps share, and even an isolated HELM_REGISTRY_CONFIG
+#     would still have been helm, which cannot distinguish the four outcomes);
+#
+#   • classifies the answer into the four states ghcr.io actually distinguishes. MEASURED anonymously against
+#     ghcr.io on 2026-12-01, token exchange then manifest GET:
+#         token refused, errors[0].code = UNAUTHORIZED      → the package EXISTS and is PRIVATE
+#         token refused, errors[0].code = DENIED            → there is NO SUCH PACKAGE (never published, or
+#                                                             the wrong name, namespace or organisation)
+#         token OK, manifest 404 MANIFEST_UNKNOWN           → the package is public, this VERSION is not in it
+#         token OK, manifest 200                            → reachable, which is the one that passes
+#         anything else                                     → the registry answered in no state it defines
+#     Private and absent are NOT the same finding and must never be reported as one: one says change a
+#     visibility setting, the other says the path is wrong. Both messages print the exact repository path that
+#     was asked for, because an error about a path that does not contain the path sends the reader to the wrong
+#     fix — a reproduction of this check dropped the `charts/` namespace segment and got DENIED for two real,
+#     public, working packages (krateo-blueprints 2026-12-01);
+#
+#   • probes an ABSENT version of the SAME path as a CONTROL, and REQUIRES that probe to land in a state the
+#     registry defines. That is the point of the step, not a flourish: without it, a command that succeeds
+#     unconditionally — or a registry that answers everything — makes the real probe's success meaningless.
+#     And "the absent version did not resolve" is NOT a sufficient control: a wrong registry host, a DNS
+#     fault, a refused token exchange and a private package ALL make an absent version fail, so a control that
+#     accepted any failure would go green while the real probe failed for the same reason, and the step would
+#     report "unreachable chart" when the truth is "broken measurement". So the control must be token OK plus
+#     404 MANIFEST_UNKNOWN whenever a token is obtainable at all, and otherwise must be refused with the SAME
+#     code as the real probe — the same wall, named the same way. Anything else, and the absent version
+#     resolving in particular, fails the step as a MEASUREMENT (exit 2), distinct from the chart being
+#     unreachable (exit 1). Every failure names which of the two happened, because red alone would not say
+#     whether to fix the package or fix the check.
+#
+#   • A GHCR package is PRIVATE WHEN IT IS FIRST CREATED. So the FIRST release of a brand-new chart FAILS this
+#     step until someone makes the package public. That is deliberate, and a failure rather than a warning,
+#     for the reason preflight-refs gives: the kubelet pulls without credentials, so a private chart is
+#     genuinely unusable in production, and a red run saying "make this package public" is strictly better than
+#     a chart that is silently unreachable. The failure says that is the likely cause and what to do.
+#
+#   • Like the appVersion check, this REPORTS; it does not PREVENT. The charts are already pushed and a
+#     published chart version is immutable, so the step can only tell you the release is unusable as published
+#     — it cannot stop it. Change the package's visibility and re-run this job to confirm, or publish a
+#     corrected version; never re-push these (see the provenance skip above).
+#
+# Credit: pulling a just-published chart anonymously, with an absent-version control beside it, is current
+# manual practice on every release in krateo-platformops/azuredevops-provider-kog, and the control's strictness
+# is theirs too. This makes it part of the shared release, so no repository has to remember it.
+#
 # dry_run: everything runs (image gate, preflight, discovery, stamping, packaging, the
 # CompositionDefinition check, the stamp check, the registry guard) and nothing is pushed. The
 # registry login still happens, because dependency builds read through it; the push loop is never
@@ -263,6 +328,8 @@
 #     reads the package itself, the published chart is the checked one byte for byte. (appVersion IS
 #     read back out of the registry after the push, because that is a question about the value this run
 #     RESOLVED, not about bytes: the right bytes can carry the wrong version. See "appVersion, after the
+#     push". And the charts ARE resolved ANONYMOUSLY after the push, because that is a question about WHO can
+#     resolve them at all, which neither read-back above can answer: see "Anonymous resolution, after the
 #     push".)
 name: release-oci
 
@@ -1163,6 +1230,152 @@ jobs:
           fi
           echo "appVersion verified against ${OCI_REPO}: ${checked} compared with what this run resolved, ${skipped} skipped (no appVersion placeholder authored)"
           # END published appVersion check
+
+      # The third question (see "Anonymous resolution, after the push" in the header): can an UNAUTHENTICATED
+      # client resolve what this run just published? push.sh's read-back is the authenticated pusher's and the
+      # appVersion step above reuses this job's login on purpose, so a PRIVATE package passes both of them —
+      # and the kubelet and core-provider that install these charts pull WITHOUT credentials.
+      #
+      # Gated on the RESOLVED mode, like the appVersion step and the collect job, never on the event or on an
+      # input: a dry run published nothing, so there would be nothing to resolve. `success()` is explicit
+      # because a step's own `if` replaces the implicit one, and a release that failed to push must not then be
+      # told its charts are unreachable.
+      #
+      # Least privilege, and the step's whole point: it takes NO credential of any kind. No token in its env,
+      # no Authorization header, no helm registry config read or written — not `helm registry logout`, which
+      # would mutate the login this job's other steps share. The charts to resolve arrive as data from the
+      # push step.
+      - name: Resolve every published chart ANONYMOUSLY
+        if: ${{ success() && needs.mode.outputs.dry_run != 'true' }}
+        env:
+          PUBLISHED: ${{ steps.release.outputs.release_charts }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          # BEGIN anonymous resolution check (.github/scripts/release_oci_anonymous_test.py runs it, and deletes it)
+          tmp="$(mktemp -d)"
+          reg="${OCI_REPO#oci://}"
+          reg_host="${reg%%/*}"
+          reg_ns="${reg#*/}"
+          reg_org="${reg_ns%%/*}"
+
+          # A version that cannot have been published, probed against the SAME path as the chart itself, so the
+          # control exercises the same host, the same namespace and the same token exchange.
+          absent="0.0.0-absent-anon-control.${GITHUB_RUN_ID:-0}.${GITHUB_RUN_ATTEMPT:-0}"
+
+          # The registry as an unauthenticated client sees it: a pull-token exchange, then a manifest GET with
+          # whatever that gave. Not `helm show chart`, which collapses all four outcomes below into one "failed
+          # to download chart" — and the four are different findings with different fixes. Echoes
+          # "<state> <detail>", state being one of: present, private, no-package, absent-version, unreadable.
+          # The states are ghcr.io's, measured anonymously on 2026-12-01 (see the header).
+          probe() {
+            local path="$1" ref="$2" ts tcode tok ms mcode
+            # Never read a previous probe's response: a request that fails without writing anything would
+            # otherwise be classified from the file the last one left behind.
+            rm -f "${tmp}/tok.json" "${tmp}/man.json"
+            # `|| true` only so `set -e` does not exit on a transport failure: curl's own %{http_code} is
+            # already 000 when no response was received, and appending another would print 000000.
+            ts="$(curl -sS -m 30 -o "${tmp}/tok.json" -w '%{http_code}' \
+              "https://${reg_host}/token?service=${reg_host}&scope=repository:${path}:pull" || true)"
+            ts="${ts:-000}"
+            tcode="$(jq -r '.errors[0].code // ""' "${tmp}/tok.json" 2>/dev/null || true)"
+            tok="$(jq -r '.token // ""' "${tmp}/tok.json" 2>/dev/null || true)"
+            if [ -z "${tok}" ]; then
+              case "${tcode}" in
+                UNAUTHORIZED) echo "private token=${ts}/${tcode}" ;;
+                DENIED)       echo "no-package token=${ts}/${tcode}" ;;
+                *)            echo "unreadable token=${ts}/${tcode:-no-code}" ;;
+              esac
+              return 0
+            fi
+            ms="$(curl -sS -m 30 -o "${tmp}/man.json" -w '%{http_code}' \
+              -H "Authorization: Bearer ${tok}" \
+              -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
+              -H 'Accept: application/vnd.oci.image.index.v1+json' \
+              "https://${reg_host}/v2/${path}/manifests/${ref}" || true)"
+            ms="${ms:-000}"
+            mcode="$(jq -r '.errors[0].code // ""' "${tmp}/man.json" 2>/dev/null || true)"
+            if [ "${ms}" = 200 ]; then
+              echo "present manifest=${ms}"
+            elif [ "${ms}" = 404 ] && [ "${mcode}" = MANIFEST_UNKNOWN ]; then
+              echo "absent-version manifest=${ms}/${mcode}"
+            else
+              echo "unreadable manifest=${ms}/${mcode:-no-code}"
+            fi
+          }
+
+          unreachable=(); broken=(); checked=0
+          while IFS=$'\t' read -r name version; do
+            path="${reg_ns}/${name}"
+            real="$(probe "${path}" "${version}")"
+            ctl="$(probe "${path}" "${absent}")"
+            real_state="${real%% *}"
+            ctl_state="${ctl%% *}"
+
+            # What makes the control a control, and why "the absent version did not resolve" is NOT it: a wrong
+            # registry host, a DNS fault, a refused token exchange and a private package all make an absent
+            # version fail, so a control that accepted any failure would go green while the real probe failed
+            # for the very same reason, and this step would report "unreachable chart" when the truth is
+            # "broken measurement" (azuredevops-provider-kog). So the control must land in the one state the
+            # registry defines for an absent version of a package it serves — token OK, then 404
+            # MANIFEST_UNKNOWN — or, where no token is obtainable for any version at all, be refused with the
+            # SAME code as the real probe: the same wall, named the same way, which no transport fault forges.
+            ctl_ok=0
+            case "${ctl_state}" in
+              absent-version)      ctl_ok=1 ;;
+              private|no-package)  if [ "${ctl_state}" = "${real_state}" ]; then ctl_ok=1; fi ;;
+            esac
+
+            if [ "${ctl_ok}" != 1 ]; then
+              if [ "${ctl_state}" = present ]; then
+                echo "::error::THE PROBE IS BROKEN, this is not a finding about ${name}: the CONTROL RESOLVED. ${reg_host}/${path} answered for version ${absent}, which was never published, so this probe cannot tell a reachable chart from an unreachable one and nothing it reports about ${version} means anything."
+              else
+                echo "::error::THE PROBE IS BROKEN, this is not a finding about ${name}: the absent-version control did not land in any state ${reg_host} defines for ${reg_host}/${path} (control: ${ctl}; chart: ${real}). A wrong host, a DNS fault or an unreadable response makes an absent version fail for reasons that have nothing to do with this chart, so 'it did not resolve' would be no evidence."
+              fi
+              broken+=("${name}")
+              continue
+            fi
+
+            case "${real_state}" in
+              present)
+                checked=$(( checked + 1 ))
+                echo "ok: ${name} ${version} resolves WITHOUT credentials at ${reg_host}/${path}, and ${absent} does not (${ctl})"
+                ;;
+              private)
+                echo "::error::${name} ${version} is published but does NOT resolve WITHOUT credentials: ${reg_host} refused an anonymous pull token for ${reg_host}/${path} with UNAUTHORIZED, which is what it answers for a package that EXISTS and is PRIVATE. A GHCR package is private WHEN IT IS FIRST CREATED, so this is the expected failure for the first release of a new chart, and that package's VISIBILITY is the one thing to change: GitHub -> the ${reg_org} organisation -> Packages -> the package at ${path} -> Package settings -> Change visibility -> Public (and give this repository access there). Then re-run this job to confirm. Until then the kubelet and core-provider that install this chart, which pull without credentials, cannot."
+                unreachable+=("${name} ${version} (private package ${path})")
+                ;;
+              no-package)
+                echo "::error::${name} ${version}: ${reg_host} refused an anonymous pull token with DENIED, which is what it answers for a path it holds NO PACKAGE at — not for a private one, so changing a visibility setting would be the wrong fix. The path asked for, in full, was ${path} (from oci_repo '${OCI_REPO}'). Check the organisation and EVERY namespace segment of it, including the chart-namespace segment, before touching any package setting."
+                unreachable+=("${name} ${version} (no such package at ${path})")
+                ;;
+              absent-version)
+                echo "::error::${name} ${version}: ${reg_host}/${path} is public and resolves anonymously, but version ${version} is NOT in it (404 MANIFEST_UNKNOWN) — and this run reported that version as published. The push and the version are where to look, not the package's visibility."
+                unreachable+=("${name} ${version} (version not in ${path})")
+                ;;
+              *)
+                echo "::error::${name} ${version}: ${reg_host} answered for ${reg_host}/${path} in no state it defines (${real}), while the absent-version control answered correctly (${ctl}) — so the probe works, and it is this chart's state that could not be read. Treat it as unreachable: re-run this job, and if it repeats resolve ${reg_host}/${path}:${version} by hand, without credentials."
+                unreachable+=("${name} ${version} (unreadable: ${real})")
+                ;;
+            esac
+          done < <(jq -r '.[] | [.name, .version] | @tsv' <<< "${PUBLISHED:-[]}")
+
+          # A broken probe is not a verdict about the charts, so it is reported first and with its own exit
+          # code: reading it as "the charts are unreachable" is the exact mistake the control exists to prevent.
+          if [ "${#broken[@]}" -gt 0 ]; then
+            echo "::error::MEASUREMENT FAILED for ${broken[*]}: the anonymous-resolution probe did not prove itself, so this run did NOT establish whether the published charts resolve without credentials. That is a defect in this check, not a verdict on the release."
+            exit 2
+          fi
+          if [ "${#unreachable[@]}" -gt 0 ]; then
+            echo "::error::PUBLISHED BUT UNREACHABLE WITHOUT CREDENTIALS: ${unreachable[*]}. The absent-version control behaved correctly for every one of them, so this is the charts and not the probe. This step REPORTS that; it cannot prevent it — the charts are already pushed and a published version is immutable. Make the package public and re-run this job to confirm, or publish a corrected version. Never re-push these."
+            exit 1
+          fi
+          if [ "${checked}" = 0 ]; then
+            echo "::error::no published chart was listed for anonymous resolution, so this check read nothing. A release publishes at least one chart, so this is the wiring, not the charts: nothing checked is not nothing wrong."
+            exit 1
+          fi
+          echo "anonymous resolution verified at ${reg_host}/${reg_ns}: ${checked} chart(s) resolve WITHOUT credentials, each with an absent-version control that did not"
+          # END anonymous resolution check
 
       # The packages this run built, in both modes: a rehearsal's proof of what it would have pushed,
       # and a release's record of what it did (see the header).
