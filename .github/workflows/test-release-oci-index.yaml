@@ -3,7 +3,8 @@
 # token cases, its deletion, and the gate call's place and guard), and that it never publishes a chart the
 # repository standard calls a fixture (.github/scripts/prune_agreement_test.py, reading the standard at the
 # krateo-blueprints/charts commit release-oci pins), and that the gate it runs before the push is the one
-# publish-chart runs at index time (.github/scripts/gate_agreement_test.py).
+# publish-chart runs at index time (.github/scripts/gate_agreement_test.py), and that the gate it pins really
+# refuses agent prompts, read from the pinned gate.sh's content (.github/scripts/gate_content_test.py).
 name: test-release-oci-index
 
 on:
@@ -15,6 +16,7 @@ on:
       - ".github/scripts/release_oci_index_test.py"
       - ".github/scripts/prune_agreement_test.py"
       - ".github/scripts/gate_agreement_test.py"
+      - ".github/scripts/gate_content_test.py"
   push:
     branches:
       - main
@@ -25,6 +27,7 @@ on:
       - ".github/scripts/release_oci_index_test.py"
       - ".github/scripts/prune_agreement_test.py"
       - ".github/scripts/gate_agreement_test.py"
+      - ".github/scripts/gate_content_test.py"
 
 permissions:
   contents: read
@@ -44,3 +47,4 @@ jobs:
           PYTHONDONTWRITEBYTECODE=1 /tmp/venv/bin/python -I .github/scripts/release_oci_index_test.py .
           PYTHONDONTWRITEBYTECODE=1 /tmp/venv/bin/python -I .github/scripts/prune_agreement_test.py .
           PYTHONDONTWRITEBYTECODE=1 /tmp/venv/bin/python -I .github/scripts/gate_agreement_test.py .
+          PYTHONDONTWRITEBYTECODE=1 /tmp/venv/bin/python -I .github/scripts/gate_content_test.py .
