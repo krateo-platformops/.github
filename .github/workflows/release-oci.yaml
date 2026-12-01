@@ -1829,3 +1829,55 @@ jobs:
       artifact: release-oci-index-operators
     secrets:
       PUBLISH_TOKEN: ${{ secrets.charts_publish_token }}
+
+  # `index_channel: auto`: what each channel's publish did, named, because three bare calls leave a red run and
+  # three jobs in mixed states, and the index's condition would have to be inferred. Runs after all three, always
+  # (a failed channel is the case it is for). It reports; the failed job already fails the run.
+  #   published     the channel had charts and its publish-chart call succeeded
+  #   FAILED        its call failed: the charts are in the registry, the index may not list them
+  #   not attempted it had charts but an earlier channel failed, so the chain stopped before it
+  #   no charts     nothing in this release belongs to the channel
+  # Re-running the release finishes it: the push skips what is already published and the publisher is idempotent
+  # (it reports "no index changes" for a chart already indexed).
+  index-report:
+    needs: [collect, publish-index-blueprints, publish-index-pages, publish-index-operators]
+    if: ${{ always() && inputs.index_channel == 'auto' && needs.collect.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    env:
+      CHANNELS: ${{ needs.collect.outputs.channels }}
+      R_BLUEPRINTS: ${{ needs.publish-index-blueprints.result }}
+      R_PAGES: ${{ needs.publish-index-pages.result }}
+      R_OPERATORS: ${{ needs.publish-index-operators.result }}
+    steps:
+      - name: Name each channel's outcome
+        run: |
+          # BEGIN index report (.github/scripts/release_oci_index_channel_test.py runs it)
+          set -euo pipefail
+          out="${GITHUB_STEP_SUMMARY:-/dev/null}"
+          echo "index_channel auto: per-channel index outcome" >> "${out}"
+          for ch in blueprints pages operators; do
+            case "${ch}" in
+              blueprints) r="${R_BLUEPRINTS}" ;;
+              pages)      r="${R_PAGES}" ;;
+              operators)  r="${R_OPERATORS}" ;;
+            esac
+            has="$(jq -r --arg c "${ch}" 'index($c) != null' <<< "${CHANNELS:-[]}")"
+            if [ "${has}" != true ]; then
+              line="${ch}: no charts"
+            elif [ "${r}" = success ]; then
+              line="${ch}: published"
+            elif [ "${r}" = failure ]; then
+              line="${ch}: FAILED"
+              echo "::error::the ${ch} index publish FAILED. Its charts are already in the registry; the index may not list them. Re-run the release to finish (idempotent)."
+            elif [ "${r}" = skipped ]; then
+              line="${ch}: not attempted (an earlier channel failed)"
+              echo "::error::the ${ch} index publish was not attempted because an earlier channel failed. Re-run the release after fixing it."
+            else
+              line="${ch}: ${r}"
+              echo "::error::the ${ch} index publish ended '${r}'."
+            fi
+            echo "${line}"
+            echo "- ${line}" >> "${out}"
+          done
+          # END index report

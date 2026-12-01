@@ -19,7 +19,7 @@ ROOT = sys.argv[1] if len(sys.argv) > 1 else "."
 TEXT = open(os.path.join(ROOT, ".github", "workflows", "release-oci.yaml")).read()
 bad = []
 ARMS = 0
-EXPECTED_ARMS = 36
+EXPECTED_ARMS = 45
 
 
 def blk(begin, end):
@@ -163,6 +163,51 @@ check("a selected chart that was not pushed yields nothing to index", rc == 0 an
 rc, out, res = harness("blueprints", charts_sel="   ")
 check("blank index_charts is unset: everything indexed", rc == 0 and len(res) == 5, out)
 
+# 2b. the per-channel report, and the re-run property -------------------------------------------------------
+rep_block = blk("index report", "index report")
+
+
+def report(channels, rb, rp, ro):
+    env = {"PATH": os.environ["PATH"], "CHANNELS": json.dumps(channels), "R_BLUEPRINTS": rb, "R_PAGES": rp, "R_OPERATORS": ro,
+           "GITHUB_STEP_SUMMARY": os.path.join(work, "summary")}
+    open(env["GITHUB_STEP_SUMMARY"], "w").close()
+    p = subprocess.run(["bash", "-c", rep_block], env=env, capture_output=True, text=True)
+    return p.returncode, p.stdout + p.stderr, open(env["GITHUB_STEP_SUMMARY"]).read()
+
+
+ALL = ["blueprints", "operators", "pages"]
+rc, out, summ = report(ALL, "success", "success", "success")
+check("report: all three published", rc == 0 and out.count("published") == 3 and "FAILED" not in out and "::error" not in out, out)
+rc, out, summ = report(ALL, "success", "failure", "skipped")
+check("report: pages failed, operators named as not attempted, blueprints published",
+      rc == 0 and "blueprints: published" in out and "pages: FAILED" in out and "operators: not attempted" in out and out.count("::error") == 2, out)
+check("report: the same lines reach the job summary", "pages: FAILED" in summ and "blueprints: published" in summ, summ)
+rc, out, _ = report(["operators"], "skipped", "skipped", "success")
+check("report: a channel with no charts is 'no charts', not 'not attempted'",
+      "blueprints: no charts" in out and "pages: no charts" in out and "operators: published" in out and "::error" not in out, out)
+rc, out, _ = report(ALL, "failure", "skipped", "skipped")
+check("report: blueprints failed, both later channels not attempted", "blueprints: FAILED" in out and out.count("(an earlier channel failed)") == 2, out)
+rc, out, _ = report(ALL, "success", "cancelled", "skipped")
+check("report: an unknown result is named, never read as published", "pages: cancelled" in out and "pages: published" not in out, out)
+
+# Re-run: the same release again (everything already pushed, so the push step skips it and still lists it) must
+# present the same charts and channels to the publisher, so the channels the failed run never reached are completed.
+rc1, out1, r1 = harness("auto")
+rc2, out2, r2 = harness("auto")
+check("re-run: the same release yields the same index_charts, so the unreached channels are published", rc1 == 0 and rc2 == 0 and r1 == r2 and len(r1) == 5, out2)
+# What that depends on lives in ANOTHER repository, behind the pin: publish-chart must treat an already-indexed
+# chart as a no-op and say a re-run is safe. Read at the pinned commit; if the pin moves to a publisher that
+# stops saying so, this is the arm that notices. VOID (exit 2) when the file cannot be read: a fetch failure
+# is not a finding.
+import urllib.request
+pin = re.search(r"uses:\s*krateo-blueprints/charts/\.github/workflows/publish-chart\.yaml@([0-9a-f]{40})", TEXT).group(1)
+try:
+    pub = urllib.request.urlopen("https://raw.githubusercontent.com/krateo-blueprints/charts/%s/.github/workflows/publish-chart.yaml" % pin, timeout=30).read().decode()
+except Exception as e:
+    print("VOID: cannot read publish-chart.yaml at %s: %s" % (pin, e)); sys.exit(2)
+check("re-run: the pinned publish-chart is idempotent (says an already-indexed chart changes nothing, and a re-run is safe)",
+      "no index changes: every chart was already indexed" in pub and "idempotent" in pub, "publish-chart@%s" % pin[:12])
+
 # 3. structure ---------------------------------------------------------------------------------------------
 wf = yaml.safe_load(TEXT)
 jobs = wf["jobs"]
@@ -179,6 +224,9 @@ check("the auto publishes are chained, never concurrent", "publish-index-bluepri
 check("publish-index (fixed channel) is skipped for auto and the auto jobs for a fixed channel",
       "!= 'auto'" in jobs["publish-index"]["if"] and all("== 'auto'" in jobs[j]["if"] for j in ("publish-index-blueprints", "publish-index-pages", "publish-index-operators")))
 pins = re.findall(r"uses:\s*krateo-blueprints/charts/\.github/(?:workflows/release-preflight\.yaml|workflows/publish-chart\.yaml|actions/index-gate)@([0-9a-f]{40})", TEXT)
+check("index-report runs after every publish, always, for auto only",
+      {"publish-index-blueprints", "publish-index-pages", "publish-index-operators"} <= set(jobs["index-report"]["needs"])
+      and "always()" in jobs["index-report"]["if"] and "== 'auto'" in jobs["index-report"]["if"])
 check("every charts-repo use (including the three added) is one 40-hex pin", len(pins) == 6 and len(set(pins)) == 1)
 print("arms: %d of %d" % (ARMS, EXPECTED_ARMS))
 if ARMS != EXPECTED_ARMS:
