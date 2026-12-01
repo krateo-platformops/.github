@@ -71,12 +71,32 @@ def run(text, version):
 
 
 failures = []
+ARMS_RUN = 0
+
+# The number of arms this suite runs. A suite that silently stops running an arm looks exactly like a suite that
+# passed, so the count is declared here and compared with the number actually executed (arms_guard, at the end).
+# Adding or removing an arm means changing this number in the same commit, on purpose. Idea: oasgen-provider.
+EXPECTED_ARMS = 0
+
+
+def arms_guard(ran):
+    """Print the count on every outcome; a mismatch is a broken instrument (exit 2, like VOID), never a finding."""
+    print("arms: %d of %d" % (ran, EXPECTED_ARMS))
+    if ran != EXPECTED_ARMS:
+        print("UNREADABLE SUITE: it ran %d arms but declares %d. An arm was skipped or added, so a pass or a failure "
+              "here says nothing about the arms that did not run. This is a broken instrument, not a failed check: "
+              "do not edit the subject code to clear it; restore the arm, or change EXPECTED_ARMS if the arm list "
+              "was changed on purpose." % (ran, EXPECTED_ARMS))
+        sys.exit(2)
+
 for v in OK:
+    ARMS_RUN += 1
     ok, out = run(script, v)
     print("%s  accepts %-24r" % ("ok  " if ok else "FAIL", v))
     if not ok:
         failures.append("refuses %r: %s" % (v, out.strip()[-200:]))
 for v in BAD:
+    ARMS_RUN += 1
     ok, out = run(script, v)
     good = not ok and "is not X.Y.Z" in out
     print("%s  refuses %-24r" % ("ok  " if good else "FAIL", v))
@@ -95,6 +115,7 @@ mutants = [("check deleted", "\n".join(lines[:b[0]] + lines[e[0] + 1:])),
            ("pre-release loosened to [0-9A-Za-z-]+",
             PRE_LINE.sub(lambda m: m.group(1) + "PRE_ID='[0-9A-Za-z-]+'", script, count=1))]
 for label, text in mutants:
+    ARMS_RUN += 1
     caught = [v for v in BAD if run(text, v)[0]]
     print("%s  mutant %-42s %s" % ("ok  " if caught else "FAIL", label,
                                   "caught by " + ", ".join(repr(v) for v in caught) if caught else "NOT CAUGHT"))
@@ -116,6 +137,7 @@ for f in (".github/workflows/release-preflight.yaml", ".github/actions/index-gat
     plain = PLAIN.findall(text)
     if len(plain) != 1:
         measurement_failed("%s at %s holds %d PLAIN_VERSION definitions, not 1" % (f, CHARTS_REF, len(plain)))
+    ARMS_RUN += 1
     same = plain[0] == "^" + core + "$"
     print("%s  CORE is charts' %s PLAIN_VERSION at %s, byte for byte" % ("ok  " if same else "FAIL", f, CHARTS_REF))
     if not same:
@@ -125,11 +147,13 @@ for f in (".github/workflows/release-preflight.yaml", ".github/actions/index-gat
     if f.endswith("release-preflight.yaml"):
         theirs = [m[1] for m in PRE_LINE.findall(text)]
         ours = PRE_LINE.findall(script)[0][1]
+        ARMS_RUN += 1
         same_pre = len(theirs) == 1 and theirs[0] == ours
         print("%s  PRE_ID is charts' release-preflight.yaml PRE_ID at %s, byte for byte" % ("ok  " if same_pre else "FAIL", CHARTS_REF))
         if not same_pre:
             failures.append("PRE_ID %r is not charts' release-preflight PRE_ID %r" % (ours, theirs))
 
+arms_guard(ARMS_RUN)
 if failures:
     for x in failures:
         print("FAIL: " + x)

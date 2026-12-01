@@ -32,9 +32,29 @@ import os, re, subprocess, sys, tempfile, textwrap
 ROOT = sys.argv[1] if len(sys.argv) > 1 else "."
 TEXT = open(os.path.join(ROOT, ".github", "workflows", "release-oci.yaml")).read()
 bad = []
+ARMS_RUN = 0
+
+# The number of arms this suite runs. A suite that silently stops running an arm looks exactly like a suite that
+# passed, so the count is declared here and compared with the number actually executed (arms_guard, at the end).
+# Adding or removing an arm means changing this number in the same commit, on purpose. Idea: oasgen-provider.
+EXPECTED_ARMS = 0
+
+
+def arms_guard(ran):
+    """Print the count on every outcome; a mismatch is a broken instrument (exit 2, like VOID), never a finding."""
+    print("arms: %d of %d" % (ran, EXPECTED_ARMS))
+    if ran != EXPECTED_ARMS:
+        print("UNREADABLE SUITE: it ran %d arms but declares %d. An arm was skipped or added, so a pass or a failure "
+              "here says nothing about the arms that did not run. This is a broken instrument, not a failed check: "
+              "do not edit the subject code to clear it; restore the arm, or change EXPECTED_ARMS if the arm list "
+              "was changed on purpose." % (ran, EXPECTED_ARMS))
+        sys.exit(2)
+
 
 
 def check(label, ok):
+    global ARMS_RUN
+    ARMS_RUN += 1
     print(f"{'ok  ' if ok else 'FAIL'} {label}")
     if not ok:
         bad.append(label)
@@ -298,6 +318,7 @@ check("helm dependency is run nowhere else in the true branch",
       "helm" not in "\n".join(l for l in STATEMENT.split("elif grep", 1)[0].splitlines()
                               if "echo " not in l and not l.lstrip().startswith("#")).replace("helm package", ""))
 
+arms_guard(ARMS_RUN)
 if bad:
     sys.exit(f"{len(bad)} failed: {bad}")
 print("all passed")
