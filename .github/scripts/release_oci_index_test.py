@@ -4,8 +4,10 @@
 1. The index preflight (the `# BEGIN index preflight` ... `# END index preflight` block, run as written):
      refused  an unknown channel; a channel but none with no token; a token with a trailing newline, a space
               inside it, or a tab; blueprints or pages with oci_repo outside oci://ghcr.io/krateo-blueprints/charts
-              (its krateo-platformops default, an old org name)
-     accepted none with no token; a channel with a clean token; operators with another registry
+              (its krateo-platformops default, an old org name); operators or none whose oci_repo organisation
+              is not the calling repository's, with a refusal naming both organisations
+     accepted none with no token; a channel with a clean token; operators with another registry; operators or
+              none from any organisation whose oci_repo is its own (and, inside krateo-platformops, the default)
    and the token is never printed. Then the block is deleted and every refused case must be accepted.
 2. Structure, read from the file:
      - index_channel is a required input; charts_publish_token is an optional secret;
@@ -37,42 +39,78 @@ def block():
 TOKEN = "ghp_" + "A1b2C3d4" * 4  # a token-shaped test value built at run time; not a credential
 BP = "oci://ghcr.io/krateo-blueprints/charts"
 PO = "oci://ghcr.io/krateo-platformops/charts"
+AG = "oci://ghcr.io/krateo-agentiko/charts"
+# The CALLING repository, which the organisation check derives from (github.repository). PO_CALLER is the
+# shape of the live callers that omit oci_repo and take its krateo-platformops default.
+PO_CALLER = "krateo-platformops/core-provider"
+BP_CALLER = "krateo-blueprints/openstack-nova-provider-kog"
+AG_CALLER = "krateo-agentiko/krateo-agent-lib"
 CASES = [
-    # (label, channel, token, oci_repo, refused?)
-    ("none, no token", "none", "", PO, False),
-    ("blueprints, a clean token, the blueprints registry", "blueprints", TOKEN, BP, False),
-    ("operators, a clean token, another registry", "operators", TOKEN, PO, False),
-    ("an unknown channel", "blueprint", TOKEN, BP, True),
-    ("blueprints, no token", "blueprints", "", BP, True),
-    ("operators, a token with a trailing newline", "operators", TOKEN + "\n", PO, True),
-    ("pages, a token with a space inside", "pages", TOKEN[:10] + " " + TOKEN[10:], BP, True),
-    ("blueprints, a token with a tab", "blueprints", TOKEN + "\t", BP, True),
-    ("blueprints with oci_repo left at krateo-platformops' default", "blueprints", TOKEN, PO, True),
-    ("pages with oci_repo under the org's old name", "pages", TOKEN, "oci://ghcr.io/krateoplatformops/charts", True),
+    # (label, channel, token, oci_repo, caller repo, refused?)
+    ("none, no token", "none", "", PO, PO_CALLER, False),
+    ("blueprints, a clean token, the blueprints registry", "blueprints", TOKEN, BP, PO_CALLER, False),
+    ("operators, a clean token, another registry", "operators", TOKEN, PO, PO_CALLER, False),
+    ("an unknown channel", "blueprint", TOKEN, BP, PO_CALLER, True),
+    ("blueprints, no token", "blueprints", "", BP, PO_CALLER, True),
+    ("operators, a token with a trailing newline", "operators", TOKEN + "\n", PO, PO_CALLER, True),
+    ("pages, a token with a space inside", "pages", TOKEN[:10] + " " + TOKEN[10:], BP, PO_CALLER, True),
+    ("blueprints, a token with a tab", "blueprints", TOKEN + "\t", BP, PO_CALLER, True),
+    ("blueprints with oci_repo left at krateo-platformops' default", "blueprints", TOKEN, PO, PO_CALLER, True),
+    ("pages with oci_repo under the org's old name", "pages", TOKEN, "oci://ghcr.io/krateoplatformops/charts", PO_CALLER, True),
+    # The organisation check, for the two channels that compared nothing: oci_repo's organisation must agree
+    # with the calling repository's unless the caller set oci_repo to its own.
+    # (1) the live callers' shape: inside krateo-platformops, no oci_repo, so the default is its own org.
+    ("none from krateo-platformops with oci_repo left at the default (the live callers' shape)", "none", "", PO, PO_CALLER, False),
+    # (2) the gap: the same omission from outside krateo-platformops published to platformops' registry.
+    ("none from outside krateo-platformops with oci_repo left at the default", "none", "", PO, BP_CALLER, True),
+    # (3) explicit and its own organisation.
+    ("none from krateo-blueprints targeting krateo-blueprints", "none", "", BP, BP_CALLER, False),
+    ("none from krateo-agentiko targeting krateo-agentiko", "none", "", AG, AG_CALLER, False),
+    # (4) the same pair on operators.
+    ("operators from outside krateo-platformops with oci_repo left at the default", "operators", TOKEN, PO, BP_CALLER, True),
+    ("operators from krateo-blueprints targeting krateo-blueprints", "operators", TOKEN, BP, BP_CALLER, False),
+    # (6) blueprints keeps its stricter rule: the blueprints registry from ANY organisation, cross-org by design.
+    ("blueprints from krateo-agentiko with the blueprints registry", "blueprints", TOKEN, BP, AG_CALLER, False),
 ]
 
 
-def run(script, channel, token, oci):
-    env = {"PATH": os.environ["PATH"], "INDEX_CHANNEL": channel, "CHARTS_PUBLISH_TOKEN": token, "OCI_REPO": oci}
+def run(script, channel, token, oci, caller=PO_CALLER):
+    env = {"PATH": os.environ["PATH"], "INDEX_CHANNEL": channel, "CHARTS_PUBLISH_TOKEN": token, "OCI_REPO": oci,
+           "CALLER_REPO": caller}
     p = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
     return p.returncode, p.stdout + p.stderr
 
 
 script = block()
-for label, channel, token, oci, refused in CASES:
-    rc, out = run(script, channel, token, oci)
+for label, channel, token, oci, caller, refused in CASES:
+    rc, out = run(script, channel, token, oci, caller)
     ok = (rc != 0) if refused else (rc == 0)
     leaked = token.strip() and token.strip() in out
     print(f"{'ok  ' if ok and not leaked else 'FAIL'} {'refuses' if refused else 'accepts'}: {label}" + (" (TOKEN PRINTED)" if leaked else ""))
     if not ok or leaked:
         bad.append(label); print(textwrap.indent(out, "      "))
-for label, channel, token, oci, refused in CASES:
+for label, channel, token, oci, caller, refused in CASES:
     if refused:
-        rc, out = run("true", channel, token, oci)
+        rc, out = run("true", channel, token, oci, caller)
         ok = rc == 0
         print(f"{'ok  ' if ok else 'FAIL'} without the preflight, '{label}' is accepted")
         if not ok:
             bad.append(f"deletion: {label}")
+# The refusal is readable: it names BOTH organisations and whose the default is, so the reader sees the
+# mismatch rather than a rule number.
+for label, channel, token, oci, caller, want in (
+    ("none, outside krateo-platformops, oci_repo at the default", "none", "", PO, BP_CALLER,
+     ("krateo-platformops", "krateo-blueprints", BP_CALLER)),
+    ("operators, outside krateo-platformops, oci_repo at the default", "operators", TOKEN, PO, BP_CALLER,
+     ("krateo-platformops", "krateo-blueprints", BP_CALLER)),
+):
+    rc, out = run(script, channel, token, oci, caller)
+    missing = [w for w in want if w not in out]
+    ok = rc != 0 and not missing
+    print(f"{'ok  ' if ok else 'FAIL'} the refusal names both organisations: {label}"
+          + (f" (missing {missing})" if missing else ""))
+    if not ok:
+        bad.append(f"message: {label}"); print(textwrap.indent(out, "      "))
 
 wf = yaml.safe_load(TEXT)
 on = wf.get(True) or wf.get("on")
