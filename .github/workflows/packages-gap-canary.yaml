@@ -55,7 +55,7 @@ jobs:
         id: probe
         env:
           CANARY_APP_TOKEN: ${{ steps.app-token.outputs.token }}
-          CANARY_PAT: ${{ secrets.PAT }}
+          CANARY_PAT: ${{ secrets.PACKAGES_TOKEN }}
         run: |
           set +x
           export LC_ALL=C
