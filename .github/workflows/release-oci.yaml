@@ -224,7 +224,10 @@
 # Any other value, an empty one included, fails the run before anything is built or pushed. The input is a string because a
 # boolean cannot tell "not passed" from "passed false". GitHub passes a boolean literal or expression
 # (`dry_run: true`, `${{ false }}`, `${{ cond && inputs.x }}`) to a string input as "true"/"false",
-# so every caller written for the old boolean input resolves exactly as before. An empty value is refused,
+# so every caller written for the old boolean input resolves exactly as before. MEASURED 2026-12-01, run
+# 46629567420 of test-release-oci-coercion.yaml (a string input called with each form): `true` -> "true",
+# `${{ false }}` -> "false", `${{ cond && true }}` -> "true"/"false", and the control, `${{ cond && inputs.x }}`
+# with no `inputs.x` declared (or the input omitted), -> "" (0 bytes). An empty value is refused,
 # not read as false or auto: it means a caller expression evaluated to nothing (the recipe with no `dry_run`
 # input of its own gives ""), and reading it as false would publish from a manual run while reading it as
 # auto would hide the broken caller. The resolved mode is written to the job summary
