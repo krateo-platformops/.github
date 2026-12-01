@@ -270,14 +270,34 @@ def judge(refused, wants, rc, out, absent=()):
 
 
 bad = []
+ARMS_RUN = 0
+
+# The number of arms this suite runs. A suite that silently stops running an arm looks exactly like a suite that
+# passed, so the count is declared here and compared with the number actually executed (arms_guard, at the end).
+# Adding or removing an arm means changing this number in the same commit, on purpose. Idea: oasgen-provider.
+EXPECTED_ARMS = 33
+
+
+def arms_guard(ran):
+    """Print the count on every outcome; a mismatch is a broken instrument (exit 2, like VOID), never a finding."""
+    print("arms: %d of %d" % (ran, EXPECTED_ARMS))
+    if ran != EXPECTED_ARMS:
+        print("UNREADABLE SUITE: it ran %d arms but declares %d. An arm was skipped or added, so a pass or a failure "
+              "here says nothing about the arms that did not run. This is a broken instrument, not a failed check: "
+              "do not edit the subject code to clear it; restore the arm, or change EXPECTED_ARMS if the arm list "
+              "was changed on purpose." % (ran, EXPECTED_ARMS))
+        sys.exit(2)
+
 
 
 def arms(source=SOURCE, expect=EXPECT_BLOCK, check=CHECK, gate=GATE, report=True):
     """Every arm's verdict. Returns the labels whose expectation does NOT hold."""
+    global ARMS_RUN
     broken = []
     for case in VERIFY:
         label, refused, wants = case[0], case[6], case[7]
         rc, out = run(verify_prog(case, source, expect, check))
+        ARMS_RUN += 1 if report else 0
         ok = judge(refused, wants, rc, out)
         if report:
             print("%s  %s: %s" % ("ok  " if ok else "FAIL", "refuses" if refused else "accepts", label))
@@ -292,6 +312,7 @@ def arms(source=SOURCE, expect=EXPECT_BLOCK, check=CHECK, gate=GATE, report=True
         wants = [msg] if refused else []
         absent = [m for m in (DISPATCH_MSG, UNRESOLVED_MSG) if m != msg]
         rc, out = run(gate_prog(case, source, gate))
+        ARMS_RUN += 1 if report else 0
         ok = judge(refused, wants, rc, out, absent)
         if report:
             print("%s  %s: %s" % ("ok  " if ok else "FAIL", "refuses" if refused else "accepts", label))
@@ -405,11 +426,13 @@ checks = [
      "# BEGIN published appVersion check" not in push_script),
 ]
 for label, ok in checks:
+    ARMS_RUN += 1
     print("%s  %s" % ("ok  " if ok else "FAIL", label))
     if not ok:
         bad.append(label)
 
 print()
+arms_guard(ARMS_RUN)
 if bad:
     print("%d expectation(s) failed" % len(bad))
     sys.exit(1)

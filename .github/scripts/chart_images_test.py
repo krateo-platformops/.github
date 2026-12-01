@@ -30,6 +30,24 @@ FIX = os.path.join(ROOT, ".github", "scripts", "testdata", "chart-images")
 STEP = "Verify chart-referenced images exist"
 HELMIGNORE = "A .helmignore listing ci/ and .helmignore keeps those files out of the published package"
 bad = []
+ARMS_RUN = 0
+
+# The number of arms this suite runs. A suite that silently stops running an arm looks exactly like a suite that
+# passed, so the count is declared here and compared with the number actually executed (arms_guard, at the end).
+# Adding or removing an arm means changing this number in the same commit, on purpose. Idea: oasgen-provider.
+EXPECTED_ARMS = 24
+
+
+def arms_guard(ran):
+    """Print the count on every outcome; a mismatch is a broken instrument (exit 2, like VOID), never a finding."""
+    print("arms: %d of %d" % (ran, EXPECTED_ARMS))
+    if ran != EXPECTED_ARMS:
+        print("UNREADABLE SUITE: it ran %d arms but declares %d. An arm was skipped or added, so a pass or a failure "
+              "here says nothing about the arms that did not run. This is a broken instrument, not a failed check: "
+              "do not edit the subject code to clear it; restore the arm, or change EXPECTED_ARMS if the arm list "
+              "was changed on purpose." % (ran, EXPECTED_ARMS))
+        sys.exit(2)
+
 
 steps = yaml.safe_load(open(WF))["jobs"]["chart-images"]["steps"]
 run = [s["run"] for s in steps if s.get("name") == STEP]
@@ -45,6 +63,7 @@ if _ref.get("type") != "string" or _ref.get("default") != "" or len(_co) != 1 \
     print("FAIL ref input: want a string input defaulting to empty, read by the one checkout")
     sys.exit(1)
 print("ok   ref input: string, default empty, read by the one checkout")
+ARMS_RUN += 1
 tmp = tempfile.mkdtemp()
 script = os.path.join(tmp, "step.sh")
 open(script, "w").write(run[0])
@@ -78,6 +97,8 @@ def objects(name):
 
 
 def expect(case, cond, out):
+    global ARMS_RUN
+    ARMS_RUN += 1
     if not cond:
         bad.append(case)
         print(f"FAIL {case}\n" + re.sub(r"(?m)^", "    ", out))
@@ -165,6 +186,7 @@ expect("one-object: a rendering application chart is verified, never skipped or 
        and "library" not in out, out)
 
 shutil.rmtree(tmp)
+arms_guard(ARMS_RUN)
 if bad:
     print(f"\n{len(bad)} check(s) failed")
     sys.exit(1)

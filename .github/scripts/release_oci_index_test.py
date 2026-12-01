@@ -27,6 +27,24 @@ import yaml
 ROOT = sys.argv[1] if len(sys.argv) > 1 else "."
 TEXT = open(os.path.join(ROOT, ".github", "workflows", "release-oci.yaml")).read()
 bad = []
+ARMS_RUN = 0
+
+# The number of arms this suite runs. A suite that silently stops running an arm looks exactly like a suite that
+# passed, so the count is declared here and compared with the number actually executed (arms_guard, at the end).
+# Adding or removing an arm means changing this number in the same commit, on purpose. Idea: oasgen-provider.
+EXPECTED_ARMS = 43
+
+
+def arms_guard(ran):
+    """Print the count on every outcome; a mismatch is a broken instrument (exit 2, like VOID), never a finding."""
+    print("arms: %d of %d" % (ran, EXPECTED_ARMS))
+    if ran != EXPECTED_ARMS:
+        print("UNREADABLE SUITE: it ran %d arms but declares %d. An arm was skipped or added, so a pass or a failure "
+              "here says nothing about the arms that did not run. This is a broken instrument, not a failed check: "
+              "do not edit the subject code to clear it; restore the arm, or change EXPECTED_ARMS if the arm list "
+              "was changed on purpose." % (ran, EXPECTED_ARMS))
+        sys.exit(2)
+
 
 
 def block():
@@ -85,12 +103,14 @@ script = block()
 for label, channel, token, oci, caller, refused in CASES:
     rc, out = run(script, channel, token, oci, caller)
     ok = (rc != 0) if refused else (rc == 0)
+    ARMS_RUN += 1
     leaked = token.strip() and token.strip() in out
     print(f"{'ok  ' if ok and not leaked else 'FAIL'} {'refuses' if refused else 'accepts'}: {label}" + (" (TOKEN PRINTED)" if leaked else ""))
     if not ok or leaked:
         bad.append(label); print(textwrap.indent(out, "      "))
 for label, channel, token, oci, caller, refused in CASES:
     if refused:
+        ARMS_RUN += 1
         rc, out = run("true", channel, token, oci, caller)
         ok = rc == 0
         print(f"{'ok  ' if ok else 'FAIL'} without the preflight, '{label}' is accepted")
@@ -105,6 +125,7 @@ for label, channel, token, oci, caller, want in (
      ("krateo-platformops", "krateo-blueprints", BP_CALLER)),
 ):
     rc, out = run(script, channel, token, oci, caller)
+    ARMS_RUN += 1
     missing = [w for w in want if w not in out]
     ok = rc != 0 and not missing
     print(f"{'ok  ' if ok else 'FAIL'} the refusal names both organisations: {label}"
@@ -187,9 +208,11 @@ for label, skipped, want in (
     if got != want:
         print(p.stdout + p.stderr, "got:", got)
 for label, ok in checks:
+    ARMS_RUN += 1
     print(f"{'ok  ' if ok else 'FAIL'} {label}")
     if not ok:
         bad.append(label)
+arms_guard(ARMS_RUN)
 if bad:
     print(f"\n{len(bad)} expectation(s) failed"); sys.exit(1)
 print(f"\nall {len(CASES)} preflight cases, the deletion and {len(checks)} structural checks hold")
