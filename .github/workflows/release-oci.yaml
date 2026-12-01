@@ -259,9 +259,15 @@
 # with `::error::<chart>: vendored_dependencies is true but <archive> is missing ...` naming the chart and the
 # archive. This removes the warn-and-continue path for these callers: a gate that checked nothing must not read as
 # passing, so an incomplete chart is never packaged. The check lives in the `# BEGIN vendored check` block and is
-# run as written by .github/scripts/release_oci_vendored_test.py. It covers the packaging step only: the image
-# gate (chart-images.yaml, a separate workflow pinned below) still runs its own `helm dependency build || update`
-# until it gets the same input and this file's pin moves to it.
+# run as written by .github/scripts/release_oci_vendored_test.py. The input is passed to the image gate too
+# (chart-images.yaml, `verify-images` below), so a caller that sets it gets no dependency fetch in either the
+# image gate or the packaging step.
+#
+# Version ranges are refused in vendored mode. Measured scope: a census on 2026-12-01 parsed 96 candidate
+# Chart.yaml files across krateo-platformops, krateo-agentiko and krateo-blueprints and found ranges in exactly
+# one repository, krateo-blueprints/krateo-openstack-blueprint (37 charts, all `helm-toolkit '>= 0.1.0'`, the
+# OpenStack-Helm convention). If that repository ever needs vendored mode, the fix is to compare the lock's
+# resolved version against the range instead of refusing it.
 #
 # Pre-release channels. A channel that publishes a build of a chosen commit (a dispatch that takes a commit and
 # produces `X.Y.Z-dev.g<sha7>`) calls this workflow with: `index_channel: none` (the index refuses a
@@ -544,7 +550,7 @@ jobs:
   # Nested rather than inlined so the check has ONE definition shared with the PR-time caller.
   verify-images:
     needs: [mode]
-    uses: krateo-platformops/.github/.github/workflows/chart-images.yaml@09b0fe0a3799d4cba895ba57ae2f218ddbfb628b # main 2026-12-01
+    uses: krateo-platformops/.github/.github/workflows/chart-images.yaml@8f478892ecd1ab0d518e996f3c421808dcdd33f3 # main 2026-12-01
     permissions:
       contents: read
       packages: read
@@ -553,6 +559,7 @@ jobs:
       app_version: ${{ inputs.app_version }}
       chart_root: ${{ inputs.chart_root }}
       ref: ${{ needs.mode.outputs.sha }}
+      vendored_dependencies: ${{ inputs.vendored_dependencies }}
 
   # The repository's own preflight, strictly before anything is pushed (see the header).
   release-preflight:

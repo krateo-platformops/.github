@@ -278,10 +278,14 @@ wf = yaml.safe_load(TEXT)
 inp = wf[True]["workflow_call"]["inputs"]["vendored_dependencies"]
 check("vendored_dependencies is a boolean input defaulting to false", inp.get("type") == "boolean" and inp.get("default") is False)
 step = next(st for j in wf["jobs"].values() for st in j.get("steps", []) if st.get("name", "").startswith("Discover, version, package"))
-check("the package step reads the input, and only there",
+check("the package step reads the input, and it is passed on only to the image gate",
       step["env"].get("VENDORED_DEPENDENCIES") == "${{ inputs.vendored_dependencies }}"
       and len([l for l in lines if "inputs.vendored_dependencies" in l and not l.lstrip().startswith("#")
-               and "description" not in l]) == 1)
+               and "description" not in l]) == 2)
+vi = wf["jobs"]["verify-images"]
+check("verify-images passes vendored_dependencies through to chart-images.yaml",
+      vi["uses"].startswith("krateo-platformops/.github/.github/workflows/chart-images.yaml@")
+      and vi["with"].get("vendored_dependencies") == "${{ inputs.vendored_dependencies }}")
 OLD_BRANCH = """elif grep -q '^dependencies:' "${d}/Chart.yaml"; then
   # Still non-fatal (a chart with vendored deps packages without a build), but no longer
   # silent: a dependency that cannot be resolved is named here, not left for helm package
