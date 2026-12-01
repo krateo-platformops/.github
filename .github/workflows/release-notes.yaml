@@ -47,6 +47,21 @@
 # failure is the success path. Without it such a repo gets two different sets of notes for one tag,
 # two CHANGELOG entries and two Slack posts.
 #
+# A RE-RUN REPLACES THE BODY AND DOES NOT ANNOUNCE IT, UNLESS TOLD TO. Repairing a fallback body (a "reclaim",
+# see the claim step) used to set the same `ok=true` that a fresh release does, so repairing a release from
+# weeks ago posted it to Slack and the feed today as if it were new. The `announce` input decides, and it is
+# resolved ONCE, in the `Resolve announce` step, after the claim step has said whether THIS run created the
+# release or reclaimed one:
+#   • auto (default) → announce only if this run CREATED the release. A reclaim does not announce.
+#   • true           → announce regardless. This is for a fresh release whose first generation failed: it carries
+#                      the same reclaim marker as an old one, its sinks never fired (they need ok == 'true'), and
+#                      the auto rule would leave it never announced. The marker alone cannot tell the two apart.
+#   • false          → never announce.
+# An empty or invalid value is refused before the release is claimed (`Validate announce`), not read as false or
+# auto. The decision is written to the job summary as `announce: yes|no (reason: ...)`. It is IN ADDITION to the
+# `ok == 'true'` gate on the sinks: a fallback run announces nothing under any value. Credit: found by
+# azuredevops-provider-kog.
+#
 # COMMIT MESSAGES ARE UNTRUSTED INPUT, AND RUNNING CLAUDE CODE RAISES THE STAKES RATHER THAN LOWERING
 # THEM. Anyone who can land a commit chooses text this workflow feeds to a model that HAS TOOLS, and
 # whose output is published to a release page, committed to the default branch and posted to Slack.
@@ -86,6 +101,14 @@ on:
         description: "Send to this org's release feed. No-op unless RELEASE_FEED_TOKEN is set."
         type: boolean
         default: true
+      announce:
+        description: >-
+          auto (default), true or false. Whether the Slack and feed sinks fire. auto: only if this run
+          CREATED the release; a run that reclaimed an existing release (repairing a fallback body) does not
+          announce it. true: announce regardless (a fresh release whose first generation failed). false:
+          never. Empty or invalid is refused. See the header.
+        type: string
+        default: "auto"
       feed_repo:
         description: >-
           Override the feed repository. Left empty it resolves to <this repo's org>/release-feed, so a
@@ -138,6 +161,21 @@ jobs:
       group: release-notes-${{ github.repository }}-${{ inputs.tag || github.ref_name }}
       cancel-in-progress: false
     steps:
+      # Refused FIRST, before the claim creates a release: a refusal after the claim would leave a
+      # placeholder body that carries our marker but not the fallback marker, which no re-run reclaims.
+      - name: Validate announce
+        env:
+          ANNOUNCE_INPUT: ${{ inputs.announce }}
+        run: |
+          # BEGIN validate
+          set -euo pipefail
+          case "${ANNOUNCE_INPUT}" in
+            auto|true|false) ;;
+            "") echo "::error::announce received an empty value: a caller expression evaluated to nothing. Pass auto, true or false. Nothing was claimed or announced."; exit 1 ;;
+            *) echo "::error::announce '${ANNOUNCE_INPUT}' is not auto, true or false. Nothing was claimed or announced."; exit 1 ;;
+          esac
+          # END validate
+
       - name: Resolve tag and decide whether to run at all
         id: gate
         env:
@@ -187,7 +225,8 @@ jobs:
             case "$EXISTING" in
               *"$MARKER"*"$FALLBACK"*|*"$MARKER"*"$LEGACY_FALLBACK"*)
                 echo "::notice::$TAG carries our FALLBACK body — reclaiming so this run can replace it"
-                echo "claimed=true" >> "$GITHUB_OUTPUT"; exit 0 ;;
+                echo "claimed=true" >> "$GITHUB_OUTPUT"
+                echo "created=false" >> "$GITHUB_OUTPUT"; exit 0 ;;
               *"$MARKER"*)
                 echo "notes already present for $TAG — an earlier run or a parallel caller did this"
                 echo "claimed=false" >> "$GITHUB_OUTPUT"; exit 0 ;;
@@ -200,7 +239,34 @@ jobs:
           printf '%s\n\n_Generating release notes…_\n' "$MARKER" > "$RUNNER_TEMP/placeholder.md"
           gh release create "$TAG" --title "$TAG" --notes-file "$RUNNER_TEMP/placeholder.md" --verify-tag
           echo "claimed=true" >> "$GITHUB_OUTPUT"
+          echo "created=true" >> "$GITHUB_OUTPUT"
           # END claim
+
+      # The ONE place the announce decision is made. `created` is the claim step's own knowledge of whether it
+      # made the release or reclaimed one: no age threshold, no timestamp, no new state.
+      - name: Resolve announce
+        if: steps.claim.outputs.claimed == 'true'
+        id: announce
+        env:
+          ANNOUNCE_INPUT: ${{ inputs.announce }}
+          CREATED: ${{ steps.claim.outputs.created }}
+        run: |
+          # BEGIN announce
+          set -euo pipefail
+          case "${ANNOUNCE_INPUT}" in
+            true)  say=true;  why="input=true" ;;
+            false) say=false; why="input=false" ;;
+            auto)
+              if [ "${CREATED}" = true ]; then say=true; why="input=auto, release was created"
+              else say=false; why="input=auto, release was reclaimed"; fi ;;
+            *) echo "::error::announce '${ANNOUNCE_INPUT}' is not auto, true or false."; exit 1 ;;
+          esac
+          if [ "${say}" = true ]; then word=yes; else word=no; fi
+          line="announce: ${word} (reason: ${why})"
+          echo "${line}"
+          echo "${line}" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          echo "announce=${say}" >> "${GITHUB_OUTPUT:-/dev/null}"
+          # END announce
 
       - name: Collect what changed
         if: steps.claim.outputs.claimed == 'true'
@@ -329,12 +395,12 @@ jobs:
           REASON=""
           if [ -s "$RUNNER_TEMP/gen.log" ] && grep -qiE "hit your [a-z ]*limit" "$RUNNER_TEMP/gen.log"; then
             RESET=$(grep -oE "resets [A-Za-z0-9 ,:()]{1,40}" "$RUNNER_TEMP/gen.log" | head -n 1 | sed -E 's/ +$//' || true)
-            REASON="The org's Claude subscription token has hit its usage limit${RESET:+ (it ${RESET})}, so every release in the org gets this fallback until it resets. Re-run this workflow after the reset to replace it."
+            REASON="The org's Claude subscription token has hit its usage limit${RESET:+ (it ${RESET})}, so every release in the org gets this fallback until it resets. Re-run this workflow after the reset to replace it (a reclaimed release is not announced unless called with announce: true)."
           fi
           if [ -n "$REASON" ]; then
             echo "::warning title=Release notes not generated::$TAG: $REASON The release was created with a factual body, and this run ends red so the missing notes are seen."
           else
-            echo "::warning title=Release notes not generated::Generation for $TAG did not produce notes (step outcome: $GEN). Read the Generate step's log before assuming a cause: an expired CLAUDE_CODE_OAUTH_TOKEN is one possibility (regenerate with 'claude setup-token' and update the org secret), but so is a model error or a malformed range. The release was created with a factual body, this run ends red so the missing notes are seen, and a re-run of this workflow will replace that body."
+            echo "::warning title=Release notes not generated::Generation for $TAG did not produce notes (step outcome: $GEN). Read the Generate step's log before assuming a cause: an expired CLAUDE_CODE_OAUTH_TOKEN is one possibility (regenerate with 'claude setup-token' and update the org secret), but so is a model error or a malformed range. The release was created with a factual body, this run ends red so the missing notes are seen, and a re-run of this workflow will replace that body (it does not announce a reclaimed release unless called with announce: true)."
           fi
           # Facts only. The hidden marker is what lets a re-run replace this body (see the claim step);
           # it renders as nothing. There is deliberately NO "Chart:" line: this workflow has no chart
@@ -375,7 +441,7 @@ jobs:
       # already visible on the release and in git; committing it to the CHANGELOG and announcing it in
       # Slack would spread noise that has to be cleaned up by hand later.
       - name: Post to Slack
-        if: steps.result.outputs.ok == 'true' && inputs.slack && env.SLACK_HOOK != ''
+        if: steps.result.outputs.ok == 'true' && steps.announce.outputs.announce == 'true' && inputs.slack && env.SLACK_HOOK != ''
         continue-on-error: true
         env:
           HOOK: ${{ secrets.SLACK_RELEASE_WEBHOOK }}
@@ -394,7 +460,7 @@ jobs:
             | curl -sS -X POST -H 'content-type: application/json' --data-binary @- "$HOOK" >/dev/null
 
       - name: Send to the cross-org feed
-        if: steps.result.outputs.ok == 'true' && inputs.aggregate && env.FEED_TOKEN != ''
+        if: steps.result.outputs.ok == 'true' && steps.announce.outputs.announce == 'true' && inputs.aggregate && env.FEED_TOKEN != ''
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.RELEASE_FEED_TOKEN }}

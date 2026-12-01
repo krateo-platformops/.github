@@ -2,7 +2,7 @@
 # sentence as a release body, and that a failed generation still creates the release (with a factual body) and
 # THEN ends the run red (.github/scripts/release_notes_fallback_test.py: the workflow's own claim, result,
 # publish and red blocks run as written, in step order, against a stubbed `gh`, over success, failure and
-# empty output, plus four mutants).
+# empty output, plus eight mutants, four of them for the announce input).
 name: test-release-notes-fallback
 
 on:
