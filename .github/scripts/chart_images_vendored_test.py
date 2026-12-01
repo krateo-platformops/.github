@@ -110,12 +110,13 @@ WRONG = {
     "valid YAML, empty document": ("", "mychart/Chart.lock is valid YAML but not a mapping"),
     "no dependencies key": ("digest: sha256:0\ngenerated: \"2026-12-01T00:00:00Z\"\n", "mychart/Chart.lock has no dependencies list"),
     "dependencies is not a list": ("dependencies: none\n", "mychart/Chart.lock has no dependencies list"),
-    "empty dependencies list": ("dependencies: []\n", "mychart/Chart.lock does not match mychart/Chart.yaml: Chart.yaml declares [a,b] but Chart.lock locks []"),
+    "empty dependencies list": ("dependencies: []\n", "mychart/Chart.lock does not match mychart/Chart.yaml (a stale lock?): Chart.yaml declares [a@1.2.3,b@0.4.0] but Chart.lock locks []"),
     "an entry without version": ("dependencies:\n- name: a\n  version: 1.2.3\n- name: b\n", "mychart/Chart.lock has 1 dependency entries without both name and version"),
     "an entry without name": ("dependencies:\n- name: a\n  version: 1.2.3\n- version: 0.4.0\n", "mychart/Chart.lock has 1 dependency entries without both name and version"),
     "an entry that is not a mapping": ("dependencies:\n- a\n- b\n", "mychart/Chart.lock has 2 dependency entries without both name and version"),
-    "dependency set differs from Chart.yaml": ("dependencies:\n- name: a\n  version: 1.2.3\n", "Chart.yaml declares [a,b] but Chart.lock locks [a]"),
-    "a different dependency than Chart.yaml's": ("dependencies:\n- name: a\n  version: 1.2.3\n- name: c\n  version: 9.9.9\n", "Chart.yaml declares [a,b] but Chart.lock locks [a,c]"),
+    "dependency set differs from Chart.yaml": ("dependencies:\n- name: a\n  version: 1.2.3\n", "Chart.yaml declares [a@1.2.3,b@0.4.0] but Chart.lock locks [a@1.2.3]"),
+    "STALE: Chart.yaml moved to a 2.0.0, lock and archive still 1.2.3": ("dependencies:\n- name: a\n  version: 1.2.3\n- name: b\n  version: 0.4.0\n", "Chart.yaml declares [a@2.0.0,b@0.4.0] but Chart.lock locks [a@1.2.3,b@0.4.0]"),
+    "a different dependency than Chart.yaml's": ("dependencies:\n- name: a\n  version: 1.2.3\n- name: c\n  version: 9.9.9\n", "Chart.yaml declares [a@1.2.3,b@0.4.0] but Chart.lock locks [a@1.2.3,c@9.9.9]"),
 }
 # The pre-hardening statement (the one this PR first shipped), pasted: it read yq's status only to fail on a lock
 # yq could not parse, and treated an empty read as "no dependencies".
@@ -143,19 +144,27 @@ elif grep -q '^dependencies:' "$work/$name/Chart.yaml"; then
   helm dependency build "$work/$name" >/dev/null 2>&1 || helm dependency update "$work/$name" >/dev/null 2>&1 \
     || echo "::warning::${name}: helm dependency build/update failed"
 fi'''
-OLD_PASSES = {"valid YAML, not a mapping (a scalar)", "valid YAML, empty document", "no dependencies key",
+OLD_PASSES = {"STALE: Chart.yaml moved to a 2.0.0, lock and archive still 1.2.3", "valid YAML, not a mapping (a scalar)", "valid YAML, empty document", "no dependencies key",
               "dependencies is not a list", "empty dependencies list", "dependency set differs from Chart.yaml",
               "a different dependency than Chart.yaml's"}
 for shape, (lock, want) in WRONG.items():
-    rc, out, calls = run("true", {"Chart.yaml": YAML_DEPS, "Chart.lock": lock, **ARCH})
+    ydeps = YAML_DEPS.replace("version: 1.2.3", "version: 2.0.0") if shape.startswith("STALE") else YAML_DEPS
+    rc, out, calls = run("true", {"Chart.yaml": ydeps, "Chart.lock": lock, **ARCH})
     errs = [l for l in out.splitlines() if l.startswith("::error::")]
     check(f"b. true, Chart.lock {shape}: fails with a named error", rc == 1 and "STEP-CONTINUED" not in out
           and len(errs) == 1 and errs[0].startswith("::error::mychart: ") and want in errs[0] and calls == [])
     # The shapes whose old outcome is "exit 0": an empty or absent read. The entry shapes made the old statement
     # fail anyway, by accident (an archive named `b-.tgz`), so no control claim is made for them.
     if shape in OLD_PASSES:
-        orc, oout, _ = run("true", {"Chart.yaml": YAML_DEPS, "Chart.lock": lock, **ARCH}, statement=OLD_TRUE)
+        orc, oout, _ = run("true", {"Chart.yaml": ydeps, "Chart.lock": lock, **ARCH}, statement=OLD_TRUE)
         check(f"b. control, Chart.lock {shape}: the old yq-failed detection let it through" , orc == 0 and "STEP-CONTINUED" in oout)
+for rng in ["^1.2.0", "~1.2", ">=1.0.0", "1.x", "*"]:
+    rc, out, calls = run("true", {"Chart.yaml": YAML_DEPS.replace("version: 1.2.3", f'version: "{rng}"'), "Chart.lock": LOCK, **ARCH})
+    errs = [l for l in out.splitlines() if l.startswith("::error::")]
+    check(f"b. true, Chart.yaml declares the range {rng}: fails by name, ranges unsupported",
+          rc == 1 and len(errs) == 1 and "which is not an exact version. vendored_dependencies does not support ranges" in errs[0] and calls == [])
+rc, out, calls = run("true", {"Chart.yaml": YAML_DEPS.replace("version: 1.2.3", "version: 1.2.3-rc.1"), "Chart.lock": LOCK.replace("version: 1.2.3", "version: 1.2.3-rc.1"), "charts/a-1.2.3-rc.1.tgz": "x", "charts/b-0.4.0.tgz": "x"})
+check("true, an exact pre-release pin in both Chart.yaml and the lock passes", rc == 0 and calls == [])
 orc, oout, _ = run("true", {"Chart.yaml": YAML_DEPS, "Chart.lock": "dependencies: [\n", **ARCH}, statement=OLD_TRUE)
 check("b. control: the old detection did catch a syntax error (so the other controls differ for the shape, not the harness)", orc != 0)
 

@@ -26,7 +26,8 @@
 # `charts/<name>-<version>.tgz`, and a chart that declares `dependencies:` in Chart.yaml but has no Chart.lock is
 # refused. Any miss fails the job with `::error::<chart>: vendored_dependencies is true but <archive> is missing
 # ...`, naming the chart and the archive. A Chart.lock that is not valid YAML, or is valid but wrong (not a mapping,
-# no `dependencies` list, an entry without name or version, or a dependency set that differs from Chart.yaml's) fails
+# no `dependencies` list, an entry without name or version, or a (name, version) set that differs from Chart.yaml's, which
+# catches a stale lock; Chart.yaml's versions must be exact, ranges are refused by name) fails
 # with its own named error; yq's status is read on every call, never across a pipe. This removes the
 # warn-and-continue path for these callers: a gate that checked nothing must not read as passing. The check lives
 # in the `# BEGIN vendored check` block and is run as written by .github/scripts/chart_images_vendored_test.py.
@@ -183,18 +184,27 @@ jobs:
                   echo "::error::${name}: ${name}/Chart.lock has ${badentries} dependency entries without both name and version, so the archives they need cannot be named. Regenerate it with helm dependency update."
                   exit 1
                 fi
-                if ! declared="$(yq -r '.dependencies[]? | .name' "$work/$name/Chart.yaml" 2>&1)"; then
+                if ! declared="$(yq -r '.dependencies[]? | .name + "@" + (.version | tostring)' "$work/$name/Chart.yaml" 2>&1)"; then
                   echo "::error::${name}: ${name}/Chart.yaml could not be read for its dependencies (${declared//$'\n'/ })."
                   exit 1
                 fi
-                if ! locked="$(yq -r '.dependencies[] | .name' "${lock}" 2>&1)"; then
+                # Vendored mode compares exact versions: a range in Chart.yaml cannot be checked against an
+                # archive without resolving it, and resolving it is a download decision this mode forbids.
+                while IFS= read -r decl; do
+                  [ -n "${decl}" ] || continue
+                  if ! [[ "${decl#*@}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+                    echo "::error::${name}: ${name}/Chart.yaml declares ${decl%%@*} with version '${decl#*@}', which is not an exact version. vendored_dependencies does not support ranges: pin the exact version that Chart.lock and charts/ hold."
+                    exit 1
+                  fi
+                done <<< "${declared}"
+                if ! locked="$(yq -r '.dependencies[] | .name + "@" + (.version | tostring)' "${lock}" 2>&1)"; then
                   echo "::error::${name}: ${name}/Chart.lock could not be read (${locked//$'\n'/ })."
                   exit 1
                 fi
                 declared="$(printf '%s\n' "${declared}" | sort -u | paste -sd, -)"
                 locked="$(printf '%s\n' "${locked}" | sort -u | paste -sd, -)"
                 if [ "${declared}" != "${locked}" ]; then
-                  echo "::error::${name}: ${name}/Chart.lock does not match ${name}/Chart.yaml: Chart.yaml declares [${declared}] but Chart.lock locks [${locked}]. Regenerate the lock with helm dependency update and vendor its archives."
+                  echo "::error::${name}: ${name}/Chart.lock does not match ${name}/Chart.yaml (a stale lock?): Chart.yaml declares [${declared}] but Chart.lock locks [${locked}]. Regenerate the lock with helm dependency update and vendor its archives."
                   exit 1
                 fi
                 if ! deps="$(yq -r '.dependencies[] | .name + "-" + (.version | tostring)' "${lock}" 2>&1)"; then

@@ -66,3 +66,22 @@ jobs:
           tar -tzf "${work}/dist/release-oci-vendored-fixture-0.0.0-vendoredtest.tgz" \
             | grep -x 'release-oci-vendored-fixture/charts/vendored-dep/Chart.yaml'
           echo "ok: packaged with the vendored subchart from the committed archive; no helm dependency command was run"
+      # Measured, not assumed: what the REAL helm does with a chart whose Chart.yaml declares a dependency that is
+      # absent from charts/. The output is printed so the run log holds the fact. (Helm is the runner's own; the
+      # dependency is at an unreachable repository, so nothing could be fetched even if helm tried.)
+      - name: real helm package refuses a declared dependency that is absent from charts/
+        run: |
+          set -uo pipefail
+          for variant in with-lock without-lock; do
+            work="$(mktemp -d)"
+            cp -r .github/scripts/testdata/release-oci-vendored/chart "${work}/chart"
+            sed -i "s/CHART_VERSION/0.0.0-vendoredtest/" "${work}/chart/Chart.yaml"
+            rm "${work}/chart/charts/vendored-dep-1.0.0.tgz"
+            [ "${variant}" = without-lock ] && rm "${work}/chart/Chart.lock"
+            out="$(helm package "${work}/chart" -d "${work}/dist" 2>&1)"; rc=$?
+            echo "--- ${variant}: helm package exit ${rc}"; echo "${out}"
+            if [ "${rc}" -eq 0 ]; then
+              echo "::error::helm package succeeded (${variant}) with a declared dependency absent from charts/"; exit 1
+            fi
+            echo "${out}" | grep -q "vendored-dep" || { echo "::error::helm's refusal (${variant}) does not name the dependency"; exit 1; }
+          done
