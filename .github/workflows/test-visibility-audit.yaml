@@ -1,0 +1,48 @@
+# NOT reusable: this repo's own test of the visibility audit (.github/scripts/visibility_audit_test.py: the four
+# rule cases, the allowlist with and without a reason, A-minus-B and B-minus-A, zero repos and undeterminable
+# visibility as exit 2, the missing baseline as exit 2, active and expired windows, and five mutants each
+# required to be caught by the arm aimed at it).
+name: test-visibility-audit
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/visibility-audit.yaml"
+      - ".github/workflows/test-visibility-audit.yaml"
+      - ".github/scripts/visibility_audit.py"
+      - ".github/scripts/visibility_audit_test.py"
+      - ".github/visibility-audit/**"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/visibility-audit.yaml"
+      - ".github/workflows/test-visibility-audit.yaml"
+      - ".github/scripts/visibility_audit.py"
+      - ".github/scripts/visibility_audit_test.py"
+      - ".github/visibility-audit/**"
+
+permissions:
+  contents: read
+
+jobs:
+  visibility-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: the audit's rule, sources, exit codes, baseline and windows, and its mutants
+        run: |
+          set -euo pipefail
+          PYTHONDONTWRITEBYTECODE=1 python3 -I .github/scripts/visibility_audit_test.py .
+      - name: the shipped allowlist and windows files are valid
+        run: |
+          set -euo pipefail
+          PYTHONDONTWRITEBYTECODE=1 python3 -I - <<'PY'
+          import importlib.util
+          s = importlib.util.spec_from_file_location("va", ".github/scripts/visibility_audit.py")
+          m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+          print(len(m.load_allowlist(".github/visibility-audit/allowlist.json")), "allowlist entries valid")
+          print(len(m.load_windows(".github/visibility-audit/windows.json")), "windows valid")
+          PY

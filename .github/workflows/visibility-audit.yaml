@@ -1,0 +1,121 @@
+# NOT reusable: THE audit of package-versus-repository visibility across krateo-platformops, krateo-blueprints
+# and krateo-agentiko. THE RULE (set by the repository owner): package visibility FOLLOWS repository visibility.
+# It REPORTS AND FAILS; it changes nothing and opens no issue. A finding fails the run.
+#
+#   exit 1  a rule break (public repo + private package; private repo + PUBLIC package = LEAK; or a
+#           difference between the two package sources)
+#   exit 2  a BROKEN MEASUREMENT (zero repos, zero packages, undeterminable visibility, bad allowlist/window,
+#           no token, no baseline). A broken audit must never read as a clean estate.
+#
+# Needs a secret VISIBILITY_AUDIT_TOKEN: a token that can read the private repos and packages of all three
+# organisations (repo + read:packages). The job token cannot see other organisations, so without it the
+# audit exits 2 rather than passing on what it could see.
+#
+# 03:47 UTC daily: off the hour (the :00 cron herd), and well before the working day of the people who share
+# the 5000/hour REST quota. Logic: .github/scripts/visibility_audit.py; tests: test-visibility-audit.yaml.
+name: visibility-audit
+
+on:
+  schedule:
+    - cron: "47 3 * * *"
+  workflow_dispatch:
+    inputs:
+      seed_baseline:
+        description: "Write the current visibility map as the new baseline (acknowledges every flagged change). The FIRST run needs this."
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Audit repository versus package visibility (two sources)
+        env:
+          GH_TOKEN: ${{ secrets.VISIBILITY_AUDIT_TOKEN }}
+        run: |
+          set -uo pipefail
+          export LC_ALL=C
+          python3 -I .github/scripts/visibility_audit.py audit \
+            --allowlist .github/visibility-audit/allowlist.json \
+            --windows .github/visibility-audit/windows.json \
+            --out-map visibility-map.json
+          rc=$?
+          echo "visibility audit exit code: $rc (0 clean, 1 findings, 2 broken measurement)"
+          exit "$rc"
+      # A map exists whenever the measurement completed (exit 0 or 1), including when there are findings.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: visibility-map
+          path: visibility-map.json
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Its own job so it can be reviewed and disabled on its own. State: a dedicated branch (visibility-audit-state),
+  # one file baseline.json, one commit per accepted change: durable, diffable, no expiry (an artifact would
+  # expire and turn into "no baseline" on its own).
+  visibility-changes:
+    needs: audit
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        continue-on-error: true
+        with:
+          name: visibility-map
+      - name: Read the baseline from the state branch
+        id: base
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          if git ls-remote --exit-code --heads "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" visibility-audit-state >/dev/null 2>&1; then
+            git clone -q --depth 1 --branch visibility-audit-state "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" /tmp/state
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Flag a visibility change that came without a chart version change
+        id: changes
+        run: |
+          set -uo pipefail
+          export LC_ALL=C
+          python3 -I .github/scripts/visibility_audit.py changes \
+            --baseline /tmp/state/baseline.json --current visibility-map.json
+          rc=$?
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          echo "visibility change exit code: $rc (0 none, 1 finding, 2 NO BASELINE or broken)"
+          exit "$rc"
+      # Seed (or acknowledge) only on an explicit dispatch, and only from a map that completed.
+      - name: Seed or advance the baseline (dispatch with seed_baseline only)
+        if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.seed_baseline }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test -s visibility-map.json
+          url="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if [ "${{ steps.base.outputs.present }}" = true ]; then
+            cp visibility-map.json /tmp/state/baseline.json
+            cd /tmp/state
+          else
+            mkdir /tmp/state && cd /tmp/state && git init -q -b visibility-audit-state
+            cp "$GITHUB_WORKSPACE/visibility-map.json" baseline.json
+            git remote add origin "$url"
+          fi
+          git config user.name "visibility-audit"
+          git config user.email "visibility-audit@users.noreply.github.com"
+          git add baseline.json
+          git commit -q -m "state: visibility baseline from run $GITHUB_RUN_ID"
+          git push origin visibility-audit-state

@@ -1,0 +1,429 @@
+#!/usr/bin/env python3
+"""Audit package-versus-repository visibility across the Krateo organisations. It reports and fails; it changes nothing.
+
+    visibility_audit.py audit   --allowlist F --windows F --out-map F [--orgs a,b,c] [--today YYYY-MM-DD]
+    visibility_audit.py changes --baseline F --current F
+
+THE RULE (set by the repository owner): package visibility FOLLOWS repository visibility.
+    public repo  + public package  -> pass
+    public repo  + private package -> FAIL
+    private repo + private package -> pass
+    private repo + PUBLIC package  -> FAIL, labelled a LEAK
+
+TWO INDEPENDENT SOURCES. `GET /orgs/{org}/packages?package_type=container` silently omits packages that
+exist (measured 2026-12-01: agentiko-mcp-server exists, 15 versions, private, repository=null, and is
+absent from the listing; cert-replay-hop appears once in the same listing, so the query works). So:
+    A = the org packages listing
+    B = candidate names derived from each repo's NAME and from the chart names in its Chart.yaml files
+        (root, chart/, charts/, helm/, blueprints/), probed with GET /orgs/{org}/packages/container/{name} wherever the listing does not already hold the name
+        (`/` encoded as %2F for charts/<name>); B is the candidates that EXIST.
+A\\B and B\\A are reported as a FINDING of their own. No cause for the omission is asserted.
+
+EXIT CODES: 0 clean, 1 findings (rule breaks), 2 broken measurement or invalid input. 2 wins over 1:
+a broken audit must never read as a clean estate, and an estate with findings it could not fully
+measure must not read as "just findings". Zero repos, zero packages, an undeterminable visibility,
+an unreadable allowlist/window file, an allowlist entry with no reason, a window with no end: all 2.
+`changes`: a missing or unreadable baseline is "NO BASELINE" and exit 2, never "no changes".
+"""
+import argparse
+import datetime
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+OK, FINDINGS, BROKEN = 0, 1, 2
+# Where a repo keeps charts: the root, and these directories (the directory itself, one level below, or two: blueprints/<x>/chart/).
+CHART_DIRS = ["chart", "charts", "helm", "blueprints"]
+DEFAULT_ORGS = ["krateo-platformops", "krateo-blueprints", "krateo-agentiko"]
+
+
+class Broken(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- client
+class Client:
+    """The only thing that touches the network. Tests substitute a fake with the same four methods."""
+
+    def __init__(self, token, api="https://api.github.com", raw="https://raw.githubusercontent.com"):
+        self.token, self.api, self.rawhost = token, api.rstrip("/"), raw.rstrip("/")
+        self.calls = 0
+
+    def _req(self, url, data=None):
+        h = {"Authorization": "Bearer " + self.token, "Accept": "application/vnd.github+json",
+             "User-Agent": "krateo-visibility-audit"}
+        r = urllib.request.Request(url, data=data, headers=h)
+        try:
+            with urllib.request.urlopen(r, timeout=60) as resp:
+                return resp.status, resp.read().decode()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode()
+        except (urllib.error.URLError, OSError) as e:
+            raise Broken("network failure for %s: %s" % (url, e))
+
+    def get(self, path):
+        """-> (status, json). Only 200 and 404 are answers; a 403/429 is a refusal, never 'absent'."""
+        self.calls += 1
+        st, body = self._req(self.api + path)
+        if st not in (200, 404):
+            raise Broken("GET %s -> HTTP %s (%s)" % (path, st, body[:120]))
+        try:
+            return st, json.loads(body)
+        except ValueError:
+            raise Broken("GET %s -> unparseable body" % path)
+
+    def paginate(self, path):
+        out, page = [], 1
+        while True:
+            sep = "&" if "?" in path else "?"
+            st, rows = self.get("%s%sper_page=100&page=%d" % (path, sep, page))
+            if st != 200 or not isinstance(rows, list):
+                raise Broken("GET %s page %d did not return a list" % (path, page))
+            out += rows
+            if len(rows) < 100:
+                return out
+            page += 1
+
+    def graphql(self, query):
+        st, body = self._req(self.api + "/graphql", json.dumps({"query": query}).encode())
+        if st >= 500:  # one bounded retry for a gateway error; a second failure is a broken measurement
+            time.sleep(5)
+            st, body = self._req(self.api + "/graphql", json.dumps({"query": query}).encode())
+        if st != 200:
+            raise Broken("graphql -> HTTP %s" % st)
+        d = json.loads(body)
+        if d.get("errors") or not d.get("data"):
+            raise Broken("graphql errors: %s" % str(d.get("errors"))[:200])
+        return d["data"]
+
+    def raw(self, org, repo, path):
+        st, body = self._req("%s/%s/%s/HEAD/%s" % (self.rawhost, org, repo, path))
+        if st != 200:
+            raise Broken("raw %s/%s:%s -> HTTP %s" % (org, repo, path, st))
+        return body
+
+    # Chart.yaml discovery: names only through GraphQL (its own budget), text through the raw host.
+    def chart_paths(self, org, repos):
+        found = {}
+        for i in range(0, len(repos), 5):
+            batch = repos[i:i + 5]
+            def dirq(n, d):
+                return ('%s:object(expression:"HEAD:%s"){...on Tree{entries{name type object{...on Tree{entries{name type object{...on Tree{entries{name}}}}}}}}} '
+                        % (n, d))
+            q = "query{" + "".join(
+                'r%d: repository(owner:%s,name:%s){root:object(expression:"HEAD:"){...on Tree{entries{name}}} %s}'
+                % (n, json.dumps(org), json.dumps(r), "".join(dirq("d%d" % i, d) for i, d in enumerate(CHART_DIRS)))
+                for n, r in enumerate(batch)) + "}"
+            data = self.graphql(q)
+            for n, r in enumerate(batch):
+                node = data.get("r%d" % n)
+                if node is None:
+                    raise Broken("repository %s/%s not readable through graphql" % (org, r))
+                paths = []
+                if any(e["name"] == "Chart.yaml" for e in (node["root"] or {}).get("entries", [])):
+                    paths.append("Chart.yaml")
+                for i, d in enumerate(CHART_DIRS):
+                    for e in (node["d%d" % i] or {}).get("entries", []):
+                        if e["name"] == "Chart.yaml":
+                            paths.append("%s/Chart.yaml" % d)
+                        elif e.get("type") == "tree":
+                            for x in (e.get("object") or {}).get("entries", []):
+                                if x["name"] == "Chart.yaml":
+                                    paths.append("%s/%s/Chart.yaml" % (d, e["name"]))
+                                elif x.get("type") == "tree" and any(y["name"] == "Chart.yaml" for y in (x.get("object") or {}).get("entries", [])):
+                                    paths.append("%s/%s/%s/Chart.yaml" % (d, e["name"], x["name"]))
+                found[r] = paths
+        return found
+
+
+# ---------------------------------------------------------------- inputs
+def read_json(path, what):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError) as e:
+        raise Broken("%s %s is unreadable: %s" % (what, path, e))
+
+
+def load_allowlist(path):
+    d = read_json(path, "allowlist")
+    ents = d.get("exceptions") if isinstance(d, dict) else None
+    if not isinstance(ents, list):
+        raise Broken("allowlist %s has no `exceptions` list" % path)
+    for e in ents:
+        if not isinstance(e, dict) or not isinstance(e.get("name"), str) or not e["name"].strip():
+            raise Broken("allowlist entry without a name: %r" % (e,))
+        r = e.get("reason")
+        if not isinstance(r, str) or not r.strip():
+            raise Broken("allowlist entry %r has NO REASON; an exception must say why" % e["name"])
+    return ents
+
+
+def parse_date(s, what):
+    try:
+        return datetime.date.fromisoformat(s)
+    except (TypeError, ValueError):
+        raise Broken("%s is not an ISO date: %r" % (what, s))
+
+
+def load_windows(path):
+    d = read_json(path, "windows file")
+    ws = d.get("windows") if isinstance(d, dict) else None
+    if not isinstance(ws, list):
+        raise Broken("windows file %s has no `windows` list" % path)
+    out = []
+    for w in ws:
+        if not isinstance(w, dict) or not isinstance(w.get("repo"), str) or not w["repo"].strip():
+            raise Broken("window without a repo: %r" % (w,))
+        if not w.get("end"):
+            raise Broken("window for %s has NO END DATE; an open-ended window is a permanent exception" % w["repo"])
+        if not isinstance(w.get("reason"), str) or not w["reason"].strip():
+            raise Broken("window for %s has no reason" % w["repo"])
+        s, e = parse_date(w.get("start"), "window start of " + w["repo"]), parse_date(w["end"], "window end of " + w["repo"])
+        if e < s:
+            raise Broken("window for %s ends before it starts" % w["repo"])
+        out.append({"repo": w["repo"], "start": s, "end": e, "reason": w["reason"]})
+    return out
+
+
+def chart_fields(text):
+    n = re.search(r"^name:\s*['\"]?([^\s'\"#]+)", text, re.M)
+    v = re.search(r"^version:\s*['\"]?([^\s'\"#]+)", text, re.M)
+    return (n.group(1) if n else None), (v.group(1) if v else None)
+
+
+# ---------------------------------------------------------------- the audit
+class Report:
+    def __init__(self):
+        self.findings, self.notes, self.failures = [], [], []
+        self.counts = {}
+
+    def rc(self):
+        return BROKEN if self.failures else (FINDINGS if self.findings else OK)
+
+
+def audit_org(client, org, allow, windows, today, rep):
+    c = rep.counts[org] = {"repos": 0, "A": 0, "B": 0, "A-B": 0, "B-A": 0}
+    repos = client.paginate("/orgs/%s/repos?type=all" % org)
+    if not repos:
+        rep.failures.append("%s: the org returned ZERO repos; that is a measurement failure, not a clean org" % org)
+        return {}
+    rv = {}
+    for r in repos:
+        if isinstance(r.get("private"), bool):
+            rv[r["name"]] = "private" if r["private"] else "public"
+        else:
+            rep.failures.append("%s/%s: repository visibility is UNDETERMINABLE (no boolean `private`); not defaulted" % (org, r.get("name")))
+    c["repos"] = len(repos)
+
+    listing = client.paginate("/orgs/%s/packages?package_type=container" % org)
+    if not listing:
+        rep.failures.append("%s: the packages listing returned ZERO packages; a measurement failure, not a clean org" % org)
+        return {}
+    A = {p["name"]: p for p in listing}
+    c["A"] = len(A)
+
+    # Source B: candidates from repo names and Chart.yaml chart names.
+    cand = {}  # package name -> (derived repo, chart version or None)
+    for r in rv:
+        cand.setdefault(r, (r, None))
+    for r, paths in client.chart_paths(org, sorted(rv)).items():
+        for p in paths:
+            name, ver = chart_fields(client.raw(org, r, p))
+            if name:
+                cand["charts/" + name] = (r, ver)
+    # B is probed only where A cannot vouch: a derived name the listing already holds exists by the listing's
+    # own testimony, and the diff only needs a GET for a derived name the listing does NOT hold (that GET is
+    # the whole point of B). This keeps a run to hundreds of calls, not one per chart.
+    B = {n: A[n] for n in cand if n in A}
+    for name in sorted(set(cand) - set(A)):
+        st, obj = client.get("/orgs/%s/packages/container/%s" % (org, urllib.parse.quote(name, safe="")))
+        if st == 200:
+            B[name] = obj
+    c["B"] = len(B)
+
+    a_minus_b, b_minus_a = sorted(set(A) - set(B)), sorted(set(B) - set(A))
+    c["A-B"], c["B-A"] = len(a_minus_b), len(b_minus_a)
+
+    def allowed(pkg, repo):
+        for e in allow:
+            if e.get("org") in (None, org) and e["name"] in (pkg, repo, pkg.replace("charts/", "", 1)):
+                return e
+        return None
+
+    def rule_state(name):
+        p = B.get(name) or A[name]
+        link = (p.get("repository") or {}).get("name")
+        derived = cand.get(name, (None, None))[0]
+        return p, link, link or derived, derived
+
+    for name in a_minus_b:
+        p, link, repo, _ = rule_state(name)
+        ex = allowed(name, repo or "")
+        w = next((w for w in windows if w["repo"] == link), None)
+        if ex:
+            rep.notes.append("ALLOWED %s/%s (A\\B): %s" % (org, name, ex["reason"]))
+        elif w and w["start"] <= today <= w["end"]:
+            rep.notes.append("EXPECTED (window %s..%s) %s/%s (A\\B): %s" % (w["start"], w["end"], org, name, w["reason"]))
+        else:
+            rep.findings.append("SOURCE DIFF A\\B %s/%s: in the packages listing but derivable from no repo name or Chart.yaml (linked repo: %s)" % (org, name, link))
+    for name in b_minus_a:
+        ex = allowed(name, rule_state(name)[2] or "")
+        if ex:
+            rep.notes.append("ALLOWED %s/%s (B\\A): %s" % (org, name, ex["reason"]))
+        else:
+            rep.findings.append("SOURCE DIFF B\\A %s/%s: the package EXISTS (GET 200) and the listing OMITS it; the listing alone would have hidden it" % (org, name))
+
+    pmap = {}
+    for name in sorted(set(A) | set(B)):
+        p, link, repo, derived = rule_state(name)
+        vis = p.get("visibility")
+        if vis not in ("public", "private"):
+            rep.failures.append("%s/%s: package visibility %r is not public/private; not defaulted" % (org, name, vis))
+            continue
+        ver = cand.get(name, (None, None))[1] or "count:%s" % p.get("version_count")
+        if repo is None or repo not in rv:
+            pmap[name] = {"visibility": vis, "version": ver, "repo": repo, "repo_visibility": None}
+            if name in A and name not in B:
+                continue  # already reported as A\B: no repository to compare against
+            rep.failures.append("%s/%s: its repository %r has no determinable visibility; not defaulted" % (org, name, repo))
+            continue
+        rvis = rv[repo]
+        pmap[name] = {"visibility": vis, "version": ver, "repo": repo, "repo_visibility": rvis}
+        if rvis == vis:
+            continue
+        label = "LEAK" if (rvis == "private" and vis == "public") else "MISMATCH"
+        msg = "%s %s/%s: %s package in a %s repo (%s)" % (label, org, name, vis, rvis, repo)
+        ex = allowed(name, repo)
+        if ex:
+            rep.notes.append("ALLOWED %s -- %s" % (msg, ex["reason"]))
+            continue
+        w = next((w for w in windows if w["repo"] in (repo, derived)), None)
+        if w and w["start"] <= today <= w["end"]:
+            rep.notes.append("EXPECTED (window %s..%s) %s -- %s" % (w["start"], w["end"], msg, w["reason"]))
+        elif w:
+            rep.findings.append("%s -- the declared window %s..%s is %s, so this is a finding again (%s)" % (
+                msg, w["start"], w["end"], "EXPIRED" if today > w["end"] else "NOT YET STARTED", w["reason"]))
+        else:
+            rep.findings.append(msg)
+    return pmap
+
+
+def run_audit(client, orgs, allow, windows, today):
+    rep, full = Report(), {}
+    for org in orgs:
+        try:
+            for k, v in audit_org(client, org, allow, windows, today, rep).items():
+                full["%s/%s" % (org, k)] = v
+        except Broken as e:
+            rep.failures.append("%s: %s" % (org, e))
+    used = {e["name"] for e in allow}
+    for e in allow:
+        if not any(e["name"] in (k.split("/", 1)[1], (v["repo"] or "")) or e["name"] == k.split("/", 1)[1].replace("charts/", "", 1) for k, v in full.items()):
+            rep.notes.append("allowlist entry %r matched nothing this run" % e["name"])
+    return rep, full
+
+
+def summary(rep, calls=None):
+    t = {k: sum(c[k] for c in rep.counts.values()) for k in ("repos", "A", "B", "A-B", "B-A")}
+    rc = rep.rc()
+    head = {0: "PASS", 1: "FINDINGS (rule breaks)", 2: "MEASUREMENT FAILURE (exit 2: the audit itself is broken)"}[rc]
+    L = ["## Visibility audit: %s" % head, "",
+         "Evidence the audit ran: %d repos audited; packages audited %d via the listing (A) and %d via per-name probe (B); "
+         "A-minus-B %d, B-minus-A %d; %d finding(s), %d measurement failure(s), %d note(s)%s." % (
+             t["repos"], t["A"], t["B"], t["A-B"], t["B-A"], len(rep.findings), len(rep.failures), len(rep.notes),
+             "" if calls is None else "; %d REST call(s)" % calls), "",
+         "| org | repos | A listing | B probe | A-B | B-A |", "|---|---|---|---|---|---|"]
+    for o, c in rep.counts.items():
+        L.append("| %s | %d | %d | %d | %d | %d |" % (o, c["repos"], c["A"], c["B"], c["A-B"], c["B-A"]))
+    for title, rows in (("Measurement failures (exit 2)", rep.failures), ("Findings (exit 1)", rep.findings), ("Notes", rep.notes)):
+        if rows:
+            L += ["", "### " + title] + ["- " + r for r in rows]
+    L += ["", "RESULT: exit %d" % rc]
+    return "\n".join(L)
+
+
+# ---------------------------------------------------------------- change over time
+def run_changes(baseline_path, current_path):
+    """-> (rc, lines)."""
+    def load(path, what):
+        d = read_json(path, what)
+        m = d.get("packages") if isinstance(d, dict) else None
+        if not isinstance(m, dict) or not m:
+            raise Broken("%s %s has no packages" % (what, path))
+        return m
+    try:
+        base = load(baseline_path, "baseline")
+    except Broken as e:
+        return BROKEN, ["NO BASELINE: %s. This is NOT 'no changes'; seed one with the dispatch input." % e]
+    try:
+        cur = load(current_path, "current map")
+    except Broken as e:
+        return BROKEN, ["MEASUREMENT FAILED: %s" % e]
+    lines, bad = [], 0
+    for k in sorted(set(base) & set(cur)):
+        b, c = base[k], cur[k]
+        if b["visibility"] != c["visibility"]:
+            if b["version"] == c["version"]:
+                bad += 1
+                lines.append("FINDING %s: visibility %s -> %s while the chart version stayed %s" % (k, b["visibility"], c["visibility"], c["version"]))
+            else:
+                lines.append("note %s: visibility %s -> %s with version %s -> %s" % (k, b["visibility"], c["visibility"], b["version"], c["version"]))
+    for k in sorted(set(cur) - set(base)):
+        lines.append("note %s: new since the baseline" % k)
+    for k in sorted(set(base) - set(cur)):
+        lines.append("note %s: gone since the baseline" % k)
+    lines.append("compared %d package(s) present in both; %d finding(s)" % (len(set(base) & set(cur)), bad))
+    return (FINDINGS if bad else OK), lines
+
+
+def main(argv=None, client=None):
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    a = sub.add_parser("audit")
+    a.add_argument("--allowlist", required=True)
+    a.add_argument("--windows", required=True)
+    a.add_argument("--out-map", required=True)
+    a.add_argument("--orgs", default=",".join(DEFAULT_ORGS))
+    a.add_argument("--today", default=None)
+    c = sub.add_parser("changes")
+    c.add_argument("--baseline", required=True)
+    c.add_argument("--current", required=True)
+    args = ap.parse_args(argv)
+    out = []
+    if args.cmd == "changes":
+        rc, lines = run_changes(args.baseline, args.current)
+        text = "## Visibility change audit: exit %d\n\n" % rc + "\n".join("- " + l for l in lines)
+    else:
+        try:
+            allow, windows = load_allowlist(args.allowlist), load_windows(args.windows)
+            today = parse_date(args.today, "--today") if args.today else datetime.datetime.now(datetime.timezone.utc).date()
+            if client is None:
+                tok = os.environ.get("GH_TOKEN", "")
+                if not tok:
+                    raise Broken("GH_TOKEN is not set; the audit cannot read other organisations' private repos")
+                client = Client(tok, os.environ.get("GITHUB_API_URL", "https://api.github.com"))
+            rep, full = run_audit(client, [o for o in args.orgs.split(",") if o], allow, windows, today)
+        except Broken as e:
+            rep = Report()
+            rep.failures.append(str(e))
+            full = {}
+        rc = rep.rc()
+        if full and rc != BROKEN:
+            with open(args.out_map, "w") as f:
+                json.dump({"schema": 1, "generated": datetime.datetime.now(datetime.timezone.utc).isoformat(), "packages": full}, f, indent=1, sort_keys=True)
+        text = summary(rep, getattr(client, "calls", None))
+    print(text)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+            f.write(text + "\n")
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())
