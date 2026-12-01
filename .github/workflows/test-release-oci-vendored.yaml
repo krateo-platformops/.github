@@ -70,3 +70,38 @@ jobs:
           tar -tzf "${work}/dist/release-oci-vendored-fixture-0.0.0-vendoredtest.tgz" \
             | grep -x 'release-oci-vendored-fixture/charts/vendored-dep/Chart.yaml'
           echo "ok: packaged with the vendored subchart from the committed archive; no helm dependency command was run"
+      # What the REAL helm does with a chart whose Chart.yaml and charts/ disagree. The unit job's check exists
+      # because helm's own refusal is narrower than it looks: it is recorded here, as measured, not assumed.
+      - name: helm package, real helm - a declared dependency absent from charts/, and a stale archive
+        run: |
+          set -euo pipefail
+          helm version --short
+          fixture=.github/scripts/testdata/release-oci-vendored/chart
+          work="$(mktemp -d)"
+
+          # (1) Chart.yaml declares a dependency that is not in charts/ at all.
+          cp -r "${fixture}" "${work}/absent"
+          sed -i "s/CHART_VERSION/0.0.0-vendoredtest/" "${work}/absent/Chart.yaml"
+          rm "${work}/absent/charts/vendored-dep-1.0.0.tgz"
+          set +e
+          out1="$(helm package "${work}/absent" -d "${work}/dist1" 2>&1)"; rc1=$?
+          set -e
+          echo "absent from charts/: helm package exit ${rc1}: ${out1}"
+
+          # (2) Chart.yaml declares 2.0.0, charts/ still holds the 1.0.0 archive (a stale lock and archive).
+          cp -r "${fixture}" "${work}/stale"
+          sed -i "s/CHART_VERSION/0.0.0-vendoredtest/; s/^    version: 1.0.0/    version: 2.0.0/" "${work}/stale/Chart.yaml"
+          set +e
+          out2="$(helm package "${work}/stale" -d "${work}/dist2" 2>&1)"; rc2=$?
+          set -e
+          echo "stale version: helm package exit ${rc2}: ${out2}"
+
+          {
+            echo "### helm package, measured"
+            echo "- dependency declared in Chart.yaml, absent from charts/: exit ${rc1}"
+            echo "- Chart.yaml declares 2.0.0, charts/ holds 1.0.0: exit ${rc2}"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+          [ "${rc1}" -ne 0 ] || { echo "::error::helm package passed with a dependency absent from charts/"; exit 1; }
+          # helm matches by name only: a stale archive is packaged. This is why the vendored check compares versions.
+          [ "${rc2}" -eq 0 ] || { echo "::error::helm package now refuses a stale archive: update the vendored check notes"; exit 1; }

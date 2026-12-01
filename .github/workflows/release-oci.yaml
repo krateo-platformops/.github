@@ -249,8 +249,10 @@
 # archives. false is today's behaviour, byte for byte: for a chart with `dependencies:` the packaging step runs
 # `helm dependency build`, else `helm dependency update`, and if both fail it only warns and packages what is
 # there. With true no chart is built or updated, nothing is downloaded, and every chart is checked first: each
-# dependency in its Chart.lock must have `charts/<name>-<version>.tgz`, and a chart that declares `dependencies:`
-# in Chart.yaml but has no Chart.lock is refused. Any miss fails the job before anything is packaged or pushed,
+# dependency in its Chart.lock must have `charts/<name>-<version>.tgz`, a chart that declares `dependencies:`
+# in Chart.yaml but has no Chart.lock is refused, and Chart.lock must match Chart.yaml's declared dependencies
+# exactly (same names, same exact versions; an empty, stale or mismatched lock, an entry without name or version,
+# and a version range are each refused by name). Any miss fails the job before anything is packaged or pushed,
 # with `::error::<chart>: vendored_dependencies is true but <archive> is missing ...` naming the chart and the
 # archive. This removes the warn-and-continue path for these callers: a gate that checked nothing must not read as
 # passing, so an incomplete chart is never packaged. The check lives in the `# BEGIN vendored check` block and is
@@ -878,16 +880,88 @@ jobs:
               # vendored_dependencies: no build, no update, no download. The archives the lock names must
               # already be in the chart, or this is an error: never a warning, never a partial package.
               if [ -f "${d}/Chart.lock" ]; then
-                # Read first, so a lock yq cannot parse fails the step (set -e) instead of reading as "no
-                # dependencies": a process substitution would hide that exit status.
-                deps="$(yq -r '.dependencies[]? | .name + "-" + .version' "${d}/Chart.lock")"
+                # A gate that checked nothing must not read as passing. Chart.lock must agree with what
+                # Chart.yaml declares, entry for entry, or the step fails by name. Every yq status is read
+                # directly (an assignment followed by `||`), never across a pipe or a process substitution.
+                lock_type="$(yq -r '.dependencies | type' "${d}/Chart.lock")" || {
+                  echo "::error::${d}: vendored_dependencies is true but ${d}/Chart.lock cannot be parsed by yq. Regenerate it with helm dependency update and commit it."
+                  exit 1
+                }
+                yaml_type="$(yq -r '.dependencies | type' "${d}/Chart.yaml")" || {
+                  echo "::error::${d}: vendored_dependencies is true but the dependencies of ${d}/Chart.yaml cannot be parsed by yq."
+                  exit 1
+                }
+                case "${yaml_type}" in
+                  '!!null' | '!!seq') ;;
+                  *)
+                    echo "::error::${d}: vendored_dependencies is true but the dependencies of ${d}/Chart.yaml cannot be parsed: it is not a list."
+                    exit 1
+                    ;;
+                esac
+                case "${lock_type}" in
+                  '!!null' | '!!seq') ;;
+                  *)
+                    echo "::error::${d}: vendored_dependencies is true but ${d}/Chart.lock cannot be parsed: its dependencies are not a list."
+                    exit 1
+                    ;;
+                esac
+                # One line per entry, name|version[|alias]: an entry with neither field is still a line ("|").
+                declared="$(yq -r '.dependencies[]? | (.name // "" | tostring) + "|" + (.version // "" | tostring) + "|" + (.alias // "" | tostring)' "${d}/Chart.yaml")" || {
+                  echo "::error::${d}: vendored_dependencies is true but the dependencies of ${d}/Chart.yaml cannot be parsed by yq."
+                  exit 1
+                }
+                locked="$(yq -r '.dependencies[]? | (.name // "" | tostring) + "|" + (.version // "" | tostring)' "${d}/Chart.lock")" || {
+                  echo "::error::${d}: vendored_dependencies is true but ${d}/Chart.lock cannot be parsed by yq."
+                  exit 1
+                }
+                if [ -n "${declared}" ] && [ -z "${locked}" ]; then
+                  echo "::error::${d}: vendored_dependencies is true and Chart.yaml declares dependencies, but ${d}/Chart.lock has no dependencies (missing or empty), so it verifies nothing. Regenerate it with helm dependency update and commit it with the vendored archives."
+                  exit 1
+                fi
+                while IFS= read -r line; do
+                  [ -n "${line}" ] || continue
+                  lname="${line%%|*}"
+                  lversion="${line#*|}"
+                  if [ -z "${lname}" ] || [ -z "${lversion}" ]; then
+                    echo "::error::${d}: vendored_dependencies is true but a ${d}/Chart.lock entry is missing its name or version (name '${lname}', version '${lversion}')."
+                    exit 1
+                  fi
+                  if ! printf '%s\n' "${declared}" | cut -d'|' -f1 | grep -Fxq -- "${lname}"; then
+                    echo "::error::${d}: vendored_dependencies is true but ${d}/Chart.lock lists ${lname} ${lversion}, which ${d}/Chart.yaml does not declare. Regenerate Chart.lock."
+                    exit 1
+                  fi
+                done <<< "${locked}"
+                while IFS= read -r line; do
+                  [ -n "${line}" ] || continue
+                  IFS='|' read -r yname yversion yalias <<< "${line}"
+                  if [ -z "${yname}" ] || [ -z "${yversion}" ]; then
+                    echo "::error::${d}: vendored_dependencies is true but a ${d}/Chart.yaml dependency is missing its name or version (name '${yname}', version '${yversion}')."
+                    exit 1
+                  fi
+                  alias_note=""
+                  [ -z "${yalias}" ] || alias_note=" (alias ${yalias})"
+                  if ! printf '%s\n' "${yversion}" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'; then
+                    echo "::error::${d}: vendored_dependencies is true but ${d}/Chart.yaml dependency ${yname}${alias_note} uses the version range '${yversion}'. Version ranges are not supported in vendored mode: pin an exact version, the one in Chart.lock and the archive."
+                    exit 1
+                  fi
+                  if ! printf '%s\n' "${locked}" | cut -d'|' -f1 | grep -Fxq -- "${yname}"; then
+                    echo "::error::${d}: vendored_dependencies is true but Chart.yaml declares ${yname} ${yversion}${alias_note} and ${d}/Chart.lock has no entry for it. Regenerate Chart.lock with helm dependency update and vendor the archive."
+                    exit 1
+                  fi
+                  if ! printf '%s\n' "${locked}" | grep -Fxq -- "${yname}|${yversion}"; then
+                    lv="$(printf '%s\n' "${locked}" | grep -F -- "${yname}|" | head -n 1 | cut -d'|' -f2)"
+                    echo "::error::${d}: vendored_dependencies is true but Chart.yaml declares ${yname} ${yversion}${alias_note} while ${d}/Chart.lock has ${yname} ${lv}: the lock is stale. Regenerate Chart.lock with helm dependency update and vendor the archive."
+                    exit 1
+                  fi
+                done <<< "${declared}"
                 while IFS= read -r dep; do
                   [ -n "${dep}" ] || continue
+                  dep="${dep/|/-}"
                   if [ ! -f "${d}/charts/${dep}.tgz" ]; then
                     echo "::error::${d}: vendored_dependencies is true but ${d}/charts/${dep}.tgz is missing (Chart.lock lists ${dep}). Vendor the archive; nothing is downloaded and an incomplete chart is not packaged."
                     exit 1
                   fi
-                done <<< "${deps}"
+                done <<< "${locked}"
               elif grep -q '^dependencies:' "${d}/Chart.yaml"; then
                 echo "::error::${d}: vendored_dependencies is true and Chart.yaml declares dependencies, but ${d}/Chart.lock is missing, so the archives it needs cannot be named. Commit Chart.lock with the vendored archives."
                 exit 1
