@@ -15,6 +15,8 @@ here, so the test cannot drift from the workflow.
   zero-documents     renders nothing by default: the ::warning:: carries the ci/*-values.yaml advice AND the
                      .helmignore sentence; the gate still passes (advisory)
   one-object         renders exactly one object: no warning (the boundary is zero, not one); the gate passes
+  library-skipped    required-refuses plus one line, `type: library`: skipped with the reason in the output and
+                     counted apart from verified charts; the gate passes. Beside required-refuses the gate still fails.
 
 These fixtures are the only coverage the notice and the warning have: a healthy repository never reaches the
 first. Each fixture directory says so.
@@ -88,6 +90,7 @@ def has(out, *needles):
 
 
 rc, out = gate("required-refuses")
+rc_app, out_app = rc, out  # kept: the library arms below compare against this very run
 expect("required-refuses: gate fails", rc != 0, out)
 expect("required-refuses: ::error:: names the chart and the required message",
        has(out, "::error::required-refuses did not render", "x is required"), out)
@@ -114,11 +117,52 @@ expect("zero-documents: ::warning:: carries the ci values advice and the .helmig
 expect("zero-documents: no ::error::", "::error::" not in out, out)
 
 rc, out = gate("one-object")
+rc_one, out_one = rc, out
 n = objects("one-object")
 expect("one-object: gate passes", rc == 0, out)
 expect("one-object: control, helm renders exactly one object", n == 1, f"objects={n}")
 expect("one-object: no warning, error or notice (boundary is zero, not one)",
        not any(m in out for m in ("::error::", "::notice::", "::warning::")), out)
+
+# Library charts: the mutation pair. required-refuses (application, cannot render) is refused above; the same
+# chart plus `type: library` is skipped, visibly. A suite with only the second arm would pass a gate that skips
+# everything, so the first is asserted again here against the run above.
+rc, out = gate("library-skipped")
+lib = os.path.join(tmp, "count-lib")
+shutil.copytree(os.path.join(FIX, "library-skipped"), lib)
+cy = os.path.join(lib, "Chart.yaml")
+stamped = open(cy).read().replace("CHART_VERSION", "1.2.3").replace("APP_VERSION", "4.5.6")
+open(cy, "w").write(stamped)
+r = subprocess.run(["helm", "template", "x", lib], capture_output=True, text=True)
+expect("library: control, helm itself refuses the library fixture (type: library is the cause)",
+       r.returncode != 0 and "library charts are not installable" in r.stderr, r.stdout + r.stderr)
+expect("library: mutation, the same chart without the type line is refused by the gate",
+       rc_app != 0 and "::error::required-refuses did not render" in out_app, out_app)
+expect("library: gate passes (a library chart is skipped, not refused)", rc == 0, out)
+expect("library: the skip names the chart and the reason",
+       "::notice::library-skipped: skipped: library chart (not installable by design), ships no images" in out, out)
+expect("library: no cannot-render error and no ci-values remedy for it",
+       "did not render" not in out and "::error::" not in out and "ci/*-values.yaml" not in out, out)
+expect("library: counted apart from verified charts, never reported as a clean pass",
+       has(out, "not inspected: 1 library chart(s), skipped", "library-skipped",
+           "OK: every chart-referenced image exists (1 library chart(s) skipped, not verified: library-skipped)"), out)
+
+# A library chart beside an application chart that cannot render: the application chart still fails the gate.
+mixed = os.path.join(tmp, "root-mixed")
+for n in ("library-skipped", "required-refuses"):
+    shutil.copytree(os.path.join(FIX, n), os.path.join(mixed, n))
+env = dict(os.environ, CHART_VERSION_IN="1.2.3", APP_VERSION_IN="4.5.6", CHART_ROOT=mixed,
+           GH_TOKEN="unused", GITHUB_REPOSITORY="example/example", GITHUB_REF="refs/heads/test")
+p = subprocess.run(["bash", script], env=env, capture_output=True, text=True)
+expect("library: beside a non-rendering application chart the gate still fails, naming only that chart",
+       p.returncode != 0 and "1 chart(s) did not render, so their images were NOT checked: required-refuses" in p.stdout + p.stderr,
+       p.stdout + p.stderr)
+
+# The application chart that renders normally is verified exactly as before (one-object, above): no skip line.
+rc, out = rc_one, out_one
+expect("one-object: a rendering application chart is verified, never skipped or marked not inspected",
+       rc == 0 and "skipped" not in out and "not inspected" not in out and "OK: every chart-referenced image exists" in out
+       and "library" not in out, out)
 
 shutil.rmtree(tmp)
 if bad:

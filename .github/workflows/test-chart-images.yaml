@@ -68,3 +68,13 @@ jobs:
       app_version: 4.5.6
       chart_root: .github/scripts/testdata/chart-images/one-object
       ref: ${{ github.sha }}
+
+  # A real call over a library chart: the runner's own helm and yq, not the test's shim. It must pass (skipped,
+  # not refused); the python test above asserts the skip line and that a non-rendering application chart still fails.
+  call-library-chart:
+    permissions: {contents: read, packages: read}
+    uses: ./.github/workflows/chart-images.yaml
+    with:
+      chart_version: 1.2.3
+      app_version: 4.5.6
+      chart_root: .github/scripts/testdata/chart-images/library-skipped

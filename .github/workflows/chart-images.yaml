@@ -99,7 +99,7 @@ jobs:
             echo "::error::chart_root '${CHART_ROOT}' is not a directory"; exit 1
           fi
 
-          work="$(mktemp -d)"; failed=0; checked=0; charts=0; skipped=()
+          work="$(mktemp -d)"; failed=0; checked=0; charts=0; skipped=(); libraries=()
 
           while IFS= read -r chart; do
             d="$(dirname "$chart")"
@@ -115,6 +115,21 @@ jobs:
             cp -r "$d" "$work/$name"
             sed -i "s/CHART_VERSION/${CHART_VERSION}/g; s/SOURCE_REF/${CHART_VERSION}/g" "$work/$name/Chart.yaml"
             [ -n "$APP_VERSION" ] && sed -i "s/APP_VERSION/${APP_VERSION}/g" "$work/$name/Chart.yaml"
+            # A Helm LIBRARY chart can never render: `helm template` refuses it ("library charts are not
+            # installable") whatever values it is given, so the cannot-render refusal below would refuse every
+            # one of them for a reason no ci/*-values.yaml can fix. It ships no manifests, so it ships no
+            # images. Read from the chart's OWN Chart.yaml (the stamped copy of the discovered chart, never a
+            # dependency's); a missing `type:` is `application`, Helm's default. It is the ONLY exemption: any
+            # other chart that does not render is still refused. And never a silent pass: the skip is named
+            # in the log and counted apart from the charts that were verified (see the summary below).
+            # A yq failure leaves the type empty, which is treated as an application: that fails toward the
+            # gate refusing, never toward skipping.
+            ctype="$(yq -r '.type // "application"' "$work/$name/Chart.yaml" 2>/dev/null || true)"
+            if [ "${ctype}" = library ]; then
+              echo "::notice::${name}: skipped: library chart (not installable by design), ships no images"
+              libraries+=("${name}")
+              continue
+            fi
             # Build dependencies as release-oci does: a chart whose dependencies are not vendored fails
             # to render, and a chart that does not render has no images to check.
             if grep -q '^dependencies:' "$work/$name/Chart.yaml"; then
@@ -248,6 +263,9 @@ jobs:
           done < <(find "${CHART_ROOT:-.}" -mindepth 1 \( -name .git -o -name node_modules -o -name examples -o -name example -o -name __fixtures__ -o -name fixtures -o -name testdata -o -name test -o -name tests -o -name e2e -o -name sample -o -name samples -o -name docs \) -prune -o -name Chart.yaml -print | sort)
 
           echo "checked ${checked} image reference(s) across ${charts} chart(s)"
+          if [ "${#libraries[@]}" -gt 0 ]; then
+            echo "not inspected: ${#libraries[@]} library chart(s), skipped (not installable by design, ship no images): ${libraries[*]}"
+          fi
           if [ "$failed" -gt 0 ]; then
             echo "::error::${failed} chart-referenced image(s) do not exist. A release with these values would ImagePullBackOff on every install." >&2
             exit 1
@@ -267,4 +285,8 @@ jobs:
             echo "::error::Fix the rendering error above. This gate cannot vouch for a chart it could not render." >&2
             exit 1
           fi
-          echo "OK: every chart-referenced image exists"
+          if [ "${#libraries[@]}" -gt 0 ]; then
+            echo "OK: every chart-referenced image exists (${#libraries[@]} library chart(s) skipped, not verified: ${libraries[*]})"
+          else
+            echo "OK: every chart-referenced image exists"
+          fi
