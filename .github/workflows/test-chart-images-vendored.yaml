@@ -1,0 +1,103 @@
+# NOT reusable: this repo's own check of chart-images.yaml's `vendored_dependencies` input (the image gate's
+# counterpart of test-release-oci-vendored.yaml; it reuses that workflow's committed fixture).
+#
+#  1. unit: the dependency statement of the gate's render loop is run as written (a stand-in `helm` records its
+#     calls) over: vendored with every archive present (passes, helm never called), vendored with one archive
+#     missing, no Chart.lock, a lock that does not match Chart.yaml (stale, empty, a range, ...) or an unparsable one (fails with the named error, helm never called), and the default
+#     false, compared with the statement as it was before the input existed over a fixture that HAS a vendored
+#     dependency (same helm calls and output; a control without the dependency build must differ)
+#     (.github/scripts/chart_images_vendored_test.py).
+#  2. package: `helm package` over the committed fixture, whose only dependency is an archive at an unreachable
+#     repository (https://charts.invalid): it packages with the subchart inside, without any dependency command.
+#
+# There is deliberately no rehearsal that calls the real chart-images.yaml: its missing-archive case is a RED job,
+# which would turn this repository's CI red. Its proof is the unit arm, which runs the same statement.
+name: test-chart-images-vendored
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/chart-images.yaml"
+      - ".github/workflows/test-chart-images-vendored.yaml"
+      - ".github/scripts/chart_images_vendored_test.py"
+      - ".github/scripts/testdata/release-oci-vendored/**"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/chart-images.yaml"
+      - ".github/workflows/test-chart-images-vendored.yaml"
+      - ".github/scripts/chart_images_vendored_test.py"
+      - ".github/scripts/testdata/release-oci-vendored/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: vendored passes with every archive, fails naming a missing one; false is unchanged from before
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install --quiet "pyyaml==6.0.2"
+          PYTHONDONTWRITEBYTECODE=1 /tmp/venv/bin/python -I .github/scripts/chart_images_vendored_test.py .
+
+  # What `helm package` does with the committed fixture, as the packaging step would run it after the check:
+  # it packages WITHOUT any dependency build, because it never fetches, and the archive is inside the package.
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: the fixture packages with its vendored archive and no dependency build
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          cp -r .github/scripts/testdata/release-oci-vendored/chart "${work}/chart"
+          sed -i "s/CHART_VERSION/0.0.0-vendoredtest/" "${work}/chart/Chart.yaml"
+          helm package "${work}/chart" -d "${work}/dist"
+          tar -tzf "${work}/dist/release-oci-vendored-fixture-0.0.0-vendoredtest.tgz" \
+            | grep -x 'release-oci-vendored-fixture/charts/vendored-dep/Chart.yaml'
+          echo "ok: packaged with the vendored subchart from the committed archive; no helm dependency command was run"
+      # What the REAL helm does with a chart whose Chart.yaml and charts/ disagree. The unit job's check exists
+      # because helm's own refusal is narrower than it looks: it is recorded here, as measured, not assumed.
+      - name: helm package, real helm - a declared dependency absent from charts/, and a stale archive
+        run: |
+          set -euo pipefail
+          helm version --short
+          fixture=.github/scripts/testdata/release-oci-vendored/chart
+          work="$(mktemp -d)"
+
+          # (1) Chart.yaml declares a dependency that is not in charts/ at all.
+          cp -r "${fixture}" "${work}/absent"
+          sed -i "s/CHART_VERSION/0.0.0-vendoredtest/" "${work}/absent/Chart.yaml"
+          rm "${work}/absent/charts/vendored-dep-1.0.0.tgz"
+          set +e
+          out1="$(helm package "${work}/absent" -d "${work}/dist1" 2>&1)"; rc1=$?
+          set -e
+          echo "absent from charts/: helm package exit ${rc1}: ${out1}"
+
+          # (2) Chart.yaml declares 2.0.0, charts/ still holds the 1.0.0 archive (a stale lock and archive).
+          cp -r "${fixture}" "${work}/stale"
+          sed -i "s/CHART_VERSION/0.0.0-vendoredtest/; s/^    version: 1.0.0/    version: 2.0.0/" "${work}/stale/Chart.yaml"
+          set +e
+          out2="$(helm package "${work}/stale" -d "${work}/dist2" 2>&1)"; rc2=$?
+          set -e
+          echo "stale version: helm package exit ${rc2}: ${out2}"
+
+          {
+            echo "### helm package, measured"
+            echo "- dependency declared in Chart.yaml, absent from charts/: exit ${rc1}"
+            echo "- Chart.yaml declares 2.0.0, charts/ holds 1.0.0: exit ${rc2}"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+          [ "${rc1}" -ne 0 ] || { echo "::error::helm package passed with a dependency absent from charts/"; exit 1; }
+          # helm matches by name only: a stale archive is packaged. This is why the vendored check compares versions.
+          [ "${rc2}" -eq 0 ] || { echo "::error::helm package now refuses a stale archive: update the vendored check notes"; exit 1; }

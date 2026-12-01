@@ -54,7 +54,7 @@ def gate(name):
     """Run the workflow's step over one fixture; return (exit code, output)."""
     root = os.path.join(tmp, "root-" + name)
     shutil.copytree(os.path.join(FIX, name), os.path.join(root, name))
-    env = dict(os.environ, CHART_VERSION_IN="1.2.3", APP_VERSION_IN="4.5.6", CHART_ROOT=root,
+    env = dict(os.environ, CHART_VERSION_IN="1.2.3", APP_VERSION_IN="4.5.6", VENDORED_DEPENDENCIES="false", CHART_ROOT=root,
                GH_TOKEN="unused", GITHUB_REPOSITORY="example/example", GITHUB_REF="refs/heads/test")
     p = subprocess.run(["bash", script], env=env, capture_output=True, text=True)
     return p.returncode, p.stdout + p.stderr
@@ -151,7 +151,7 @@ expect("library: counted apart from verified charts, never reported as a clean p
 mixed = os.path.join(tmp, "root-mixed")
 for n in ("library-skipped", "required-refuses"):
     shutil.copytree(os.path.join(FIX, n), os.path.join(mixed, n))
-env = dict(os.environ, CHART_VERSION_IN="1.2.3", APP_VERSION_IN="4.5.6", CHART_ROOT=mixed,
+env = dict(os.environ, CHART_VERSION_IN="1.2.3", APP_VERSION_IN="4.5.6", VENDORED_DEPENDENCIES="false", CHART_ROOT=mixed,
            GH_TOKEN="unused", GITHUB_REPOSITORY="example/example", GITHUB_REF="refs/heads/test")
 p = subprocess.run(["bash", script], env=env, capture_output=True, text=True)
 expect("library: beside a non-rendering application chart the gate still fails, naming only that chart",
