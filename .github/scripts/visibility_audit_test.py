@@ -101,6 +101,25 @@ def window(repo_, start, end):
 D = datetime.date
 ARMS = []
 
+ARMS_RUN = 0
+
+# The number of arms this suite runs. A suite that silently stops running an arm looks exactly like a suite that
+# passed, so the count is declared here and compared with the number actually executed (arms_guard, at the end).
+# Adding or removing an arm means changing this number in the same commit, on purpose. Idea: oasgen-provider.
+EXPECTED_ARMS = 37
+
+
+def arms_guard(ran):
+    """Print the count on every outcome; a mismatch is a broken instrument (exit 2, like VOID), never a finding."""
+    print("arms: %d of %d" % (ran, EXPECTED_ARMS))
+    if ran != EXPECTED_ARMS:
+        print("UNREADABLE SUITE: it ran %d arms but declares %d. An arm was skipped or added, so a pass or a failure "
+              "here says nothing about the arms that did not run. This is a broken instrument, not a failed check: "
+              "do not edit the subject code to clear it; restore the arm, or change EXPECTED_ARMS if the arm list "
+              "was changed on purpose." % (ran, EXPECTED_ARMS))
+        sys.exit(2)
+
+
 
 def arm(label):
     def deco(f):
@@ -468,9 +487,11 @@ def _(ns):
 
 
 def arms(src, report=False):
+    global ARMS_RUN
     ns = load(src)
     caught = []
     for label, f in ARMS:
+        ARMS_RUN += 1 if report else 0
         try:
             ok = bool(f(ns))
         except Exception as e:  # an arm that crashes is a failed arm
@@ -520,6 +541,7 @@ for label, old, new, aimed in MUTANTS:
         bad.append("mutant %r not caught by the arm aimed at it (%r)" % (label, aimed))
 
 print()
+arms_guard(ARMS_RUN)
 if bad:
     print("%d expectation(s) failed" % len(bad))
     for b in bad:
