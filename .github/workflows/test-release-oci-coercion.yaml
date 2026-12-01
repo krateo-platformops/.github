@@ -92,11 +92,11 @@ jobs:
           }
           printf '| form passed | received | bytes | expected | verdict |\n|---|---|---|---|---|\n' | tee -a "$GITHUB_STEP_SUMMARY"
           check 'x: true (bare boolean literal)'            '[true]'  "$R_BOOL"  "$B_BOOL"  4
-          check 'x: ${{ false }}'                           '[false]' "$R_FALSE" "$B_FALSE" 5
-          check 'x: ${{ cond && true }}, cond true'         '[true]'  "$R_CT"    "$B_CT"    4
-          check 'x: ${{ cond && true }}, cond false'        '[false]' "$R_CF"    "$B_CF"    5
+          check 'x: expression false'                           '[false]' "$R_FALSE" "$B_FALSE" 5
+          check 'x: expression (cond and true), cond true'         '[true]'  "$R_CT"    "$B_CT"    4
+          check 'x: expression (cond and true), cond false'        '[false]' "$R_CF"    "$B_CF"    5
           check "x: 'true' (quoted control)"                '[true]'  "$R_Q"     "$B_Q"     4
-          check 'CONTROL x: ${{ cond && inputs.x }}, no inputs.x' '[]' "$R_NI"   "$B_NI"    0
+          check 'CONTROL x: expression (cond and inputs.x), no inputs.x' '[]' "$R_NI"   "$B_NI"    0
           check 'CONTROL x omitted'                         '[]'      "$R_AB"    "$B_AB"    0
           # the control must differ from the others in the same run, or the harness proves nothing
           if [ "$R_NI" = "$R_BOOL" ] || [ "$R_AB" = "$R_BOOL" ]; then
