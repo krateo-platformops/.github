@@ -9,7 +9,14 @@ test. Arms:
   b. true, one archive missing                   -> exit 1 with the named error, helm never called, and the
                                                     error names the chart directory and the missing archive
      true, Chart.yaml declares dependencies, no Chart.lock -> exit 1, named
-     true, Chart.lock unreadable by yq           -> exit 1 (it must not read as "no dependencies")
+     true, Chart.lock unreadable by yq           -> exit 1, named (it must not read as "no dependencies")
+  d. true, Chart.lock does not match Chart.yaml  -> exit 1 with a named error per shape: no `dependencies` key or
+                                                    an empty list while Chart.yaml declares some; an entry
+                                                    without name or version; a declared dependency with no
+                                                    lock entry; a lock entry that is not declared; a stale lock
+                                                    (version mismatch); a version range; Chart.yaml unparsable.
+                                                    CONTROL: the previous detection statement, pasted below,
+                                                    PASSES on each well-formed-but-wrong lock.
      true, a chart without dependencies          -> exit 0, nothing required
   c. false (the default), declares dependencies  -> `helm dependency build` runs; if it fails `update` runs; if
                                                     both fail the old warning is printed and the step goes on;
@@ -54,7 +61,7 @@ exit 0
 """
 
 
-def run(vendored, files, build_rc=0, update_rc=0):
+def run(vendored, files, build_rc=0, update_rc=0, stmt=None):
     """files: {relative path: content}. Returns (rc, stdout, helm calls)."""
     w = tempfile.mkdtemp()
     chart = os.path.join(w, "mychart")
@@ -66,7 +73,7 @@ def run(vendored, files, build_rc=0, update_rc=0):
     open(os.path.join(bin_, "helm"), "w").write(FAKE_HELM)
     os.chmod(os.path.join(bin_, "helm"), 0o755)
     log = os.path.join(w, "helm.log"); open(log, "w").close()
-    script = f'set -euo pipefail\nd=mychart\n{STATEMENT}\necho STEP-CONTINUED\n'
+    script = f'set -euo pipefail\nd=mychart\n{stmt or STATEMENT}\necho STEP-CONTINUED\n'
     r = subprocess.run(["bash", "--noprofile", "--norc", "-c", script], cwd=w, capture_output=True, text=True,
                        env={"PATH": bin_ + ":" + os.environ["PATH"], "VENDORED_DEPENDENCIES": vendored,
                             "HELM_LOG": log, "HELM_BUILD_RC": str(build_rc), "HELM_UPDATE_RC": str(update_rc)})
@@ -101,12 +108,120 @@ check("b. true, dependencies declared but no Chart.lock: fails, named",
       rc == 1 and "::error::mychart: vendored_dependencies is true and Chart.yaml declares dependencies, but "
       "mychart/Chart.lock is missing" in out and calls == [])
 
-rc, out, calls = run("true", {"Chart.yaml": YAML_DEPS, "Chart.lock": "dependencies: [\n", "charts/a-1.2.3.tgz": "x"})
-check("b. true, Chart.lock yq cannot parse: fails, never reads as no dependencies",
-      rc != 0 and "STEP-CONTINUED" not in out and calls == [])
-
 rc, out, calls = run("true", {"Chart.yaml": NODEPS})
 check("true, a chart with no dependencies: nothing required, nothing run", rc == 0 and calls == [])
+
+
+# d. Chart.lock must match Chart.yaml. One arm per shape: exit 1 and its named message, helm never called.
+def lock_of(*entries):
+    return "dependencies:\n" + "".join(f"- name: {n}\n  repository: https://x.invalid\n  version: {v}\n" for n, v in entries) \
+        + "digest: sha256:0\ngenerated: \"2026-12-01T00:00:00Z\"\n"
+
+
+def yaml_of(*entries, extra=""):
+    return "apiVersion: v2\nname: mychart\nversion: 1.0.0\ndependencies:\n" \
+        + "".join(f"  - name: {n}\n    version: {v}\n    repository: https://x.invalid\n{extra}" for n, v in entries)
+
+
+ARCH = {"charts/a-1.2.3.tgz": "x", "charts/b-0.4.0.tgz": "x", "charts/a-2.0.0.tgz": "x", "charts/c-9.9.9.tgz": "x"}
+AB = (("a", "1.2.3"), ("b", "0.4.0"))
+P = "::error::mychart: vendored_dependencies is true"
+WRONG = {
+    "lock without a dependencies key": (
+        {"Chart.yaml": YAML_DEPS, "Chart.lock": "digest: sha256:0\n"},
+        f"{P} and Chart.yaml declares dependencies, but mychart/Chart.lock has no dependencies (missing or empty)"),
+    "lock with an empty dependencies list": (
+        {"Chart.yaml": YAML_DEPS, "Chart.lock": "dependencies: []\ndigest: sha256:0\n"},
+        f"{P} and Chart.yaml declares dependencies, but mychart/Chart.lock has no dependencies (missing or empty)"),
+    "lock entry without a version": (
+        {"Chart.yaml": YAML_DEPS, "Chart.lock": "dependencies:\n- name: a\n  version: 1.2.3\n- name: b\n"},
+        f"{P} but a mychart/Chart.lock entry is missing its name or version (name 'b', version '')"),
+    "lock entry without a name": (
+        {"Chart.yaml": YAML_DEPS, "Chart.lock": "dependencies:\n- name: a\n  version: 1.2.3\n- version: 0.4.0\n"},
+        f"{P} but a mychart/Chart.lock entry is missing its name or version (name '', version '0.4.0')"),
+    "lock entry with neither name nor version": (
+        {"Chart.yaml": YAML_DEPS, "Chart.lock": "dependencies:\n- repository: https://x.invalid\n"},
+        f"{P} but a mychart/Chart.lock entry is missing its name or version (name '', version '')"),
+    "Chart.yaml dependency without a lock entry": (
+        {"Chart.yaml": YAML_DEPS, "Chart.lock": lock_of(("a", "1.2.3"))},
+        f"{P} but Chart.yaml declares b 0.4.0 and mychart/Chart.lock has no entry for it"),
+    "lock entry Chart.yaml does not declare": (
+        {"Chart.yaml": yaml_of(("a", "1.2.3")), "Chart.lock": lock_of(("a", "1.2.3"), ("c", "9.9.9"))},
+        f"{P} but mychart/Chart.lock lists c 9.9.9, which mychart/Chart.yaml does not declare"),
+    "stale lock (Chart.yaml 2.0.0, lock and archive 1.2.3)": (
+        {"Chart.yaml": yaml_of(("a", "2.0.0")), "Chart.lock": lock_of(("a", "1.2.3"))},
+        f"{P} but Chart.yaml declares a 2.0.0 while mychart/Chart.lock has a 1.2.3: the lock is stale"),
+    "stale lock on an aliased dependency": (
+        {"Chart.yaml": yaml_of(("a", "2.0.0"), extra="    alias: z\n"), "Chart.lock": lock_of(("a", "1.2.3"))},
+        f"{P} but Chart.yaml declares a 2.0.0 (alias z) while mychart/Chart.lock has a 1.2.3: the lock is stale"),
+    "Chart.yaml declares a version range": (
+        {"Chart.yaml": yaml_of(("a", "^1.2.0")), "Chart.lock": lock_of(("a", "1.2.3"))},
+        f"{P} but mychart/Chart.yaml dependency a uses the version range '^1.2.0'. Version ranges are not supported in vendored mode"),
+    "Chart.yaml dependency without a version": (
+        {"Chart.yaml": "apiVersion: v2\nname: mychart\nversion: 1.0.0\ndependencies:\n  - name: a\n", "Chart.lock": lock_of(("a", "1.2.3"))},
+        f"{P} but a mychart/Chart.yaml dependency is missing its name or version (name 'a', version '')"),
+    "unparsable Chart.lock": (
+        {"Chart.yaml": YAML_DEPS, "Chart.lock": "dependencies: [\n"},
+        f"{P} but mychart/Chart.lock cannot be parsed by yq"),
+    "unparsable Chart.yaml dependencies": (
+        {"Chart.yaml": "apiVersion: v2\nname: mychart\nversion: 1.0.0\ndependencies:\n  - [1]\n", "Chart.lock": LOCK},
+        f"{P} but the dependencies of mychart/Chart.yaml cannot be parsed by yq"),
+    "Chart.yaml dependencies not a list": (
+        {"Chart.yaml": "apiVersion: v2\nname: mychart\nversion: 1.0.0\ndependencies: nope\n", "Chart.lock": LOCK},
+        f"{P} but the dependencies of mychart/Chart.yaml cannot be parsed: it is not a list"),
+    "lock dependencies not a list": (
+        {"Chart.yaml": YAML_DEPS, "Chart.lock": "dependencies: nope\n"},
+        f"{P} but mychart/Chart.lock cannot be parsed: its dependencies are not a list"),
+}
+for label, (files, msg) in WRONG.items():
+    rc, out, calls = run("true", files | ARCH)
+    check(f"d. {label}: fails, named", rc == 1 and msg in out and "STEP-CONTINUED" not in out and calls == [])
+    if rc == 1:
+        print("      message:", next((l for l in out.splitlines() if l.startswith("::error::")), out))
+
+# Declared dependencies with a lock that matches exactly still pass, with and without an alias.
+rc, out, calls = run("true", {"Chart.yaml": yaml_of(*AB, extra="    alias: z\n"), "Chart.lock": lock_of(*AB)} | ARCH)
+check("d. matching lock, aliased dependencies: passes", rc == 0 and calls == [])
+rc, out, calls = run("true", {"Chart.yaml": NODEPS, "Chart.lock": "dependencies: []\ndigest: sha256:0\n"})
+check("d. no dependencies declared, empty lock: passes (nothing to verify)", rc == 0 and calls == [])
+rc, out, calls = run("true", {"Chart.yaml": NODEPS, "Chart.lock": lock_of(("a", "1.2.3"))} | ARCH)
+check("d. no dependencies declared, lock lists one: fails, not declared",
+      rc == 1 and "Chart.lock lists a 1.2.3, which mychart/Chart.yaml does not declare" in out)
+
+# CONTROL: the previous detection statement (the true branch of release-oci 3.2.0 to 3.4.0), pasted as it was.
+OLD_TRUE = """if [ "${VENDORED_DEPENDENCIES}" = true ]; then
+  if [ -f "${d}/Chart.lock" ]; then
+    # Read first, so a lock yq cannot parse fails the step (set -e) instead of reading as "no
+    # dependencies": a process substitution would hide that exit status.
+    deps="$(yq -r '.dependencies[]? | .name + "-" + .version' "${d}/Chart.lock")"
+    while IFS= read -r dep; do
+      [ -n "${dep}" ] || continue
+      if [ ! -f "${d}/charts/${dep}.tgz" ]; then
+        echo "::error::${d}: vendored_dependencies is true but ${d}/charts/${dep}.tgz is missing (Chart.lock lists ${dep}). Vendor the archive; nothing is downloaded and an incomplete chart is not packaged."
+        exit 1
+      fi
+    done <<< "${deps}"
+  elif grep -q '^dependencies:' "${d}/Chart.yaml"; then
+    echo "::error::${d}: vendored_dependencies is true and Chart.yaml declares dependencies, but ${d}/Chart.lock is missing, so the archives it needs cannot be named. Commit Chart.lock with the vendored archives."
+    exit 1
+  fi
+fi"""
+CONTROL = [
+    "lock without a dependencies key", "lock with an empty dependencies list",
+    "Chart.yaml dependency without a lock entry", "lock entry Chart.yaml does not declare",
+    "stale lock (Chart.yaml 2.0.0, lock and archive 1.2.3)", "stale lock on an aliased dependency",
+    "Chart.yaml declares a version range",
+]
+for label in CONTROL:
+    files, _ = WRONG[label]
+    rc, out, calls = run("true", files | ARCH, stmt=OLD_TRUE)
+    check(f"control (old statement) on {label}: PASSES, the false pass the fix removes",
+          rc == 0 and "STEP-CONTINUED" in out and "::error::" not in out)
+for label in ["lock entry without a version", "lock entry without a name", "lock entry with neither name nor version",
+              "Chart.yaml dependency without a version"]:
+    files, _ = WRONG[label]
+    rc, out, calls = run("true", files | ARCH, stmt=OLD_TRUE)
+    print(f"      control (old statement) on {label}: rc={rc} passes={rc == 0}")
 
 # c. false: the old behaviour, archives not checked
 rc, out, calls = run("false", {"Chart.yaml": YAML_DEPS})
@@ -176,7 +291,8 @@ OLD_BRANCH = """elif grep -q '^dependencies:' "${d}/Chart.yaml"; then
 fi"""
 check("the false branch is the pre-existing text, unchanged", OLD_BRANCH in STATEMENT)
 check("helm dependency is run nowhere else in the true branch",
-      "helm" not in STATEMENT.split("elif grep", 1)[0].replace("helm package", ""))
+      "helm" not in "\n".join(l for l in STATEMENT.split("elif grep", 1)[0].splitlines()
+                              if "echo " not in l and not l.lstrip().startswith("#")).replace("helm package", ""))
 
 if bad:
     sys.exit(f"{len(bad)} failed: {bad}")

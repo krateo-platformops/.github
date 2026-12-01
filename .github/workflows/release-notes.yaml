@@ -25,15 +25,42 @@
 #     job names `claude setup-token` explicitly in its warning and leaves an honest release body
 #     behind instead of the "Generating…" placeholder.
 #
-# IT MUST NEVER FAIL A RELEASE. Notes are commentary on a publish that already happened; a model
-# outage, an expired token or a protected branch must not turn a good release red. Every sink is
-# guarded independently and the job ends green regardless. The one thing it does loudly is skip.
+# IT MUST NEVER FAIL A RELEASE, BUT IT MUST NOT HIDE A FAILED GENERATION EITHER. Notes are commentary
+# on a publish that already happened; a model outage, an expired token or a protected branch must not
+# stop the release from existing. Every sink is guarded independently, and the release is created
+# (the claim step) and given its body (the publish step) BEFORE anything is allowed to fail the run.
+# That order is deliberate: the git tag is already cut by the time this runs, so refusing to create
+# the release would leave a tag with no release, which is worse than a release with a thin body.
+#
+# WHAT A FAILED GENERATION PUBLISHES, AND WHAT IT DOES TO THE RUN. The release body is public. It
+# carries only facts this workflow already has in hand (the version, the chart, the commit range and
+# the commit subjects) and never a sentence about tooling, limits or quotas: a release page is not the
+# place to apologise for our CI, and one was (azuredevops-provider-kog chart 0.22.0). The reason goes
+# to the run's annotations, which only people with access to the run see. The visibility lives in the
+# last step instead: when the body is the fallback, the run ENDS RED, so a thin body cannot go
+# unnoticed. There is deliberately no retry: the known trigger is a usage limit, which a retry in the
+# same run cannot clear, and a retry would turn one visible failure into a slow one.
 #
 # IDEMPOTENT BY CONSTRUCTION, NOT BY LUCK. Re-runs, and repos wired to more than one release path,
 # can invoke this twice for one tag. The job claims the tag by CREATING the release first — an
 # operation the API makes atomic, since it fails when one already exists — and the loser exits. The
 # failure is the success path. Without it such a repo gets two different sets of notes for one tag,
 # two CHANGELOG entries and two Slack posts.
+#
+# A RE-RUN REPLACES THE BODY AND DOES NOT ANNOUNCE IT, UNLESS TOLD TO. Repairing a fallback body (a "reclaim",
+# see the claim step) used to set the same `ok=true` that a fresh release does, so repairing a release from
+# weeks ago posted it to Slack and the feed today as if it were new. The `announce` input decides, and it is
+# resolved ONCE, in the `Resolve announce` step, after the claim step has said whether THIS run created the
+# release or reclaimed one:
+#   • auto (default) → announce only if this run CREATED the release. A reclaim does not announce.
+#   • true           → announce regardless. This is for a fresh release whose first generation failed: it carries
+#                      the same reclaim marker as an old one, its sinks never fired (they need ok == 'true'), and
+#                      the auto rule would leave it never announced. The marker alone cannot tell the two apart.
+#   • false          → never announce.
+# An empty or invalid value is refused before the release is claimed (`Validate announce`), not read as false or
+# auto. The decision is written to the job summary as `announce: yes|no (reason: ...)`. It is IN ADDITION to the
+# `ok == 'true'` gate on the sinks: a fallback run announces nothing under any value. Credit: found by
+# azuredevops-provider-kog.
 #
 # COMMIT MESSAGES ARE UNTRUSTED INPUT, AND RUNNING CLAUDE CODE RAISES THE STAKES RATHER THAN LOWERING
 # THEM. Anyone who can land a commit chooses text this workflow feeds to a model that HAS TOOLS, and
@@ -74,6 +101,14 @@ on:
         description: "Send to this org's release feed. No-op unless RELEASE_FEED_TOKEN is set."
         type: boolean
         default: true
+      announce:
+        description: >-
+          auto (default), true or false. Whether the Slack and feed sinks fire. auto: only if this run
+          CREATED the release; a run that reclaimed an existing release (repairing a fallback body) does not
+          announce it. true: announce regardless (a fresh release whose first generation failed). false:
+          never. Empty or invalid is refused. See the header.
+        type: string
+        default: "auto"
       feed_repo:
         description: >-
           Override the feed repository. Left empty it resolves to <this repo's org>/release-feed, so a
@@ -126,6 +161,21 @@ jobs:
       group: release-notes-${{ github.repository }}-${{ inputs.tag || github.ref_name }}
       cancel-in-progress: false
     steps:
+      # Refused FIRST, before the claim creates a release: a refusal after the claim would leave a
+      # placeholder body that carries our marker but not the fallback marker, which no re-run reclaims.
+      - name: Validate announce
+        env:
+          ANNOUNCE_INPUT: ${{ inputs.announce }}
+        run: |
+          # BEGIN validate
+          set -euo pipefail
+          case "${ANNOUNCE_INPUT}" in
+            auto|true|false) ;;
+            "") echo "::error::announce received an empty value: a caller expression evaluated to nothing. Pass auto, true or false. Nothing was claimed or announced."; exit 1 ;;
+            *) echo "::error::announce '${ANNOUNCE_INPUT}' is not auto, true or false. Nothing was claimed or announced."; exit 1 ;;
+          esac
+          # END validate
+
       - name: Resolve tag and decide whether to run at all
         id: gate
         env:
@@ -161,17 +211,22 @@ jobs:
           TAG: ${{ steps.gate.outputs.tag }}
         run: |
           set -euo pipefail
+          # BEGIN claim
           MARKER="<!-- krateo-release-notes -->"
-          # The sentence the fallback writes. A body carrying it is OURS and is not notes — it is the
+          # The hidden marker the fallback writes. A body carrying it is OURS and is not notes — it is the
           # record of a generation that failed, so a re-run must be allowed to replace it. Without
           # this the claim makes every failure permanent: the marker is present, the re-run exits,
           # and the release keeps a commit list forever. Distilled notes are still never regenerated.
-          FALLBACK="Generated notes are unavailable for this release."
+          FALLBACK="<!-- krateo-release-notes:fallback -->"
+          # Releases published before the body stopped carrying a sentence say this instead; a re-run
+          # must still be able to replace them.
+          LEGACY_FALLBACK="Generated notes are unavailable for this release."
           if EXISTING=$(gh release view "$TAG" --json body -q .body 2>/dev/null); then
             case "$EXISTING" in
-              *"$MARKER"*"$FALLBACK"*)
+              *"$MARKER"*"$FALLBACK"*|*"$MARKER"*"$LEGACY_FALLBACK"*)
                 echo "::notice::$TAG carries our FALLBACK body — reclaiming so this run can replace it"
-                echo "claimed=true" >> "$GITHUB_OUTPUT"; exit 0 ;;
+                echo "claimed=true" >> "$GITHUB_OUTPUT"
+                echo "created=false" >> "$GITHUB_OUTPUT"; exit 0 ;;
               *"$MARKER"*)
                 echo "notes already present for $TAG — an earlier run or a parallel caller did this"
                 echo "claimed=false" >> "$GITHUB_OUTPUT"; exit 0 ;;
@@ -184,6 +239,34 @@ jobs:
           printf '%s\n\n_Generating release notes…_\n' "$MARKER" > "$RUNNER_TEMP/placeholder.md"
           gh release create "$TAG" --title "$TAG" --notes-file "$RUNNER_TEMP/placeholder.md" --verify-tag
           echo "claimed=true" >> "$GITHUB_OUTPUT"
+          echo "created=true" >> "$GITHUB_OUTPUT"
+          # END claim
+
+      # The ONE place the announce decision is made. `created` is the claim step's own knowledge of whether it
+      # made the release or reclaimed one: no age threshold, no timestamp, no new state.
+      - name: Resolve announce
+        if: steps.claim.outputs.claimed == 'true'
+        id: announce
+        env:
+          ANNOUNCE_INPUT: ${{ inputs.announce }}
+          CREATED: ${{ steps.claim.outputs.created }}
+        run: |
+          # BEGIN announce
+          set -euo pipefail
+          case "${ANNOUNCE_INPUT}" in
+            true)  say=true;  why="input=true" ;;
+            false) say=false; why="input=false" ;;
+            auto)
+              if [ "${CREATED}" = true ]; then say=true; why="input=auto, release was created"
+              else say=false; why="input=auto, release was reclaimed"; fi ;;
+            *) echo "::error::announce '${ANNOUNCE_INPUT}' is not auto, true or false."; exit 1 ;;
+          esac
+          if [ "${say}" = true ]; then word=yes; else word=no; fi
+          line="announce: ${word} (reason: ${why})"
+          echo "${line}"
+          echo "${line}" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          echo "announce=${say}" >> "${GITHUB_OUTPUT:-/dev/null}"
+          # END announce
 
       - name: Collect what changed
         if: steps.claim.outputs.claimed == 'true'
@@ -207,8 +290,8 @@ jobs:
             mv .release-notes/log.trunc .release-notes/log.txt
             echo "::warning::commit log exceeded 120k chars and was truncated before generation"
           fi
-          # Subjects only — the fallback body if generation fails, so a release is never left saying
-          # "Generating…". Honest and useful, just not distilled.
+          # Subjects only — part of the fallback body if generation fails, so a release is never left
+          # saying "Generating…". Factual and useful, just not distilled.
           git log --no-merges --format='- %s' "$RANGE" > .release-notes/subjects.txt || true
           git diff --stat "$RANGE" 2>/dev/null | tail -40 > .release-notes/stat.txt || true
           touch .release-notes/stat.txt
@@ -283,42 +366,62 @@ jobs:
             exit 1
           fi
 
-      - name: Check the result and fall back honestly
+      - name: Check the result and fall back to the facts
         if: steps.claim.outputs.claimed == 'true'
         id: result
         env:
           TAG: ${{ steps.gate.outputs.tag }}
           GEN: ${{ steps.gen.outcome }}
+          PREV: ${{ steps.collect.outputs.prev }}
+          REPO: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
         run: |
           set -euo pipefail
-          if [ -s .release-notes/notes.md ]; then
+          # BEGIN result
+          # Three states that must not collapse: the generator FAILED, it SUCCEEDED but wrote nothing
+          # (absent, empty or whitespace only), or it produced notes. Only the last is published as notes.
+          if [ "$GEN" = "success" ] && [ -f .release-notes/notes.md ] && grep -q '[^[:space:]]' .release-notes/notes.md; then
             # Defence in depth: these sinks render Markdown, so strip anything that could act or
             # call out. The prompt should prevent it; this makes it structural.
             sed -i -E 's#<(script|iframe|img|object|embed)[^>]*>##gI; s#</(script|iframe|object|embed)>##gI' .release-notes/notes.md
             echo "ok=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
-          # No notes. A release must never keep the placeholder.
+          # No notes. A release must never keep the placeholder, and must never carry an apology.
           #
-          # Say WHY when the generator told us. "Unavailable" alone reads as a transient hiccup, but a
-          # subscription usage limit holds for every repo in the org until it resets, and the only way
-          # a reader learned that was from someone who had read this job's log. Only a fixed sentence
-          # and a reset time matched by a narrow pattern reach the body, never a raw log line: the log
-          # can carry model output shaped by commit messages, and the release page renders Markdown.
+          # The reason goes to the run's annotations, which only people with access to the run see,
+          # never to the release body, which everyone sees. Only a fixed sentence and a reset time
+          # matched by a narrow pattern are quoted, never a raw log line: the log can carry model
+          # output shaped by commit messages.
           REASON=""
           if [ -s "$RUNNER_TEMP/gen.log" ] && grep -qiE "hit your [a-z ]*limit" "$RUNNER_TEMP/gen.log"; then
             RESET=$(grep -oE "resets [A-Za-z0-9 ,:()]{1,40}" "$RUNNER_TEMP/gen.log" | head -n 1 | sed -E 's/ +$//' || true)
-            REASON="The org's Claude subscription token has hit its usage limit${RESET:+ (it ${RESET})}, so every release in the org gets this fallback until it resets. Re-run this workflow after the reset to replace it."
+            REASON="The org's Claude subscription token has hit its usage limit${RESET:+ (it ${RESET})}, so every release in the org gets this fallback until it resets. Re-run this workflow after the reset to replace it (a reclaimed release is not announced unless called with announce: true)."
           fi
           if [ -n "$REASON" ]; then
-            echo "::warning title=Release notes not generated::$TAG: $REASON The release itself is unaffected."
+            echo "::warning title=Release notes not generated::$TAG: $REASON The release was created with a factual body, and this run ends red so the missing notes are seen."
           else
-            echo "::warning title=Release notes not generated::Generation for $TAG did not produce notes (step outcome: $GEN). Read the Generate step's log before assuming a cause: an expired CLAUDE_CODE_OAUTH_TOKEN is one possibility (regenerate with 'claude setup-token' and update the org secret), but so is a model error or a malformed range. The release itself is unaffected, and a re-run of this workflow will now replace this fallback body."
+            echo "::warning title=Release notes not generated::Generation for $TAG did not produce notes (step outcome: $GEN). Read the Generate step's log before assuming a cause: an expired CLAUDE_CODE_OAUTH_TOKEN is one possibility (regenerate with 'claude setup-token' and update the org secret), but so is a model error or a malformed range. The release was created with a factual body, this run ends red so the missing notes are seen, and a re-run of this workflow will replace that body (it does not announce a reclaimed release unless called with announce: true)."
           fi
-          # The first sentence must stay exactly the claim step's FALLBACK string: that match is what
-          # lets a re-run replace this body. The reason goes after it, never before or inside it.
-          { echo "Generated notes are unavailable for this release.${REASON:+ $REASON} Commits in this tag:"; echo;
+          # Facts only. The hidden marker is what lets a re-run replace this body (see the claim step);
+          # it renders as nothing. There is deliberately NO "Chart:" line: this workflow has no chart
+          # name in hand, and a repository name is not one (frontend-crd ships frontend-crds; a
+          # multi-chart repository has no single answer). The heading names the repository, truthfully.
+          if [ -n "$PREV" ]; then
+            RANGE_LINK="[$PREV...$TAG]($SERVER_URL/$REPO/compare/$PREV...$TAG)"
+          else
+            RANGE_LINK="[commits up to $TAG]($SERVER_URL/$REPO/commits/$TAG)"
+          fi
+          { echo "<!-- krateo-release-notes:fallback -->"
+            echo "**${REPO##*/}** $TAG"
+            echo
+            echo "- Version: $TAG"
+            echo "- Changes: $RANGE_LINK"
+            echo
+            echo "Commits in this tag:"
+            echo
             cat .release-notes/subjects.txt; } > .release-notes/notes.md
           echo "ok=fallback" >> "$GITHUB_OUTPUT"
+          # END result
 
       # ---- sinks: each independently guarded; none may fail the job ----
 
@@ -329,14 +432,16 @@ jobs:
           TAG: ${{ steps.gate.outputs.tag }}
         run: |
           set -euo pipefail
+          # BEGIN publish
           { echo "<!-- krateo-release-notes -->"; echo; cat .release-notes/notes.md; } > "$RUNNER_TEMP/body.md"
           gh release edit "$TAG" --notes-file "$RUNNER_TEMP/body.md"
+          # END publish
 
       # Only the distilled notes reach the durable sinks. A fallback list of commit subjects is
       # already visible on the release and in git; committing it to the CHANGELOG and announcing it in
       # Slack would spread noise that has to be cleaned up by hand later.
       - name: Post to Slack
-        if: steps.result.outputs.ok == 'true' && inputs.slack && env.SLACK_HOOK != ''
+        if: steps.result.outputs.ok == 'true' && steps.announce.outputs.announce == 'true' && inputs.slack && env.SLACK_HOOK != ''
         continue-on-error: true
         env:
           HOOK: ${{ secrets.SLACK_RELEASE_WEBHOOK }}
@@ -355,7 +460,7 @@ jobs:
             | curl -sS -X POST -H 'content-type: application/json' --data-binary @- "$HOOK" >/dev/null
 
       - name: Send to the cross-org feed
-        if: steps.result.outputs.ok == 'true' && inputs.aggregate && env.FEED_TOKEN != ''
+        if: steps.result.outputs.ok == 'true' && steps.announce.outputs.announce == 'true' && inputs.aggregate && env.FEED_TOKEN != ''
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.RELEASE_FEED_TOKEN }}
@@ -373,3 +478,16 @@ jobs:
             > "$RUNNER_TEMP/dispatch.json"
           echo "filing to $FEED"
           gh api "repos/$FEED/dispatches" --input "$RUNNER_TEMP/dispatch.json"
+
+      # LAST ON PURPOSE. By here the release exists and carries its factual body, so ending the run red
+      # costs nothing but attention, and attention is the point: without it a fallback release looks
+      # exactly like a good one. Placing this before the publish step would leave a tag with no release.
+      - name: End red when notes were not generated
+        if: steps.result.outputs.ok == 'fallback'
+        env:
+          TAG: ${{ steps.gate.outputs.tag }}
+        run: |
+          # BEGIN red
+          echo "::error title=Release notes not generated::$TAG was released with a factual fallback body because note generation failed. See the Check the result step's annotation for the cause, then re-run this workflow to replace the body."
+          exit 1
+          # END red

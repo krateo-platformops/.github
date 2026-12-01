@@ -1,0 +1,38 @@
+# NOT reusable: this repo's own check that release-oci.yaml resolves every chart it published ANONYMOUSLY,
+# after the push, and proves its own probe before it believes it
+# (.github/scripts/release_oci_anonymous_test.py: the workflow's `anonymous resolution check` block run as
+# written against a stubbed registry, over the four states ghcr.io distinguishes anonymously, plus the
+# dry-run gate, eight mutants in both directions — including the control loosened and the control deleted —
+# and the structural place of the step).
+name: test-release-oci-anonymous
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/release-oci.yaml"
+      - ".github/workflows/test-release-oci-anonymous.yaml"
+      - ".github/scripts/release_oci_anonymous_test.py"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/release-oci.yaml"
+      - ".github/workflows/test-release-oci-anonymous.yaml"
+      - ".github/scripts/release_oci_anonymous_test.py"
+
+permissions:
+  contents: read
+
+jobs:
+  release-oci-anonymous:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: a published chart resolves without credentials, and the absent-version control proves the probe
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install --quiet "pyyaml==6.0.2"
+          PYTHONDONTWRITEBYTECODE=1 /tmp/venv/bin/python -I .github/scripts/release_oci_anonymous_test.py .
