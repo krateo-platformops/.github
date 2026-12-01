@@ -7,7 +7,7 @@
 #     (.github/scripts/release_oci_vendored_test.py).
 #     It also runs that statement over the committed fixture (complete: passes; its archive removed: fails by name).
 #  2. package: `helm package` over the committed fixture, whose only dependency is an archive at an unreachable
-#     repository (https://charts.invalid): it packages with the archive inside and without any dependency command.
+#     repository (https://charts.invalid): it packages with the subchart, expanded from the archive, inside and without any dependency command.
 #
 # There is deliberately NO rehearsal that calls the real release-oci.yaml: it holds the concurrency group
 # `release-oci-package-and-push-<repository>`, which allows one running and one pending run, and a third
@@ -68,5 +68,5 @@ jobs:
           sed -i "s/CHART_VERSION/0.0.0-vendoredtest/" "${work}/chart/Chart.yaml"
           helm package "${work}/chart" -d "${work}/dist"
           tar -tzf "${work}/dist/release-oci-vendored-fixture-0.0.0-vendoredtest.tgz" \
-            | grep -x 'release-oci-vendored-fixture/charts/vendored-dep-1.0.0.tgz'
-          echo "ok: packaged with the committed archive; no helm dependency command was run"
+            | grep -x 'release-oci-vendored-fixture/charts/vendored-dep/Chart.yaml'
+          echo "ok: packaged with the vendored subchart from the committed archive; no helm dependency command was run"
