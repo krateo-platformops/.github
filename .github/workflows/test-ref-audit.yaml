@@ -34,7 +34,7 @@ jobs:
         run: |
           set -euo pipefail
           PYTHONDONTWRITEBYTECODE=1 python3 -I .github/scripts/ref_audit_test.py .
-      - name: the audit holds no write permission and uses the visibility App, three mint steps, no new secret
+      - name: the audit holds no write permission and uses the krateo-pin-ci App, three mint steps, no new secret
         run: |
           set -euo pipefail
           python3 -I - <<'PY'
@@ -43,7 +43,7 @@ jobs:
           bad = []
           if re.search(r"^\s*[a-z-]+:\s*write\b", t, re.M):
               bad.append("a write permission")
-          for s in ("VISIBILITY_AUDIT_APP_ID", "VISIBILITY_AUDIT_APP_KEY"):
+          for s in ("PIN_CI_APP_ID", "PIN_CI_APP_KEY"):
               if t.count("secrets." + s) != 3:
                   bad.append("%s is not used by exactly three mint steps" % s)
           if len(set(re.findall(r"secrets\.(\w+)", t))) != 2:
