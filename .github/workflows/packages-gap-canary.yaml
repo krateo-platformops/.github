@@ -1,0 +1,102 @@
+# NOT reusable: the PACKAGES-GAP CANARY. GitHub Packages accepts only classic personal access tokens; a GitHub App
+# installation token cannot reach it (GitHub lists "Using fine-grained personal access token to access Packages" as
+# a documented, "not permanent" gap). Because of that gap this estate keeps a classic PAT it would otherwise delete.
+# THIS WORKFLOW NOTICES THE DAY THE GAP CLOSES, so the exception cannot outlive its reason.
+#
+# ARMS (logic and self-test: .github/scripts/packages_gap_canary.py), each probed with two credentials:
+#   REST      GET /orgs/krateo-platformops/packages?package_type=container   (sanity: the App token reads /repos)
+#   REGISTRY  helm registry login + helm pull of a PRIVATE chart on ghcr.io
+#   SUBJECT   the krateo-pin-ci App token (expected REFUSED)    CONTROL   the classic PAT (must SUCCEED)
+# NOTE: krateo-pin-ci DECLARES packages: read and the listing still answers 400, because that endpoint consults no
+# App permission. Do not "fix" a refusal by adding a permission.
+#
+# THREE OUTCOMES, and the third is the point:
+#   GAP OPEN    App refused, control succeeded, App token alive. Normal. Files nothing, exit 0.
+#   GAP CLOSED  the App got package content. Files ONE de-duplicated issue (fixed title; comment if open, reopen if
+#               closed, create if none, abstain if the search itself failed). Exit 1.
+#   VOID        control failed or a credential was missing/unreachable/rate-limited. The question was NOT asked:
+#               this is never "gap open". Exit 2 and a standing warning; no issue (an issue about our own
+#               instrument trains everyone to close issues unread).
+#
+# CREDENTIALS: App via create-github-app-token (secrets.PIN_CI_APP_ID/KEY); classic PAT is the org secret named
+# PAT, which MUST carry read:packages. Values reach the script ONLY through env and are never echoed.
+# 05:11 UTC daily: free of visibility-audit (03:47) and ref-audit (04:23).
+name: packages-gap-canary
+
+on:
+  schedule:
+    - cron: "11 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  canary:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write   # this job only: files the one GAP CLOSED issue
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The decision table, before any network read
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -I .github/scripts/packages_gap_canary.py --self-test
+      - name: Mint a read-only App token for krateo-platformops
+        id: app-token
+        continue-on-error: true   # an empty token is a VOID arm, named in the summary, never a pass
+        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
+        with:
+          app-id: ${{ secrets.PIN_CI_APP_ID }}
+          private-key: ${{ secrets.PIN_CI_APP_KEY }}
+          owner: krateo-platformops
+      - name: Ask the question (App token versus classic PAT, REST and registry)
+        id: probe
+        env:
+          CANARY_APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          CANARY_PAT: ${{ secrets.PAT }}
+        run: |
+          set +x
+          export LC_ALL=C
+          set +e
+          python3 -I .github/scripts/packages_gap_canary.py \
+            --verdict-file "$RUNNER_TEMP/verdict" --detail-file "$RUNNER_TEMP/detail" >"$RUNNER_TEMP/out" 2>&1
+          rc=$?
+          cat "$RUNNER_TEMP/out"
+          { echo '```'; cat "$RUNNER_TEMP/detail" 2>/dev/null; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          echo "canary exit code: $rc (0 gap open, 1 GAP CLOSED, 2 VOID)"
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          if [ "$rc" = 2 ]; then
+            echo "::warning::VOID -- the packages-gap question was NOT asked (control failed or a credential was unreachable). This is NOT 'gap still open'."
+          fi
+          exit "$rc"
+      # Runs on rc=1 only. Search ALL states by exact title: an open-only search would duplicate after a close.
+      - name: File ONE de-duplicated issue when the gap has closed
+        if: ${{ always() && steps.probe.outputs.rc == '1' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -uo pipefail
+          export LC_ALL=C
+          title="GitHub Packages gap closed: the classic PAT may now be deletable"
+          body="The packages-gap canary got package content with the krateo-pin-ci App token. The classic PAT (org secret PAT) kept for GitHub Packages may now be deletable. Verify by hand, then migrate the consumers and delete it. Run: ${RUN_URL}
+
+          $(cat "$RUNNER_TEMP/detail")"
+          list="$RUNNER_TEMP/issues.json"
+          gh issue list --state all --search "\"$title\" in:title" --json number,title,state --limit 50 >"$list" 2>"$RUNNER_TEMP/err"
+          rc=$?
+          if [ "$rc" != 0 ] || ! jq -e 'type=="array"' "$list" >/dev/null 2>&1; then
+            echo "::warning::issue search failed (rc $rc); abstaining rather than opening a duplicate. The run is red anyway."
+            exit 0
+          fi
+          n=$(jq -r --arg t "$title" '[.[] | select(.title==$t)] | sort_by(.number) | last | .number // empty' "$list")
+          st=$(jq -r --arg t "$title" '[.[] | select(.title==$t)] | sort_by(.number) | last | .state // empty' "$list")
+          if [ -z "$n" ]; then
+            gh issue create --title "$title" --body "$body"
+          elif [ "$st" = "OPEN" ]; then
+            gh issue comment "$n" --body "Still closed on $(date -u +%F). ${RUN_URL}"
+          else
+            gh issue reopen "$n" && gh issue comment "$n" --body "$body"
+          fi
