@@ -1,0 +1,38 @@
+# Reusable, MEASUREMENT ONLY: reports exactly what a `type: string` input received. It is not called by
+# anything but test-release-oci-coercion.yaml, and it never calls release-oci.yaml or publishes anything.
+# The value is delimited and its byte length reported so an empty string is visible as `[]` / 0 and cannot be
+# read as an echo that printed nothing.
+name: coercion-probe
+
+on:
+  workflow_call:
+    inputs:
+      x:
+        type: string
+        required: false
+    outputs:
+      received:
+        description: "[<value>] (the delimited value)"
+        value: ${{ jobs.probe.outputs.received }}
+      bytes:
+        description: byte length of the value
+        value: ${{ jobs.probe.outputs.bytes }}
+
+permissions: {}
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    outputs:
+      received: ${{ steps.p.outputs.received }}
+      bytes: ${{ steps.p.outputs.bytes }}
+    steps:
+      - id: p
+        env:
+          X: ${{ inputs.x }}
+        run: |
+          export LC_ALL=C
+          n=$(printf '%s' "$X" | wc -c | tr -d ' ')
+          echo "received=[$X] bytes=$n"
+          echo "received=[$X]" >> "$GITHUB_OUTPUT"
+          echo "bytes=$n" >> "$GITHUB_OUTPUT"

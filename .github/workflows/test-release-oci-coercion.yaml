@@ -1,0 +1,105 @@
+# NOT reusable: MEASURES what GitHub Actions hands a `type: string` input for each way a caller may spell
+# `dry_run` (release-oci.yaml's header claims boolean literals and expressions arrive as "true"/"false").
+# release-oci runs only on a tag push or a dispatch, so a pull request's CI could not answer that; this calls
+# a minimal probe callee (coercion-probe.yaml) instead, which PUBLISHES NOTHING and never calls release-oci.
+#
+# THE CONTROL IS THE POINT: `control-no-input` and `control-absent` must arrive EMPTY. If every arm read
+# "true", a harness that passed everything would look like confirmation. The final job fails if any arm
+# differs from its expectation, and also fails if the empty arms are not empty or the set of results does not
+# contain both an empty and a non-empty value.
+name: test-release-oci-coercion
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/coercion-probe.yaml"
+      - ".github/workflows/test-release-oci-coercion.yaml"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/coercion-probe.yaml"
+      - ".github/workflows/test-release-oci-coercion.yaml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bool-literal:
+    uses: ./.github/workflows/coercion-probe.yaml
+    with:
+      x: true
+  expr-false:
+    uses: ./.github/workflows/coercion-probe.yaml
+    with:
+      x: ${{ false }}
+  cond-true-and-bool:
+    uses: ./.github/workflows/coercion-probe.yaml
+    with:
+      x: ${{ github.event_name != 'never' && true }}
+  cond-false-and-bool:
+    uses: ./.github/workflows/coercion-probe.yaml
+    with:
+      x: ${{ github.event_name == 'never' && true }}
+  quoted-true:
+    uses: ./.github/workflows/coercion-probe.yaml
+    with:
+      x: 'true'
+  # The documented recipe with no input of its own to resolve: `inputs.x` is not declared on this workflow.
+  control-no-input:
+    uses: ./.github/workflows/coercion-probe.yaml
+    with:
+      x: ${{ github.event_name != 'never' && inputs.x }}
+  # The input omitted altogether.
+  control-absent:
+    uses: ./.github/workflows/coercion-probe.yaml
+
+  assert:
+    needs:
+      - bool-literal
+      - expr-false
+      - cond-true-and-bool
+      - cond-false-and-bool
+      - quoted-true
+      - control-no-input
+      - control-absent
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: every form arrived as the header claims, and the control arrived empty
+        env:
+          R_BOOL: ${{ needs.bool-literal.outputs.received }}
+          B_BOOL: ${{ needs.bool-literal.outputs.bytes }}
+          R_FALSE: ${{ needs.expr-false.outputs.received }}
+          B_FALSE: ${{ needs.expr-false.outputs.bytes }}
+          R_CT: ${{ needs.cond-true-and-bool.outputs.received }}
+          B_CT: ${{ needs.cond-true-and-bool.outputs.bytes }}
+          R_CF: ${{ needs.cond-false-and-bool.outputs.received }}
+          B_CF: ${{ needs.cond-false-and-bool.outputs.bytes }}
+          R_Q: ${{ needs.quoted-true.outputs.received }}
+          B_Q: ${{ needs.quoted-true.outputs.bytes }}
+          R_NI: ${{ needs.control-no-input.outputs.received }}
+          B_NI: ${{ needs.control-no-input.outputs.bytes }}
+          R_AB: ${{ needs.control-absent.outputs.received }}
+          B_AB: ${{ needs.control-absent.outputs.bytes }}
+        run: |
+          export LC_ALL=C
+          fail=0
+          check() { # form, expected, got, bytes, expected-bytes
+            if [ "$2" = "$3" ] && [ "$4" = "$5" ]; then v=OK; else v=MISMATCH; fail=1; fi
+            printf '| %s | %s | %s | %s | %s |\n' "$1" "$3" "$4" "$2" "$v" | tee -a "$GITHUB_STEP_SUMMARY"
+          }
+          printf '| form passed | received | bytes | expected | verdict |\n|---|---|---|---|---|\n' | tee -a "$GITHUB_STEP_SUMMARY"
+          check 'x: true (bare boolean literal)'            '[true]'  "$R_BOOL"  "$B_BOOL"  4
+          check 'x: ${{ false }}'                           '[false]' "$R_FALSE" "$B_FALSE" 5
+          check 'x: ${{ cond && true }}, cond true'         '[true]'  "$R_CT"    "$B_CT"    4
+          check 'x: ${{ cond && true }}, cond false'        '[false]' "$R_CF"    "$B_CF"    5
+          check "x: 'true' (quoted control)"                '[true]'  "$R_Q"     "$B_Q"     4
+          check 'CONTROL x: ${{ cond && inputs.x }}, no inputs.x' '[]' "$R_NI"   "$B_NI"    0
+          check 'CONTROL x omitted'                         '[]'      "$R_AB"    "$B_AB"    0
+          # the control must differ from the others in the same run, or the harness proves nothing
+          if [ "$R_NI" = "$R_BOOL" ] || [ "$R_AB" = "$R_BOOL" ]; then
+            echo "::error::the control arrived like the true arm; this run measures nothing"; fail=1
+          fi
+          exit "$fail"
