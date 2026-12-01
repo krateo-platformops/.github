@@ -59,8 +59,8 @@
 #                     that ship no image (no APP_VERSION placeholder). A chart that DOES
 #                     author it while the app repo has no plain semver tag substitutes
 #                     nothing and would publish the literal placeholder as its appVersion:
-#                     the published-appVersion check below refuses that (see "appVersion,
-#                     after the push").
+#                     the app-version gate refuses that BEFORE anything is pushed, in
+#                     either mode (see "appVersion, after the push", refusal 2).
 # A chart with none of these placeholders keeps its own literally-pinned versions untouched.
 #
 # What a package carries: the chart, and, when the chart has one, its CompositionDefinition at
@@ -121,9 +121,21 @@
 #     SOURCE Chart.yaml before stamping, because a stamped value cannot say which placeholder produced it — that
 #     inference is how the reporting repository's own check came to look correct while being wrong. A chart that
 #     authors no appVersion is skipped, visibly, never refused and never silently passed;
-#   • a dispatched PUBLISH with `app_version` left at its default is refused before anything is pushed, but only
-#     if some chart in the run authors APP_VERSION. A chart set that ships no image makes the input a no-op, and
-#     demanding it there would refuse a correct publish. A dry run is a rehearsal and is never refused.
+#   • TWO refusals happen BEFORE anything is pushed, in the app-version input gate, and both are conditional on
+#     some chart in the run actually authoring APP_VERSION — a chart set that ships no image makes `app_version` a
+#     no-op, and demanding it there would refuse a correct publish:
+#       1. a dispatched PUBLISH that left `app_version` at its default. Not a dry run: a rehearsal publishes
+#          nothing and need not have decided the app version, and refusing one would turn every manual rehearsal
+#          across three organisations red;
+#       2. ANY run, in EITHER mode, that resolved NO app version for a chart authoring APP_VERSION. Nothing would
+#          be substituted, so the chart would publish the literal string APP_VERSION as its appVersion — and a
+#          published version is immutable, so that version number would be BURNED, unrecoverable, where refusing
+#          costs nothing. It is deliberately not mode-gated as 1 is: what it refuses is not publishable in either
+#          mode, so a rehearsal that passed it would be a false reassurance. This is a behaviour change for a
+#          caller whose application repository has no plain X.Y.Z tag, or whose tags cannot be read (a `-chart`
+#          repository with a private sibling): it now fails instead of publishing the placeholder literally.
+#     The post-push check above stays as the backstop for what no pre-push check can see — a stamping defect
+#     between the value this run resolved and the value the registry ends up serving.
 #
 # dry_run: everything runs (image gate, preflight, discovery, stamping, packaging, the
 # CompositionDefinition check, the stamp check, the registry guard) and nothing is pushed. The
@@ -844,22 +856,37 @@ jobs:
           done
 
           # BEGIN app-version input gate (.github/scripts/release_oci_appversion_test.py runs it, and deletes it)
-          # A dispatched PUBLISH must name the app version when a chart actually authors APP_VERSION. The default
-          # (`app_version` empty → the latest semver tag of the application repository) is right on a tag push,
-          # because the tag being released IS that tag; on a dispatch it is the version this release REPLACES,
-          # because the tag does not exist yet. See "appVersion, after the push" in the header for the measured
-          # case: the wrong result is complete and plausible, and every consumer arm run against it passes.
+          # TWO INDEPENDENT REFUSALS, both PRE-PUSH: everything either one needs is known before anything is
+          # pushed — which charts authored APP_VERSION (read from the source Chart.yaml above) and what the
+          # resolution produced. Both end "Nothing is pushed", and neither covers the other's case.
           #
-          # Every conjunct is load-bearing, and dropping any one of them refuses a correct publish:
-          #   • no chart authors APP_VERSION → the input is a no-op for this repository (a chart set that ships
-          #     no image), and the whole question does not arise;
-          #   • a tag push → the default is the tag being released, which is what it should be;
-          #   • app_version passed → the caller named it, which is all this gate asks for;
-          #   • a dry run → a rehearsal publishes nothing, and refusing one would turn every manual rehearsal
-          #     across three organisations red.
+          # 1. A dispatched PUBLISH that left `app_version` at its default. The default (the latest semver tag of
+          #    the application repository) is right on a tag push, because the tag being released IS that tag; on
+          #    a dispatch it is the version this release REPLACES, because the tag does not exist yet. See
+          #    "appVersion, after the push" in the header for the measured case. Every conjunct is load-bearing,
+          #    and dropping any one of them refuses a correct publish:
+          #      • no chart authors APP_VERSION → the input is a no-op for this repository (a chart set that
+          #        ships no image), and the question does not arise;
+          #      • a tag push → the default is the tag being released, which is what it should be;
+          #      • app_version passed → the caller named it, which is all this refusal asks for;
+          #      • a dry run → a rehearsal publishes nothing and need not have decided the app version yet;
+          #        refusing one would turn every manual rehearsal across three organisations red.
+          # 2. ANY run, in EITHER mode, where a chart authors APP_VERSION and the resolution produced nothing.
+          #    Nothing is substituted, so those charts would publish the literal string APP_VERSION as their
+          #    appVersion — and a published version is immutable (the registry guard refuses to replace it), so
+          #    the version number would be BURNED: unrecoverable, where refusing here costs nothing. That is why
+          #    this one is not mode-gated as 1 is — what it refuses is not publishable in either mode, and a
+          #    rehearsal that passed it would be a false reassurance about the release that follows. It fires when
+          #    the application repository has no plain X.Y.Z tag (a repository whose first release is a
+          #    pre-release) or when its tags could not be read at all (a `-chart` repository whose sibling is
+          #    private: the lookup yields nothing, and the old behaviour was to publish the placeholder).
           if [ "${#appimg_charts[@]}" -gt 0 ] && [ "${EVENT_NAME}" = workflow_dispatch ] \
              && [ -z "${APP_VERSION_INPUT}" ] && [ "${DRY_RUN:-false}" != true ]; then
             echo "::error::a dispatched publish must pass app_version: ${appimg_charts[*]} author appVersion: APP_VERSION, and with the input empty the default resolved the latest semver tag of the application repository ('${APP_VERSION:-<none>}'), which on a dispatch is the version this release REPLACES, not the one being released. The charts would publish stamped with this release's version and deploy the previous release's images, and every consumer arm run against them would pass. Pass app_version explicitly. Nothing is pushed."
+            exit 1
+          fi
+          if [ "${#appimg_charts[@]}" -gt 0 ] && [ -z "${APP_VERSION}" ]; then
+            echo "::error::this run resolved no app version: ${appimg_charts[*]} author appVersion: APP_VERSION and nothing would be substituted, so they would publish the literal string 'APP_VERSION' as their appVersion. A published version is immutable, so ${CHART_VERSION} could never be corrected afterwards. Either the application repository has no plain X.Y.Z tag yet, or its tags could not be read. Pass app_version explicitly. Nothing is pushed."
             exit 1
           fi
           # END app-version input gate

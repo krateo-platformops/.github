@@ -207,6 +207,17 @@ EVENT=workflow_dispatch AVI=1.0.1 release "$src_tag"
 expect "release (gate): the same dispatch naming app_version publishes" 0 \
   "+Pushing" "-must pass app_version" "+done: pushed 1"
 
+# The residual path, on a TAG PUSH: the application repository has no plain X.Y.Z tag (or its tags could not
+# be read), so nothing is substituted and svc would publish the literal string APP_VERSION as its appVersion.
+# A published version is immutable, so that version number could never be corrected: refusing before the push
+# is the difference between a red run and a red run plus a burned version. Only a registry can show that
+# nothing was published, which is why this arm is here and not only in release_oci_appversion_test.py.
+CV=1.0.3 AV="" SHA=f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8f8
+release "$src_tag"
+expect "release (gate): a tag push that resolved no app version for an APP_VERSION chart is refused" fail \
+  "+resolved no app version" "+Nothing is pushed" "-must pass app_version" "-Pushing"
+expect "release (gate): ... and svc 1.0.3 never reached the registry" any "=$(digest svc 1.0.3)=absent"
+
 # --- release-oci: CompositionDefinitions ship inside the package ---------------------------------
 
 # A published chart's file ("" when the package has none).

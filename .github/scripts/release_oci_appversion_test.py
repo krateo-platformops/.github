@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """release-oci.yaml verifies, after the push, that each published chart's appVersion is the value THIS RUN
-resolved for it, and refuses a dispatched publish that leaves `app_version` at its default when a chart
-actually authors the APP_VERSION placeholder.
+resolved for it, and refuses BEFORE the push both a dispatched publish that leaves `app_version` at its
+default and any run that resolved nothing for a chart authoring APP_VERSION.
 
     python3 .github/scripts/release_oci_appversion_test.py [repo-root]
 
@@ -186,24 +186,40 @@ VERIFY = [
      None, None, None, "1.8.0", "1.7.0", False, ["skipped: demo 1.8.0", "authors no appVersion placeholder"]),
     ("the published chart cannot be read back (the check's own control)",
      "APP_VERSION", "4.5.6", None, "1.8.0", "4.5.6", True, ["cannot read the PUBLISHED chart back"]),
+    # The gate refuses this before the push (GATE_CASES below); the comparison is the backstop, and an empty
+    # `want` must not read as "equal to a missing appVersion".
     ("authors APP_VERSION while this run resolved no app version: the literal placeholder is published",
      "APP_VERSION", "APP_VERSION", "APP_VERSION", "1.8.0-rc.1", "", True, ["'APP_VERSION'", "'<none>'"]),
 ]
 
-# (label, source appVersion, event, app_version input, dry_run, refused?)
+DISPATCH_MSG = "must pass app_version"
+UNRESOLVED_MSG = "resolved no app version"
+# (label, source appVersion, event, app_version input, dry_run, resolved app_version, refused?, message)
 GATE_CASES = [
+    # Refusal 1: a dispatched publish that left the input at its default. Each of the four arms after it drops
+    # exactly one conjunct, so none of them may refuse.
     ("a dispatched publish, app_version at its default, a chart authors APP_VERSION",
-     "APP_VERSION", "workflow_dispatch", "", "false", True),
+     "APP_VERSION", "workflow_dispatch", "", "false", "1.7.0", True, DISPATCH_MSG),
     ("a dispatched publish, app_version at its default, no chart authors APP_VERSION",
-     "CHART_VERSION", "workflow_dispatch", "", "false", False),
+     "CHART_VERSION", "workflow_dispatch", "", "false", "1.7.0", False, ""),
     ("a dispatched publish, app_version at its default, a chart authors no appVersion at all",
-     None, "workflow_dispatch", "", "false", False),
+     None, "workflow_dispatch", "", "false", "1.7.0", False, ""),
     ("a dispatched publish that passes app_version, a chart authors APP_VERSION",
-     "APP_VERSION", "workflow_dispatch", "1.7.0", "false", False),
+     "APP_VERSION", "workflow_dispatch", "1.7.0", "false", "1.7.0", False, ""),
     ("a tag push, app_version at its default, a chart authors APP_VERSION",
-     "APP_VERSION", "push", "", "false", False),
+     "APP_VERSION", "push", "", "false", "1.7.0", False, ""),
     ("a dispatched DRY RUN, app_version at its default, a chart authors APP_VERSION",
-     "APP_VERSION", "workflow_dispatch", "", "true", False),
+     "APP_VERSION", "workflow_dispatch", "", "true", "1.7.0", False, ""),
+    # Refusal 2: nothing resolved for a chart that authors APP_VERSION. Any event, EITHER mode — publishing the
+    # literal placeholder would burn the version number, and a published version cannot be replaced.
+    ("a TAG PUSH that resolved no app version, a chart authors APP_VERSION (the residual path)",
+     "APP_VERSION", "push", "", "false", "", True, UNRESOLVED_MSG),
+    ("a dispatched DRY RUN that resolved no app version, a chart authors APP_VERSION",
+     "APP_VERSION", "workflow_dispatch", "", "true", "", True, UNRESOLVED_MSG),
+    ("a tag push that resolved no app version, but no chart authors APP_VERSION",
+     "CHART_VERSION", "push", "", "false", "", False, ""),
+    ("a tag push that resolved no app version, and no chart authors any appVersion",
+     None, "push", "", "false", "", False, ""),
 ]
 
 
@@ -230,12 +246,12 @@ def verify_prog(case, source=SOURCE, expect=EXPECT_BLOCK, check=CHECK):
 
 
 def gate_prog(case, source=SOURCE, gate=GATE):
-    label, src_app, event, given, dry, refused = case
+    label, src_app, event, given, dry, av, refused, msg = case
     work = tempfile.mkdtemp()
     src = APPV.format(v="CHART_VERSION", a=src_app) if src_app is not None else CHART.format(v="CHART_VERSION")
     tgz = fixture(work, src, src)
     helm_stub(work, None)  # the gate runs before any push; it must never consult the registry
-    return prelude(work, tgz, "1.8.0-rc.1", "1.7.0") + "\n".join([
+    return prelude(work, tgz, "1.8.0-rc.1", av) + "\n".join([
         "EVENT_NAME=%s" % shq(event),
         "APP_VERSION_INPUT=%s" % shq(given),
         "DRY_RUN=%s" % shq(dry),
@@ -245,7 +261,9 @@ def gate_prog(case, source=SOURCE, gate=GATE):
     ])
 
 
-def judge(refused, wants, rc, out):
+def judge(refused, wants, rc, out, absent=()):
+    if any(a in out for a in absent):
+        return False
     if refused:
         return rc != 0 and all(w in out for w in wants)
     return rc == 0 and "PASSED" in out and all(w in out for w in wants)
@@ -268,10 +286,13 @@ def arms(source=SOURCE, expect=EXPECT_BLOCK, check=CHECK, gate=GATE, report=True
         if not ok:
             broken.append(label)
     for case in GATE_CASES:
-        label, refused = case[0], case[5]
-        wants = ["must pass app_version"] if refused else []
+        label, refused, msg = case[0], case[6], case[7]
+        # WHICH refusal fired, not merely that one did: the two are conditional in different ways, so an arm
+        # that only asked "did it fail?" could be satisfied by the wrong one. A passing arm must show neither.
+        wants = [msg] if refused else []
+        absent = [m for m in (DISPATCH_MSG, UNRESOLVED_MSG) if m != msg]
         rc, out = run(gate_prog(case, source, gate))
-        ok = judge(refused, wants, rc, out)
+        ok = judge(refused, wants, rc, out, absent)
         if report:
             print("%s  %s: %s" % ("ok  " if ok else "FAIL", "refuses" if refused else "accepts", label))
             if not ok:
@@ -289,20 +310,34 @@ COMPARE = 'if [ "${pub}" != "${want}" ]; then'
 SKIP = 'if [ "${source}" = none ]; then'
 UNREADABLE = 'if [ "${rc}" != 0 ]; then'
 ASKED = '--version "${version}"'
-GATE_IF = re.search(r"(?s)^if \[ \"\$\{#appimg_charts\[@\]\}\".*?; then$", GATE, re.M)
+GATE_IFS = re.findall(r"(?s)^if \[ \"\$\{#appimg_charts\[@\]\}\".*?; then$", GATE, re.M)
 for literal, name in ((COMPARE, "the comparison"), (SKIP, "the skip"), (UNREADABLE, "the unreadable-registry control"),
                       (ASKED, "the version asked of the registry")):
     if CHECK.count(literal) != 1:
         measurement_failed("%s is not written exactly once in the published appVersion check: %r" % (name, literal))
-if not GATE_IF:
-    measurement_failed("the app-version input gate's condition is not a single `if [ \"${#appimg_charts[@]}\" ... ; then")
-GATE_COND = GATE_IF.group(0)
+if len(GATE_IFS) != 2:
+    measurement_failed("the app-version input gate holds %d `if [ \"${#appimg_charts[@]}\" ... ; then conditions, not the"
+                       " two independent refusals (a dispatched publish at the default, and nothing resolved)" % len(GATE_IFS))
+
+
+DISPATCH_IF, UNRESOLVED_IF = GATE_IFS
+if "EVENT_NAME" not in DISPATCH_IF or "EVENT_NAME" in UNRESOLVED_IF or '-z "${APP_VERSION}"' not in UNRESOLVED_IF:
+    measurement_failed("the gate's two conditions are not (a dispatched publish at the default) then (nothing "
+                       "resolved); the mutants below would aim at the wrong one: %r / %r" % (DISPATCH_IF, UNRESOLVED_IF))
+
+
+def gate_forced(to):
+    g = GATE
+    for cond in GATE_IFS:
+        g = g.replace(cond, "if %s; then" % to)
+    return g
+
 
 MUTANTS = [
     ("every verdict forced to PASS", dict(check=CHECK.replace(COMPARE, "if false; then"),
-                                          gate=GATE.replace(GATE_COND, "if false; then"))),
+                                          gate=gate_forced("false"))),
     ("every verdict forced to REFUSE", dict(check=CHECK.replace(COMPARE, "if true; then").replace(SKIP, "if false; then"),
-                                            gate=GATE.replace(GATE_COND, "if true; then"))),
+                                            gate=gate_forced("true"))),
     ("compared against the chart version, not the resolved app version",
      dict(check=CHECK.replace(COMPARE, 'if [ "${pub}" != "${version}" ]; then'))),
     ("the unreadable-registry control removed", dict(check=CHECK.replace(UNREADABLE, "if false; then"))),
@@ -310,6 +345,11 @@ MUTANTS = [
      dict(check=CHECK.replace(ASKED, '--version "${want}"'))),
     ("the published appVersion check deleted", dict(check="true")),
     ("the app-version input gate deleted", dict(gate="true")),
+    ("the unresolved-app-version refusal deleted", dict(gate=GATE.replace(UNRESOLVED_IF, "if false; then"))),
+    # The asymmetry between the two refusals is deliberate and load-bearing: refusal 1 is publish-only, refusal 2
+    # is not, because what it refuses cannot be published in either mode and a green rehearsal would mislead.
+    ("the unresolved-app-version refusal mode-gated like the other",
+     dict(gate=GATE.replace(UNRESOLVED_IF, UNRESOLVED_IF.replace("; then", ' && [ "${DRY_RUN:-false}" != true ]; then')))),
 ]
 print()
 caught_by = {}
@@ -354,6 +394,9 @@ checks = [
     ("the app-version input gate comes before push_chart is defined",
      0 <= push_script.find("# BEGIN app-version input gate") < push_script.find("push_chart() {")),
     ("the gate reads the app_version INPUT, not only the resolved value", "APP_VERSION_INPUT" in GATE),
+    ("both refusals are pre-push, in the gate, not only in the post-push check",
+     DISPATCH_MSG in GATE and UNRESOLVED_MSG in GATE),
+    ("the unresolved-app-version refusal is not mode-gated", "DRY_RUN" not in UNRESOLVED_IF),
     ("the step wires inputs.app_version to it",
      str(steps[names.index(PUSH_STEP)].get("env", {})).find("inputs.app_version") >= 0),
     ("the comparison never reaches for the tag or the chart version",
