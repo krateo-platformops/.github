@@ -176,6 +176,19 @@
 # workflow output `resolved_sha`; a caller asserts it equals the SHA it stamped its version from before it
 # attaches or announces anything.
 #
+# vendored_dependencies (optional boolean, default false): for a repository that commits its Helm subcharts as
+# archives. false is today's behaviour, byte for byte: for a chart with `dependencies:` the packaging step runs
+# `helm dependency build`, else `helm dependency update`, and if both fail it only warns and packages what is
+# there. With true no chart is built or updated, nothing is downloaded, and every chart is checked first: each
+# dependency in its Chart.lock must have `charts/<name>-<version>.tgz`, and a chart that declares `dependencies:`
+# in Chart.yaml but has no Chart.lock is refused. Any miss fails the job before anything is packaged or pushed,
+# with `::error::<chart>: vendored_dependencies is true but <archive> is missing ...` naming the chart and the
+# archive. This removes the warn-and-continue path for these callers: a gate that checked nothing must not read as
+# passing, so an incomplete chart is never packaged. The check lives in the `# BEGIN vendored check` block and is
+# run as written by .github/scripts/release_oci_vendored_test.py. It covers the packaging step only: the image
+# gate (chart-images.yaml, a separate workflow pinned below) still runs its own `helm dependency build || update`
+# until it gets the same input and this file's pin moves to it.
+#
 # Pre-release channels. A channel that publishes a build of a chosen commit (a dispatch that takes a commit and
 # produces `X.Y.Z-dev.g<sha7>`) calls this workflow with: `index_channel: none` (the index refuses a
 # pre-release, rule 13, and this sets `allow-prerelease` for the preflight exactly then); an explicit
@@ -284,6 +297,10 @@ on:
         description: "The commit to package: a FULL 40-hex commit SHA, or empty (default) for the commit this run is on (github.sha), exactly as before. A branch, a tag or a short SHA is refused: resolve it first. Refused on a tag push and unless index_channel is none. See `Pre-release channels` in the header."
         type: string
         default: ""
+      vendored_dependencies:
+        description: "true: the repository vendors its Helm subcharts (charts/<name>-<version>.tgz next to a Chart.lock). Packaging then runs NO `helm dependency build/update`, and FAILS naming the chart and the archive if any Chart.lock dependency has no archive, or a chart declares dependencies but has no Chart.lock. false (default): unchanged, every chart is built with `helm dependency build || update` as before. See `vendored_dependencies` in the header."
+        type: boolean
+        default: false
 
     outputs:
       mode:
@@ -657,6 +674,7 @@ jobs:
           DRY_RUN: ${{ needs.mode.outputs.dry_run }}
           INDEX_CHANNEL: ${{ inputs.index_channel }}
           INDEX_GATE: ${{ steps.index-gate.outputs.path }}
+          VENDORED_DEPENDENCIES: ${{ inputs.vendored_dependencies }}
         run: |
           set -euo pipefail
           if [ ! -d "${CHART_ROOT:-.}" ]; then
@@ -762,7 +780,27 @@ jobs:
             if [ -n "${APP_VERSION}" ]; then
               sed -i "s/APP_VERSION/${APP_VERSION}/g" "${d}/Chart.yaml"
             fi
-            if grep -q '^dependencies:' "${d}/Chart.yaml"; then
+            if [ "${VENDORED_DEPENDENCIES}" = true ]; then
+              # BEGIN vendored check (.github/scripts/release_oci_vendored_test.py runs it as written)
+              # vendored_dependencies: no build, no update, no download. The archives the lock names must
+              # already be in the chart, or this is an error: never a warning, never a partial package.
+              if [ -f "${d}/Chart.lock" ]; then
+                # Read first, so a lock yq cannot parse fails the step (set -e) instead of reading as "no
+                # dependencies": a process substitution would hide that exit status.
+                deps="$(yq -r '.dependencies[]? | .name + "-" + .version' "${d}/Chart.lock")"
+                while IFS= read -r dep; do
+                  [ -n "${dep}" ] || continue
+                  if [ ! -f "${d}/charts/${dep}.tgz" ]; then
+                    echo "::error::${d}: vendored_dependencies is true but ${d}/charts/${dep}.tgz is missing (Chart.lock lists ${dep}). Vendor the archive; nothing is downloaded and an incomplete chart is not packaged."
+                    exit 1
+                  fi
+                done <<< "${deps}"
+              elif grep -q '^dependencies:' "${d}/Chart.yaml"; then
+                echo "::error::${d}: vendored_dependencies is true and Chart.yaml declares dependencies, but ${d}/Chart.lock is missing, so the archives it needs cannot be named. Commit Chart.lock with the vendored archives."
+                exit 1
+              fi
+              # END vendored check
+            elif grep -q '^dependencies:' "${d}/Chart.yaml"; then
               # Still non-fatal (a chart with vendored deps packages without a build), but no longer
               # silent: a dependency that cannot be resolved is named here, not left for helm package
               # to report as something else.

@@ -1,0 +1,86 @@
+# NOT reusable: this repo's own check of release-oci.yaml's `vendored_dependencies` input.
+#
+#  1. unit: the dependency statement of the packaging step is run as written (a stand-in `helm` records its calls)
+#     over: vendored with every archive present (passes, helm never called), vendored with one archive missing or
+#     no Chart.lock (fails with the named error, helm never called), and the default false (the old build/update/
+#     warn behaviour, unchanged). The mutant that turns the failure into a pass is caught by the same script
+#     (.github/scripts/release_oci_vendored_test.py).
+#  2. rehearsal: the REAL release-oci.yaml is called with `vendored_dependencies: true` over a fixture chart whose
+#     only dependency is committed as an archive at an unreachable repository (https://charts.invalid): a build
+#     could not have succeeded, so a green run with the dependency inside the package is the archive being used.
+#     Nothing is pushed (dry_run true).
+#
+# The missing-archive case cannot be a RED job here without turning this repository's CI red (a called workflow
+# cannot be made to expect its own failure); its proof is the unit arm above, which runs the same statement and
+# asserts the exit status and the message.
+name: test-release-oci-vendored
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/release-oci.yaml"
+      - ".github/workflows/chart-images.yaml"
+      - ".github/workflows/test-release-oci-vendored.yaml"
+      - ".github/scripts/release_oci_vendored_test.py"
+      - ".github/scripts/testdata/release-oci-vendored/**"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/release-oci.yaml"
+      - ".github/workflows/chart-images.yaml"
+      - ".github/workflows/test-release-oci-vendored.yaml"
+      - ".github/scripts/release_oci_vendored_test.py"
+      - ".github/scripts/testdata/release-oci-vendored/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: vendored passes with every archive, fails naming a missing one; false is unchanged
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install --quiet "pyyaml==6.0.2"
+          PYTHONDONTWRITEBYTECODE=1 /tmp/venv/bin/python -I .github/scripts/release_oci_vendored_test.py .
+
+  rehearsal:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/release-oci.yaml
+    with:
+      chart_root: .github/scripts/testdata/release-oci-vendored/chart
+      chart_version: 0.0.0-vendoredtest
+      app_version: 0.0.0
+      index_channel: none
+      dry_run: "true"
+      vendored_dependencies: true
+
+  rehearsal-proof:
+    needs: [rehearsal]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-oci-charts
+          path: proof
+      - name: the package was built and carries the vendored archive
+        env:
+          MODE: ${{ needs.rehearsal.outputs.mode }}
+        run: |
+          set -euo pipefail
+          ls -l proof
+          pkg=proof/release-oci-vendored-fixture-0.0.0-vendoredtest.tgz
+          [ "$(find proof -name '*.tgz' | wc -l)" = 1 ] && [ -f "${pkg}" ]
+          [ "${MODE}" = dry-run ] || { echo "::error::mode is '${MODE}', want dry-run"; exit 1; }
+          tar -tzf "${pkg}" | grep -x 'release-oci-vendored-fixture/charts/vendored-dep-1.0.0.tgz'
+          echo "ok: packaged with the committed archive, mode ${MODE}"

@@ -1,0 +1,6 @@
+dependencies:
+- name: vendored-dep
+  repository: https://charts.invalid
+  version: 1.0.0
+digest: sha256:e9e421ff2a943ab0a2559667b0f2c8a59412d415d132c902386671b289fd1281
+generated: "2026-12-01T00:00:00Z"

@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""release-oci.yaml: the `vendored_dependencies` input.
+
+The dependency statement of the packaging step (`if [ "${VENDORED_DEPENDENCIES}" = true ] ... fi`) is run as
+written, in a throwaway chart directory, with a stand-in `helm` that records every call and answers from the
+test. Arms:
+
+  a. true, every Chart.lock archive present      -> exit 0, and helm is never called (no build, no update)
+  b. true, one archive missing                   -> exit 1 with the named error, helm never called, and the
+                                                    error names the chart directory and the missing archive
+     true, Chart.yaml declares dependencies, no Chart.lock -> exit 1, named
+     true, Chart.lock unreadable by yq           -> exit 1 (it must not read as "no dependencies")
+     true, a chart without dependencies          -> exit 0, nothing required
+  c. false (the default), declares dependencies  -> `helm dependency build` runs; if it fails `update` runs; if
+                                                    both fail the old warning is printed and the step goes on;
+                                                    archives are not checked. A chart without dependencies runs
+                                                    no helm at all.
+  Structure: the input is a boolean defaulting to false, the step reads it from the input into
+  VENDORED_DEPENDENCIES, and the false branch is the pre-existing text, unchanged.
+
+Run from the repository root: python3 -I .github/scripts/release_oci_vendored_test.py .
+"""
+import os, re, subprocess, sys, tempfile, textwrap
+
+ROOT = sys.argv[1] if len(sys.argv) > 1 else "."
+TEXT = open(os.path.join(ROOT, ".github", "workflows", "release-oci.yaml")).read()
+bad = []
+
+
+def check(label, ok):
+    print(f"{'ok  ' if ok else 'FAIL'} {label}")
+    if not ok:
+        bad.append(label)
+
+
+# The whole if/elif/fi statement, found by its first line and the `fi` at the same indent.
+lines = TEXT.splitlines()
+start = next((i for i, l in enumerate(lines) if l.strip() == 'if [ "${VENDORED_DEPENDENCIES}" = true ]; then'), None)
+if start is None:
+    sys.exit("vendored statement not found")
+indent = len(lines[start]) - len(lines[start].lstrip())
+end = next(i for i in range(start + 1, len(lines)) if lines[i] == " " * indent + "fi")
+STATEMENT = textwrap.dedent("\n".join(lines[start:end + 1]))
+check("the statement carries BEGIN/END markers for the vendored check",
+      "# BEGIN vendored check" in STATEMENT and "# END vendored check" in STATEMENT)
+
+FAKE_HELM = """#!/bin/bash
+echo "$*" >> "$HELM_LOG"
+case "$*" in
+  "dependency build "*) exit "${HELM_BUILD_RC:-0}" ;;
+  "dependency update "*) exit "${HELM_UPDATE_RC:-0}" ;;
+esac
+exit 0
+"""
+
+
+def run(vendored, files, build_rc=0, update_rc=0):
+    """files: {relative path: content}. Returns (rc, stdout, helm calls)."""
+    w = tempfile.mkdtemp()
+    chart = os.path.join(w, "mychart")
+    for rel, content in files.items():
+        p = os.path.join(chart, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        open(p, "w").write(content)
+    bin_ = os.path.join(w, "bin"); os.mkdir(bin_)
+    open(os.path.join(bin_, "helm"), "w").write(FAKE_HELM)
+    os.chmod(os.path.join(bin_, "helm"), 0o755)
+    log = os.path.join(w, "helm.log"); open(log, "w").close()
+    script = f'set -euo pipefail\nd=mychart\n{STATEMENT}\necho STEP-CONTINUED\n'
+    r = subprocess.run(["bash", "--noprofile", "--norc", "-c", script], cwd=w, capture_output=True, text=True,
+                       env={"PATH": bin_ + ":" + os.environ["PATH"], "VENDORED_DEPENDENCIES": vendored,
+                            "HELM_LOG": log, "HELM_BUILD_RC": str(build_rc), "HELM_UPDATE_RC": str(update_rc)})
+    return r.returncode, r.stdout + r.stderr, open(log).read().splitlines()
+
+
+YAML_DEPS = "apiVersion: v2\nname: mychart\nversion: 1.0.0\ndependencies:\n  - name: a\n    version: 1.2.3\n    repository: https://x.invalid\n  - name: b\n    version: 0.4.0\n    repository: https://x.invalid\n"
+LOCK = "dependencies:\n- name: a\n  repository: https://x.invalid\n  version: 1.2.3\n- name: b\n  repository: https://x.invalid\n  version: 0.4.0\ndigest: sha256:0\ngenerated: \"2026-12-01T00:00:00Z\"\n"
+NODEPS = "apiVersion: v2\nname: mychart\nversion: 1.0.0\n"
+FULL = {"Chart.yaml": YAML_DEPS, "Chart.lock": LOCK, "charts/a-1.2.3.tgz": "x", "charts/b-0.4.0.tgz": "x"}
+
+# a. all archives present
+rc, out, calls = run("true", FULL)
+check("a. true, all archives present: passes", rc == 0 and "STEP-CONTINUED" in out)
+check("a. true, all archives present: helm is never called (no dependency build or update)", calls == [])
+
+# b. one archive missing
+for gone in ["charts/a-1.2.3.tgz", "charts/b-0.4.0.tgz"]:
+    files = {k: v for k, v in FULL.items() if k != gone}
+    rc, out, calls = run("true", files)
+    name = os.path.basename(gone)
+    want = (f"::error::mychart: vendored_dependencies is true but mychart/charts/{name} is missing "
+            f"(Chart.lock lists {name[:-4]}).")
+    check(f"b. true, {name} missing: the step fails", rc == 1 and "STEP-CONTINUED" not in out)
+    check(f"b. true, {name} missing: the error names the chart and the archive", want in out)
+    check(f"b. true, {name} missing: nothing is downloaded", calls == [])
+    if name == "b-0.4.0.tgz":
+        print("      message:", next(l for l in out.splitlines() if l.startswith("::error::")))
+
+rc, out, calls = run("true", {"Chart.yaml": YAML_DEPS})
+check("b. true, dependencies declared but no Chart.lock: fails, named",
+      rc == 1 and "::error::mychart: vendored_dependencies is true and Chart.yaml declares dependencies, but "
+      "mychart/Chart.lock is missing" in out and calls == [])
+
+rc, out, calls = run("true", {"Chart.yaml": YAML_DEPS, "Chart.lock": "dependencies: [\n", "charts/a-1.2.3.tgz": "x"})
+check("b. true, Chart.lock yq cannot parse: fails, never reads as no dependencies",
+      rc != 0 and "STEP-CONTINUED" not in out and calls == [])
+
+rc, out, calls = run("true", {"Chart.yaml": NODEPS})
+check("true, a chart with no dependencies: nothing required, nothing run", rc == 0 and calls == [])
+
+# c. false: the old behaviour, archives not checked
+rc, out, calls = run("false", {"Chart.yaml": YAML_DEPS})
+check("c. false, dependencies declared: `helm dependency build` runs, nothing else needed",
+      rc == 0 and len(calls) == 1 and calls[0].startswith("dependency build ") and "warning" not in out)
+rc, out, calls = run("false", {"Chart.yaml": YAML_DEPS}, build_rc=1)
+check("c. false, build fails: `helm dependency update` runs next",
+      rc == 0 and [c.split()[1] for c in calls] == ["build", "update"] and "warning" not in out)
+rc, out, calls = run("false", {"Chart.yaml": YAML_DEPS}, build_rc=1, update_rc=1)
+check("c. false, both fail: the old warning and the step goes on (unchanged)",
+      rc == 0 and "STEP-CONTINUED" in out
+      and "::warning::mychart: helm dependency build/update failed — packaging with what is vendored" in out)
+rc, out, calls = run("false", FULL | {"Chart.lock": LOCK}, build_rc=1, update_rc=1)
+check("c. false: archives are not checked and nothing fails", rc == 0)
+rc, out, calls = run("false", {"Chart.yaml": NODEPS})
+check("c. false, a chart without dependencies runs no helm", rc == 0 and calls == [])
+
+# Structure
+import yaml
+wf = yaml.safe_load(TEXT)
+inp = wf[True]["workflow_call"]["inputs"]["vendored_dependencies"]
+check("vendored_dependencies is a boolean input defaulting to false", inp.get("type") == "boolean" and inp.get("default") is False)
+step = next(st for j in wf["jobs"].values() for st in j.get("steps", []) if st.get("name", "").startswith("Discover, version, package"))
+check("the package step reads the input, and only there",
+      step["env"].get("VENDORED_DEPENDENCIES") == "${{ inputs.vendored_dependencies }}"
+      and len([l for l in lines if "inputs.vendored_dependencies" in l and not l.lstrip().startswith("#")
+               and "description" not in l]) == 1)
+OLD_BRANCH = """elif grep -q '^dependencies:' "${d}/Chart.yaml"; then
+  # Still non-fatal (a chart with vendored deps packages without a build), but no longer
+  # silent: a dependency that cannot be resolved is named here, not left for helm package
+  # to report as something else.
+  helm dependency build "${d}" >/dev/null 2>&1 || helm dependency update "${d}" >/dev/null 2>&1 \\
+    || echo "::warning::${d}: helm dependency build/update failed — packaging with what is vendored"
+fi"""
+check("the false branch is the pre-existing text, unchanged", OLD_BRANCH in STATEMENT)
+check("helm dependency is run nowhere else in the true branch",
+      "helm" not in STATEMENT.split("elif grep", 1)[0].replace("helm package", ""))
+
+if bad:
+    sys.exit(f"{len(bad)} failed: {bad}")
+print("all passed")
