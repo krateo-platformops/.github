@@ -1,0 +1,32 @@
+# NOT reusable: runs the packages-gap canary's decision-table self-test on any change to it.
+name: test-packages-gap-canary
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/packages-gap-canary.yaml"
+      - ".github/workflows/test-packages-gap-canary.yaml"
+      - ".github/scripts/packages_gap_canary.py"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/packages-gap-canary.yaml"
+      - ".github/workflows/test-packages-gap-canary.yaml"
+      - ".github/scripts/packages_gap_canary.py"
+
+permissions:
+  contents: read
+
+jobs:
+  self-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: PYTHONDONTWRITEBYTECODE=1 python3 -I .github/scripts/packages_gap_canary.py --self-test
+      - name: cron does not collide with the other audits
+        run: |
+          set -euo pipefail
+          grep -q 'cron: "11 5 \* \* \*"' .github/workflows/packages-gap-canary.yaml
