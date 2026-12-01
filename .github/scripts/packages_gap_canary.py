@@ -203,79 +203,6 @@ def discover_private_chart(token):
     return None, None, None, "no private chart in any org (" + "; ".join(tried) + ")"
 
 
-def rest_json(token, path):
-    """-> (status or None, parsed body or None). Same request shape as rest(), but returns the BODY.
-
-    rest() deliberately returns only a COUNT, because the arms must not branch on content. Discovery
-    does need the items, so it gets its own accessor rather than widening rest()'s contract.
-    """
-    if not token:
-        return None, None
-    req = urllib.request.Request("https://api.github.com" + path, headers={
-        "Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "packages-gap-canary"})
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            code, body = r.status, r.read()
-    except urllib.error.HTTPError as e:
-        code, body = e.code, b""
-    except Exception:
-        return None, None
-    try:
-        return code, (json.loads(body) if body else None)
-    except ValueError:
-        return code, None
-
-
-def rest(token, path):
-    """-> (status or None, items or None, request id). Never raises, never prints the token."""
-    if not token:
-        return None, None, "-"
-    req = urllib.request.Request("https://api.github.com" + path, headers={
-        "Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "packages-gap-canary"})
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            code, body, rid = r.status, r.read(), r.headers.get("X-GitHub-Request-Id", "-")
-    except urllib.error.HTTPError as e:
-        code, body, rid = e.code, b"", e.headers.get("X-GitHub-Request-Id", "-")
-    except Exception:
-        return None, None, "-"
-    try:
-        j = json.loads(body) if body else None
-    except ValueError:
-        j = None
-    return code, (len(j) if isinstance(j, list) else None), rid
-
-
-def discover_private_chart(token):
-    """-> (name, version, why) for a PRIVATE container package that has at least one tagged version.
-
-    Pinning a chart here is what we are avoiding: the control must be private, and any single named
-    chart can be made public by a recut without this file changing. Returning (None, None, reason)
-    makes the arm VOID, which is the honest answer when no private chart can be found.
-    """
-    if not token:
-        return None, None, "no credential to discover with"
-    code, pkgs = rest_json(token, "/orgs/%s/packages?package_type=container&per_page=100" % ORG)
-    if code != 200 or not isinstance(pkgs, list):
-        return None, None, "package listing HTTP %s" % code
-    private = [p for p in pkgs if p.get("visibility") == "private" and p.get("name", "").startswith("charts/")]
-    if not private:
-        return None, None, "no PRIVATE charts/* package in %s" % ORG
-    for p in sorted(private, key=lambda x: x["name"]):
-        short = p["name"].split("/", 1)[1]
-        vcode, vers = rest_json(token, "/orgs/%s/packages/container/%s/versions?per_page=20"
-                                % (ORG, p["name"].replace("/", "%2F")))
-        if vcode != 200 or not isinstance(vers, list):
-            continue
-        for v in vers:
-            tags = ((v.get("metadata") or {}).get("container") or {}).get("tags") or []
-            if tags:
-                return short, tags[0], "discovered private chart %s@%s" % (short, tags[0])
-    return None, None, "no PRIVATE chart with a tagged version"
-
-
 def helm_pull(token, org, chart, version):
     """-> content | refused | unreachable. FAIL is 'refused' only when the output names an authorization failure."""
     if not token:
@@ -356,4 +283,13 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except Exception as e:
+        # A CRASH IS NOT A FINDING. Exit 1 means GAP CLOSED, which files an issue announcing that
+        # the classic PAT can be retired; an unhandled exception must never produce that. VOID is
+        # the honest verdict when the script could not ask its question.
+        log("VOID: the canary itself failed: %s: %s" % (type(e).__name__, e))
+        sys.exit(2)
