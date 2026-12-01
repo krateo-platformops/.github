@@ -47,6 +47,23 @@ import yaml
 ROOT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else ".")
 WF = os.path.join(ROOT, ".github", "workflows", "release-notes.yaml")
 
+# The number of arms this suite runs. A suite that silently stops running an arm looks exactly like a suite that
+# passed, so the count is declared here and compared with the number actually executed (arms_guard, at the end).
+# Adding or removing an arm means changing this number in the same commit, on purpose. Idea: oasgen-provider.
+EXPECTED_ARMS = 15
+
+
+def arms_guard(ran):
+    """Print the count on every outcome; a mismatch is a broken instrument (exit 2, like VOID), never a finding."""
+    print("arms: %d of %d" % (ran, EXPECTED_ARMS))
+    if ran != EXPECTED_ARMS:
+        print("UNREADABLE SUITE: it ran %d arms but declares %d. An arm was skipped or added, so a pass or a failure "
+              "here says nothing about the arms that did not run. This is a broken instrument, not a failed check: "
+              "do not edit the subject code to clear it; restore the arm, or change EXPECTED_ARMS if the arm list "
+              "was changed on purpose." % (ran, EXPECTED_ARMS))
+        sys.exit(2)
+
+
 
 def measurement_failed(msg):
     print("FAILED MEASUREMENT: " + msg)
@@ -308,6 +325,7 @@ for c, d in st:
     print("structure %-32s %s" % (d, "ok" if c else "FAIL"))
     if not c:
         bad.append("5 order")
+arms_guard(len(base) + len(st))  # the arms (named 1..4, A1..A7) and the structure checks
 if bad:
     print("SUBJECT FAILED: " + ", ".join(sorted(set(bad))))
     sys.exit(1)

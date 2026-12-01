@@ -19,6 +19,23 @@ RAW = "https://raw.githubusercontent.com/krateo-blueprints/charts/%s/%s"
 GATE = ".github/actions/index-gate/gate.sh"
 PUBLISH = ".github/workflows/publish-chart.yaml"
 
+# The number of arms this suite runs. A suite that silently stops running an arm looks exactly like a suite that
+# passed, so the count is declared here and compared with the number actually executed (arms_guard, at the end).
+# Adding or removing an arm means changing this number in the same commit, on purpose. Idea: oasgen-provider.
+EXPECTED_ARMS = 3
+
+
+def arms_guard(ran):
+    """Print the count on every outcome; a mismatch is a broken instrument (exit 2, like VOID), never a finding."""
+    print("arms: %d of %d" % (ran, EXPECTED_ARMS))
+    if ran != EXPECTED_ARMS:
+        print("UNREADABLE SUITE: it ran %d arms but declares %d. An arm was skipped or added, so a pass or a failure "
+              "here says nothing about the arms that did not run. This is a broken instrument, not a failed check: "
+              "do not edit the subject code to clear it; restore the arm, or change EXPECTED_ARMS if the arm list "
+              "was changed on purpose." % (ran, EXPECTED_ARMS))
+        sys.exit(2)
+
+
 
 def void(msg):
     print("VOID: " + msg); sys.exit(2)
@@ -51,6 +68,7 @@ def compare(release, fetch=fetch):
 
 
 def main():
+    ran = 0
     try:
         release = open(os.path.join(ROOT, ".github", "workflows", "release-oci.yaml")).read()
     except OSError as e:
@@ -63,14 +81,18 @@ def main():
              (s["1"], GATE): b"same", (s["3"], GATE): b"same"}
     if not compare(text, lambda sha, path: files[(sha, path)])[0]:
         print("FAIL: two identical gates were reported as different"); sys.exit(1)
+    ran += 1
     files[(s["3"], GATE)] = b"samf"
     if compare(text, lambda sha, path: files[(sha, path)])[0]:
         print("FAIL: two different gates were reported as identical"); sys.exit(1)
+    ran += 1
     ok, msg = compare(release)
     if not ok:
         print("FAIL: %s: their gate.sh differ. Move both pins to charts commits that carry the same gate.sh, "
               "or a chart can be pushed and then refused by the index." % msg); sys.exit(1)
+    ran += 1
     print("ok  %s: byte-identical" % msg)
+    arms_guard(ran)
 
 
 if __name__ == "__main__":
