@@ -12,12 +12,18 @@
 # Everything the checker enforces (rule 14's bare chart push, `secrets: inherit` across orgs, pin-comment agreement)
 # is therefore reported too: that is the checker, not a choice made here.
 #
+#   Findings are reported GROUPED BY RULE and the verdict header names the count per rule: this audit reports
+#   everything the checker enforces, so no single rule's name is the verdict.
 #   exit 1  a finding         exit 2  a BROKEN MEASUREMENT (zero repos, zero workflow files, unreadable file, failed
 #   clone, auth failure, failed fetch of the checker). 2 outranks 1. A broken audit must never read as a clean estate.
 #
 # AUTH: the same GitHub App as visibility-audit.yaml (VISIBILITY_AUDIT_APP_ID / _KEY), one mint step per org. THE APP
-# MUST ALSO HOLD `contents: read` (visibility-audit needs only metadata and packages): a clone is how the checker
-# sees a repository. Until it does this run exits 2 with AUTH named, which is correct and not a regression.
+# HOLDS metadata: read, packages: read AND contents: read. contents: read is for THIS workflow: the checker reads a
+# repository's workflow files, scripts and Makefiles, and a clone is how it sees them. Until the App holds it this run
+# exits 2 with AUTH named, which is correct and not a regression.
+# ONE App, not two (decided by the repository owner). Two Apps would be narrower per credential, but both private keys
+# would live in the same org secret store, readable by workflows in the same repo: whoever can read one can read both,
+# so two Apps would be least-privilege theatre unless the secrets were genuinely separated.
 #
 # 04:23 UTC daily: visibility-audit runs at 03:47, so the two never overlap on the shared REST quota or the App's
 # installation tokens. Logic: .github/scripts/ref_audit.py; tests: test-ref-audit.yaml.

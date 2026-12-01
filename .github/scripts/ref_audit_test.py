@@ -99,7 +99,7 @@ CUR = {"ns": _ns}  # the namespace under test: each load() makes its own excepti
 # A suite that silently stops running an arm looks exactly like a suite that passed, so the count is declared here
 # and compared with the number actually executed (arms_guard, at the end). Adding or removing an arm means changing
 # this number in the same commit, on purpose. Idea: oasgen-provider.
-EXPECTED_ARMS = 19
+EXPECTED_ARMS = 20
 
 
 def arms_guard(ran):
@@ -232,6 +232,16 @@ def _(ns, ck):
     return (rep.rc() == 0 and "RESULT: exit 0" in s and "3 repos scanned (1 archived and skipped, 1 with no workflow files)" in s
             and "2 reusable-workflow `uses:` lines examined" in s and "1 recorded float(s), 0 finding(s)" in s
             and "sha # X.Y.Z 1, sha # main DATE 0, floating (recorded) 1, other (a finding) 0" in s)
+
+
+@arm("findings are GROUPED by rule and the header names counts per rule, not one rule's name")
+def _(ns, ck):
+    push = "on: push\njobs:\n  a:\n    steps:\n      - run: helm push x.tgz oci://r\n"
+    rep, s = go(ns, one({"a": wf("%s@main" % CALL), "b": push}), ck)
+    g = rep.by_rule()
+    return (rep.rc() == 1 and len(g[ns["RULES"][0]]) == 1 and len(g[ns["RULES"][1]]) == 1 and len(g[ns["RULES"][5]]) == 0
+            and "EVERYTHING the pinned checker enforces" in s and "ref contract (PUBLISHING.md rule 9) 1, bare chart push (rule 14) 1" in s
+            and "ref contract broken" not in s)
 
 
 @arm("an archived repository is skipped and COUNTED, not cloned")

@@ -10,8 +10,12 @@
 # AUTH is a GitHub App, not a PAT: secrets VISIBILITY_AUDIT_APP_ID + VISIBILITY_AUDIT_APP_KEY (the same idiom as
 # PIN_CI_APP_ID/PIN_CI_APP_KEY in krateo-platformops/installer's check-pin-ci.yaml: one create-github-app-token
 # step per org, continue-on-error, so a missing installation degrades ONE org to exit 2 instead of hiding it).
-# The App is READ-ONLY (metadata: read, packages: read; no contents, no packages write), installed on all three
-# orgs and revocable per org; each run exchanges it for a short-lived token per org. Until the App exists and is
+# The App is READ-ONLY (metadata: read, packages: read, contents: read; no packages write, no contents write),
+# installed on all three orgs and revocable per org; each run exchanges it for a short-lived token per org.
+# contents: read is here for ref-audit.yaml, which reuses this App and clones repositories. ONE App, not two (owner's
+# decision): two would be narrower per credential, but both private keys would sit in the same org secret store,
+# readable by workflows in the same repo, so whoever can read one can read both; two Apps would be least-privilege
+# theatre unless the secrets were genuinely separated. Until the App exists and is
 # installed, THIS RUN EXITS 2 EVERY DAY. That is correct behaviour (an audit that cannot authenticate must never
 # look like a clean estate), not a regression.
 #

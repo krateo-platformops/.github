@@ -24,7 +24,9 @@ EXIT CODES: 0 clean, 1 findings, 2 broken measurement. 2 wins over 1. Zero repos
 in total, an unreadable file (the checker crashes or prints no summary), a failed clone, an auth failure, a failed
 fetch of the checker, a tally that disagrees with the checker: all 2. A broken audit must never read as a clean estate.
 AUTH: one short-lived GitHub App installation token per org (REF_AUDIT_TOKEN_<ORG>), used for the repo listing and
-for `git clone`. It needs `contents: read` as well as metadata.
+for `git clone`. The App needs `contents: read` as well as metadata (see ref-audit.yaml).
+SCOPE: the checker enforces more than the ref contract (bare chart push, cross-org `secrets: inherit`, pin-comment
+agreement). All of it is reported, grouped by rule; the header names the counts per rule, never one rule's name.
 """
 import argparse
 import json
@@ -153,6 +155,26 @@ def extract_checker(workflow_text):
     return src
 
 
+RULES = ("ref contract (PUBLISHING.md rule 9)", "bare chart push (rule 14)", "shared chart-push action pin (rule 14)",
+         "cross-org secrets inherit", "pin comment disagrees with the pin", "unclassified")
+
+
+def classify(msg):
+    """Which of the checker's rules produced an `::error::` line. A label for READING only: the verdict is the
+    checker's exit code. Text it does not recognise lands in `unclassified`, counted and shown, never dropped."""
+    if "`secrets: inherit`" in msg:
+        return RULES[3]
+    if re.search(r"a bare `(helm|oras) push`", msg):
+        return RULES[1]
+    if "shared chart-push action" in msg:
+        return RULES[2]
+    if re.search(r"names \S+ of \S+, but the pin at", msg):
+        return RULES[4]
+    if re.search(r"40-hex commit SHA|has comment|floats|floating|reusable workflow", msg):
+        return RULES[0]
+    return RULES[5]
+
+
 class Report:
     def __init__(self):
         self.failures, self.findings, self.notes = [], [], []
@@ -160,6 +182,12 @@ class Report:
         self.forms = {f: 0 for f in FORMS}
         self.totals = {"repos": 0, "archived": 0, "no workflows": 0, "files": 0, "uses": 0, "floating": 0}
         self.uses = []
+
+    def by_rule(self):
+        out = {r: [] for r in RULES}
+        for f in self.findings:
+            out[classify(f.split(": ", 1)[1] if ": " in f else f)].append(f)
+        return out
 
     def rc(self):
         return BROKEN if self.failures else FINDINGS if self.findings else OK
@@ -252,7 +280,7 @@ def run_audit(client, orgs, checker_src, work):
 
 def summary(rep, calls=None):
     rc = rep.rc()
-    head = {0: "PASS", 1: "FINDINGS (ref contract broken)", 2: "MEASUREMENT FAILURE (exit 2: the audit itself is broken)"}[rc]
+    head = {0: "PASS", 1: "FINDINGS", 2: "MEASUREMENT FAILURE (exit 2: the audit itself is broken)"}[rc]
     t = rep.totals
     L = ["## Ref audit: %s" % head, "",
          "Evidence the audit ran: %d repos scanned (%d archived and skipped, %d with no workflow files), %d workflow files read, %d reusable-workflow `uses:` lines examined, "
@@ -264,9 +292,16 @@ def summary(rep, calls=None):
         L.append("| %s | %d | %d | %d |" % (o, c["repos"], c["uses"], c["findings"]))
     auth = [f for f in rep.failures if "AUTH:" in f]
     L.insert(2, "Authentication: %s." % ("%d failure(s) were AUTH (no, rejected or insufficiently scoped credential); this is exit 2, not a clean estate" % len(auth) if auth else "no authentication failure"))
-    for title, rows in (("Measurement failures (exit 2)", rep.failures), ("Findings (exit 1)", rep.findings)):
-        if rows:
-            L += ["", "### " + title] + ["- " + r for r in rows]
+    if rep.findings:
+        groups = rep.by_rule()
+        L.insert(3, "Scope: this audit reports EVERYTHING the pinned checker enforces, not only the ref contract. Findings by rule: %s." % ", ".join(
+            "%s %d" % (r, len(groups[r])) for r in RULES if groups[r]))
+    if rep.failures:
+        L += ["", "### Measurement failures (exit 2)"] + ["- " + r for r in rep.failures]
+    if rep.findings:
+        for r in RULES:
+            if groups[r]:
+                L += ["", "### Findings (exit 1): %s, %d" % (r, len(groups[r]))] + ["- " + x for x in groups[r]]
     L += ["", "RESULT: exit %d" % rc]
     return "\n".join(L)
 
