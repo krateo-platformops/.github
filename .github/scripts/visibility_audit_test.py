@@ -167,14 +167,26 @@ def _(ns):
     return rc == 2
 
 
-@arm("A\\B non-empty: a listed package no repo or chart derives is a finding in its own right")
+@arm("A\\B + UNLINKED package: a finding (unauditable)")
 def _(ns):
     rc, rep, _m = go(ns, one([repo("a", False)], [pkg("a", "public", "a"), pkg("stray", "public", "a")], listing=["a", "stray"]))
     # `stray` is in the listing and in the probe map, but derived from nothing: make it unprobeable too.
     f = one([repo("a", False)], [pkg("a", "public", "a")])
-    f.orgs["o"]["listing"].append(pkg("stray", "public", "a"))
+    f.orgs["o"]["listing"].append(pkg("stray", "public", None))
     rc, rep, _m = go(ns, f)
-    return rc == 1 and "SOURCE DIFF A\\B o/stray" in text(rep)
+    return rc == 1 and "SOURCE DIFF A\\B (UNLINKED) o/stray" in text(rep)
+
+
+@arm("A\\B + LINKED package: a counted note, rc unchanged, and the rule is still applied through the link")
+def _(ns):
+    f = one([repo("a", False)], [pkg("a", "public", "a")])
+    f.orgs["o"]["listing"].append(pkg("stray", "public", "a"))
+    rc, rep, m = go(ns, f)
+    ok_note = rc == 0 and not rep.findings and "A\\B (linked) o/stray" in "\n".join(rep.notes) and m["o/stray"]["repo_visibility"] == "public"
+    f2 = one([repo("a", True)], [pkg("a", "private", "a")])
+    f2.orgs["o"]["listing"].append(pkg("stray", "public", "a"))
+    rc2, rep2, _m = go(ns, f2)
+    return ok_note and rc2 == 1 and "LEAK o/stray" in text(rep2)
 
 
 @arm("B\\A non-empty: the package exists, the listing omits it (agentiko-mcp-server), reported as a finding")
@@ -313,7 +325,7 @@ def _(ns):
 def _(ns):
     rc, rep, _m = go(ns, one([repo("a", False)], [pkg("a", "public", "a")]))
     s = ns["summary"](rep, 7)
-    return rc == 0 and "1 repos audited" in s and "1 via the listing (A)" in s and "1 via per-name probe (B)" in s and "0 finding(s)" in s and "RESULT: exit 0" in s
+    return rc == 0 and "1 repos audited" in s and "A-minus-B 0" in s and "B-minus-A 0" in s and "1 via the listing (A)" in s and "1 via per-name probe (B)" in s and "0 finding(s)" in s and "RESULT: exit 0" in s
 
 
 @arm("CLI: no token is exit 2, never a pass")
@@ -352,8 +364,10 @@ for c in arms(SRC, report=True):
 MUTANTS = [
     ("an empty org passes", "if not repos:\n        rep.failures.append", "if False:\n        rep.failures.append", "ZERO repos"),
     ("a missing baseline reads as no changes", 'return BROKEN, ["NO BASELINE', 'return OK, ["NO BASELINE', "MISSING baseline"),
-    ("the A\\B diff is deleted", "for name in a_minus_b:", "for name in []:", "A\\B non-empty"),
+    ("the A\\B diff is deleted", "for name in a_minus_b:", "for name in []:", "A\\B + UNLINKED"),
     ("an expired window stays suppressed", '\n        if w and w["start"] <= today <= w["end"]:', '\n        if w and w["start"] <= today:', "EXPIRED window"),
+    ("A\\B collapsed: every one a finding", 'elif link and link in rv:', 'elif False:', "A\\B + LINKED"),
+    ("A\\B collapsed: every one a note", 'elif link and link in rv:', 'elif True:', "A\\B + UNLINKED"),
     ("the allowlist reason requirement is dropped", "if not isinstance(r, str) or not r.strip():", "if False:", "WITHOUT a reason"),
 ]
 print()

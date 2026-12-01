@@ -17,7 +17,8 @@ absent from the listing; cert-replay-hop appears once in the same listing, so th
     B = candidate names derived from each repo's NAME and from the chart names in its Chart.yaml files
         (root, chart/, charts/, helm/, blueprints/), probed with GET /orgs/{org}/packages/container/{name} wherever the listing does not already hold the name
         (`/` encoded as %2F for charts/<name>); B is the candidates that EXIST.
-A\\B and B\\A are reported as a FINDING of their own. No cause for the omission is asserted.
+B\\A is a FINDING. A\\B is a NOTE (counted) when the package is linked to a readable repo, because the rule is
+still applied through the link; it is a FINDING when the package is unlinked (unauditable). No cause for the omission is asserted.
 
 EXIT CODES: 0 clean, 1 findings (rule breaks), 2 broken measurement or invalid input. 2 wins over 1:
 a broken audit must never read as a clean estate, and an estate with findings it could not fully
@@ -208,7 +209,7 @@ class Report:
 
 
 def audit_org(client, org, allow, windows, today, rep):
-    c = rep.counts[org] = {"repos": 0, "A": 0, "B": 0, "A-B": 0, "B-A": 0}
+    c = rep.counts[org] = {"repos": 0, "A": 0, "B": 0, "A-B": 0, "A-B unlinked": 0, "B-A": 0}
     repos = client.paginate("/orgs/%s/repos?type=all" % org)
     if not repos:
         rep.failures.append("%s: the org returned ZERO repos; that is a measurement failure, not a clean org" % org)
@@ -270,8 +271,17 @@ def audit_org(client, org, allow, windows, today, rep):
             rep.notes.append("ALLOWED %s/%s (A\\B): %s" % (org, name, ex["reason"]))
         elif w and w["start"] <= today <= w["end"]:
             rep.notes.append("EXPECTED (window %s..%s) %s/%s (A\\B): %s" % (w["start"], w["end"], org, name, w["reason"]))
+        elif link and link in rv:
+            # LINKED: rule B missed the name, but the rule still applies to this package through its repo link
+            # (the loop below), so nothing is unaudited. A note, counted; red here would make the audit
+            # permanently red over a gap in the derivation, and an always-red check gets ignored.
+            rep.notes.append("A\\B (linked) %s/%s -> repo %s: derivation rule B missed the name; the rule is still applied via the link" % (org, name, link))
         else:
-            rep.findings.append("SOURCE DIFF A\\B %s/%s: in the packages listing but derivable from no repo name or Chart.yaml (linked repo: %s)" % (org, name, link))
+            # UNLINKED (or linked to a repo this audit cannot read): nothing accounts for it and its visibility
+            # cannot be checked against any repo. Unauditable by construction.
+            c["A-B unlinked"] += 1
+            rep.findings.append("SOURCE DIFF A\\B (UNLINKED) %s/%s: in the listing, derivable from no repo name or Chart.yaml, and %s; its visibility cannot be checked against any repo" % (
+                org, name, "linked to %r which this audit cannot read" % link if link else "linked to no repository"))
     for name in b_minus_a:
         ex = allowed(name, rule_state(name)[2] or "")
         if ex:
@@ -330,17 +340,17 @@ def run_audit(client, orgs, allow, windows, today):
 
 
 def summary(rep, calls=None):
-    t = {k: sum(c[k] for c in rep.counts.values()) for k in ("repos", "A", "B", "A-B", "B-A")}
+    t = {k: sum(c[k] for c in rep.counts.values()) for k in ("repos", "A", "B", "A-B", "A-B unlinked", "B-A")}
     rc = rep.rc()
     head = {0: "PASS", 1: "FINDINGS (rule breaks)", 2: "MEASUREMENT FAILURE (exit 2: the audit itself is broken)"}[rc]
     L = ["## Visibility audit: %s" % head, "",
          "Evidence the audit ran: %d repos audited; packages audited %d via the listing (A) and %d via per-name probe (B); "
-         "A-minus-B %d, B-minus-A %d; %d finding(s), %d measurement failure(s), %d note(s)%s." % (
-             t["repos"], t["A"], t["B"], t["A-B"], t["B-A"], len(rep.findings), len(rep.failures), len(rep.notes),
+         "A-minus-B %d (%d unlinked = findings, %d linked = notes), B-minus-A %d (findings); %d finding(s), %d measurement failure(s), %d note(s)%s." % (
+             t["repos"], t["A"], t["B"], t["A-B"], t["A-B unlinked"], t["A-B"] - t["A-B unlinked"], t["B-A"], len(rep.findings), len(rep.failures), len(rep.notes),
              "" if calls is None else "; %d REST call(s)" % calls), "",
-         "| org | repos | A listing | B probe | A-B | B-A |", "|---|---|---|---|---|---|"]
+         "| org | repos | A listing | B probe | A-B | of which unlinked | B-A |", "|---|---|---|---|---|---|---|"]
     for o, c in rep.counts.items():
-        L.append("| %s | %d | %d | %d | %d | %d |" % (o, c["repos"], c["A"], c["B"], c["A-B"], c["B-A"]))
+        L.append("| %s | %d | %d | %d | %d | %d | %d |" % (o, c["repos"], c["A"], c["B"], c["A-B"], c["A-B unlinked"], c["B-A"]))
     for title, rows in (("Measurement failures (exit 2)", rep.failures), ("Findings (exit 1)", rep.findings), ("Notes", rep.notes)):
         if rows:
             L += ["", "### " + title] + ["- " + r for r in rows]

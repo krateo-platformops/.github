@@ -1,9 +1,1 @@
-{
-  "exceptions": [
-    {
-      "org": "krateo-blueprints",
-      "name": "krateo-acmp",
-      "reason": "Permanent exception named by the repository owner. The owner's rationale was not supplied to the author of this change; record it here before merge."
-    }
-  ]
-}
+{"exceptions": []}
