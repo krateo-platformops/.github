@@ -1,0 +1,38 @@
+# NOT reusable: this repo's own check that release-oci.yaml verifies, AFTER the push, that each published
+# chart's appVersion is the value that run resolved for it, and refuses a dispatched publish that leaves
+# `app_version` at its default when a chart actually authors the APP_VERSION placeholder
+# (.github/scripts/release_oci_appversion_test.py: the workflow's own appVersion-source, expectations, check
+# and gate blocks run as written against a stubbed registry, over appVersion's three legitimate outcomes, plus
+# six mutants in both directions and the structural place of the check and the gate).
+name: test-release-oci-appversion
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/release-oci.yaml"
+      - ".github/workflows/test-release-oci-appversion.yaml"
+      - ".github/scripts/release_oci_appversion_test.py"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/release-oci.yaml"
+      - ".github/workflows/test-release-oci-appversion.yaml"
+      - ".github/scripts/release_oci_appversion_test.py"
+
+permissions:
+  contents: read
+
+jobs:
+  release-oci-appversion:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: the published appVersion is the one this run resolved, and a dispatch must name it
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install --quiet "pyyaml==6.0.2"
+          PYTHONDONTWRITEBYTECODE=1 /tmp/venv/bin/python -I .github/scripts/release_oci_appversion_test.py .

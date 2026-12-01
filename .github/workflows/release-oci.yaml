@@ -56,8 +56,11 @@
 #   • SOURCE_REF    → the release tag           (federated agents pin their source to it)
 #   • APP_VERSION   → latest semver tag of the application repo (the deployed image tag),
 #                     auto-derived as <org>/<repo minus -chart suffix>; a no-op for charts
-#                     that ship no image (no APP_VERSION placeholder) or whose app repo
-#                     has no tags.
+#                     that ship no image (no APP_VERSION placeholder). A chart that DOES
+#                     author it while the app repo has no plain semver tag substitutes
+#                     nothing and would publish the literal placeholder as its appVersion:
+#                     the published-appVersion check below refuses that (see "appVersion,
+#                     after the push").
 # A chart with none of these placeholders keeps its own literally-pinned versions untouched.
 #
 # What a package carries: the chart, and, when the chart has one, its CompositionDefinition at
@@ -101,6 +104,26 @@
 # `appVersion` or a value, so without this an unstamped placeholder packaged, pushed and published
 # with every step green. A version written literally is PUBLISHING.md rule 4's other shapes and is
 # left as written; the repository's own guard owns its agreement.
+#
+# appVersion, after the push: the stamp check above covers appVersion only where it authored CHART_VERSION.
+# Where it authored APP_VERSION nothing checked it at all, and that is the one the caller can get wrong without
+# an error: `app_version` defaults to the latest semver tag of the application repository, which IS the tag on a
+# tag push and is the version being REPLACED on a dispatch (the tag does not exist yet). A dispatched 1.8.0-rc.1
+# would publish a chart stamped 1.8.0-rc.1 whose deployments pull 1.7.0 images, and every consumer arm run
+# against it PASSES, because 1.7.0 is the baseline those consumers already measured: not an error, not a 404, a
+# complete and plausible wrong result (found by the oasgen-provider session, 2026-12-01). So:
+#   • the `Verify every published chart's appVersion` step reads appVersion back out of the REGISTRY, after the
+#     push, and requires it to equal the value THIS RUN resolved for that chart — chart_version where the chart
+#     authored CHART_VERSION, app_version where it authored APP_VERSION. Never the tag: appVersion has THREE
+#     legitimate outcomes (the release version, a legitimately different image tag, or a literal value the chart
+#     keeps because it authored no placeholder at all, as oasgen-provider's oasgen-provider-crds chart does), and
+#     comparing against the tag would refuse two of them. Which placeholder a chart authored is recorded from the
+#     SOURCE Chart.yaml before stamping, because a stamped value cannot say which placeholder produced it — that
+#     inference is how the reporting repository's own check came to look correct while being wrong. A chart that
+#     authors no appVersion is skipped, visibly, never refused and never silently passed;
+#   • a dispatched PUBLISH with `app_version` left at its default is refused before anything is pushed, but only
+#     if some chart in the run authors APP_VERSION. A chart set that ships no image makes the input a no-op, and
+#     demanding it there would refuse a correct publish. A dry run is a rehearsal and is never refused.
 #
 # dry_run: everything runs (image gate, preflight, discovery, stamping, packaging, the
 # CompositionDefinition check, the stamp check, the registry guard) and nothing is pushed. The
@@ -208,7 +231,10 @@
 #     (krateo-platformops/.github release-notes.yaml is called that way), never nested here.
 #   • A digest read-back after the push: chart-push's push.sh already reads every pushed manifest back
 #     and requires the registry to serve the digest it uploaded. With the stamp check above, which
-#     reads the package itself, the published chart is the checked one byte for byte.
+#     reads the package itself, the published chart is the checked one byte for byte. (appVersion IS
+#     read back out of the registry after the push, because that is a question about the value this run
+#     RESOLVED, not about bytes: the right bytes can carry the wrong version. See "appVersion, after the
+#     push".)
 name: release-oci
 
 on:
@@ -608,6 +634,10 @@ jobs:
           REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
           CHART_VERSION: ${{ steps.ver.outputs.chart_version }}
           APP_VERSION: ${{ steps.ver.outputs.app_version }}
+          # The INPUT, not the resolved value: the app-version input gate below asks whether the caller NAMED an
+          # app version, which is a different question from what the default resolved to.
+          APP_VERSION_INPUT: ${{ inputs.app_version }}
+          EVENT_NAME: ${{ github.event_name }}
           CHART_ROOT: ${{ inputs.chart_root }}
           GIT_SHA: ${{ needs.mode.outputs.sha }}
           SRC_URL: ${{ github.server_url }}/${{ github.repository }}
@@ -645,6 +675,12 @@ jobs:
           dist_without_cd="$(mktemp -d)"
           declare -A tgz_of=()
           declare -A without_cd_of=()
+          # Which placeholder each chart's appVersion authored, and the value this run resolves for it (see
+          # "appVersion, after the push" in the header). appimg_charts holds the charts the app-version input
+          # gate below is conditional on.
+          declare -A appver_src=()
+          declare -A appver_want=()
+          appimg_charts=()
           for d in "${charts[@]}"; do
             echo "::group::package ${d}"
             # Which fields AUTHORED the placeholder, read before stamping: those must carry the release version
@@ -652,6 +688,26 @@ jobs:
             # shapes (a chart versioned on its own, e.g. a served API version) and is left as written.
             ver_placeholder="$(yq -r '.version // ""' "${d}/Chart.yaml" | grep -c -E 'CHART_VERSION' || true)"
             app_placeholder="$(yq -r '.appVersion // ""' "${d}/Chart.yaml" | grep -c -E 'CHART_VERSION' || true)"
+            # BEGIN appVersion source (.github/scripts/release_oci_appversion_test.py runs it)
+            # WHICH value this run resolves for this chart's appVersion, for the published-appVersion check after
+            # the push. Read HERE, from the SOURCE Chart.yaml before stamping, because a stamped appVersion cannot
+            # say which placeholder produced it, and the legitimate values differ:
+            #   appVersion: CHART_VERSION → the release version
+            #   appVersion: APP_VERSION   → the deployed IMAGE tag, legitimately a DIFFERENT version
+            #   neither                   → literal, untouched: nothing this run resolved, nothing to compare
+            # A chart authoring both in one appVersion takes the CHART_VERSION branch and is already refused by
+            # the stamp check below, which requires that field to carry the release version exactly.
+            appimg_placeholder="$(yq -r '.appVersion // ""' "${d}/Chart.yaml" | grep -c -E 'APP_VERSION' || true)"
+            if [ "${app_placeholder:-0}" != 0 ]; then
+              appver_src["${d}"]=CHART_VERSION; appver_want["${d}"]="${CHART_VERSION}"
+            elif [ "${appimg_placeholder:-0}" != 0 ]; then
+              appver_src["${d}"]=APP_VERSION; appver_want["${d}"]="${APP_VERSION}"
+              appimg_charts+=("${d}")
+            else
+              appver_src["${d}"]=none; appver_want["${d}"]=""
+            fi
+            echo "appVersion source: ${d} authored ${appver_src[${d}]}, this run resolved '${appver_want[${d}]:-<none>}' for it"
+            # END appVersion source
             # Opt-in placeholder substitution (untouched if a placeholder is absent). Global, never anchored
             # on a key: a substitution anchored to `version:` leaves appVersion as the literal placeholder.
             sed -i "s/CHART_VERSION/${CHART_VERSION}/g; s/SOURCE_REF/${CHART_VERSION}/g" "${d}/Chart.yaml"
@@ -787,6 +843,27 @@ jobs:
             echo "::endgroup::"
           done
 
+          # BEGIN app-version input gate (.github/scripts/release_oci_appversion_test.py runs it, and deletes it)
+          # A dispatched PUBLISH must name the app version when a chart actually authors APP_VERSION. The default
+          # (`app_version` empty → the latest semver tag of the application repository) is right on a tag push,
+          # because the tag being released IS that tag; on a dispatch it is the version this release REPLACES,
+          # because the tag does not exist yet. See "appVersion, after the push" in the header for the measured
+          # case: the wrong result is complete and plausible, and every consumer arm run against it passes.
+          #
+          # Every conjunct is load-bearing, and dropping any one of them refuses a correct publish:
+          #   • no chart authors APP_VERSION → the input is a no-op for this repository (a chart set that ships
+          #     no image), and the whole question does not arise;
+          #   • a tag push → the default is the tag being released, which is what it should be;
+          #   • app_version passed → the caller named it, which is all this gate asks for;
+          #   • a dry run → a rehearsal publishes nothing, and refusing one would turn every manual rehearsal
+          #     across three organisations red.
+          if [ "${#appimg_charts[@]}" -gt 0 ] && [ "${EVENT_NAME}" = workflow_dispatch ] \
+             && [ -z "${APP_VERSION_INPUT}" ] && [ "${DRY_RUN:-false}" != true ]; then
+            echo "::error::a dispatched publish must pass app_version: ${appimg_charts[*]} author appVersion: APP_VERSION, and with the input empty the default resolved the latest semver tag of the application repository ('${APP_VERSION:-<none>}'), which on a dispatch is the version this release REPLACES, not the one being released. The charts would publish stamped with this release's version and deploy the previous release's images, and every consumer arm run against them would pass. Pass app_version explicitly. Nothing is pushed."
+            exit 1
+          fi
+          # END app-version input gate
+
           # BEGIN index gate call (.github/scripts/release_oci_index_test.py checks its place and guard)
           # The index's own rules, on every package, before anything is pushed (see the header). The input is
           # required, so the default below is never reached in a release; it exists for the step's self-tests.
@@ -917,6 +994,84 @@ jobs:
           echo "release_charts=${release_charts}" >> "${GITHUB_OUTPUT:-/dev/null}"
           echo "to index: ${release_charts}"
           # END release charts output
+
+          # BEGIN appVersion expectations (.github/scripts/release_oci_appversion_test.py runs it)
+          # What the step after the push verifies against the registry: for every chart published at this version,
+          # which placeholder its appVersion authored and the value THIS RUN resolved for it. Carried across the
+          # step boundary as data because it cannot be re-derived there — the working tree has been stamped, and a
+          # published appVersion cannot say which placeholder produced it.
+          appversion_expect='[]'
+          for d in "${charts[@]}"; do
+            if [ -n "${ok_of[${d}]:-}" ]; then
+              meta="$(tar -xzOf "${tgz_of[${d}]}" "$(yq -r '.name' "${d}/Chart.yaml")/Chart.yaml")"
+              appversion_expect="$(jq -c --arg n "$(yq -r '.name' <<< "${meta}")" --arg v "$(yq -r '.version' <<< "${meta}")" \
+                --arg s "${appver_src[${d}]:-none}" --arg w "${appver_want[${d}]:-}" \
+                '. + [{name: $n, version: $v, source: $s, want: $w}]' <<< "${appversion_expect}")"
+            fi
+          done
+          echo "appversion_expect=${appversion_expect}" >> "${GITHUB_OUTPUT:-/dev/null}"
+          echo "to verify: ${appversion_expect}"
+          # END appVersion expectations
+
+      # The published artifact is what consumers get; the input is only what the author asked for, and only the
+      # first is evidence. So appVersion is read back out of the REGISTRY, after the push, and must equal the
+      # value THIS RUN resolved for that chart — never the tag, which two of appVersion's three legitimate
+      # outcomes do not equal (see "appVersion, after the push" in the header).
+      #
+      # Gated on the RESOLVED mode, like the collect job below, never on the event or on the input: in a dry run
+      # nothing was published, so there would be nothing to read. `success()` is explicit because a step's own
+      # `if` replaces the implicit one, and a release that failed to push must not then be told its charts are
+      # unreadable.
+      #
+      # Least privilege: the step takes no token of its own. The registry read it needs is the `helm registry
+      # login` this job already did, and the expectations arrive as data from the step above.
+      - name: Verify every published chart's appVersion
+        if: ${{ success() && needs.mode.outputs.dry_run != 'true' }}
+        env:
+          EXPECT: ${{ steps.release.outputs.appversion_expect }}
+        run: |
+          set -euo pipefail
+          # BEGIN published appVersion check (.github/scripts/release_oci_appversion_test.py runs it, and deletes it)
+          tmp="$(mktemp -d)"
+          refused=(); checked=0; skipped=0
+          while IFS=$'\t' read -r name version source want; do
+            # A chart that authored no appVersion placeholder keeps its own literal value, or has no appVersion at
+            # all (krateo-platformops/oasgen-provider's oasgen-provider-crds chart). This run resolved nothing for
+            # it, so there is nothing to compare: skipped, and SAID so. Never a silent pass, never a refusal.
+            if [ "${source}" = none ]; then
+              skipped=$(( skipped + 1 ))
+              echo "skipped: ${name} ${version} authors no appVersion placeholder, so this run resolved nothing for it; its published appVersion is its own"
+              continue
+            fi
+            # The check's own control. These charts were published moments ago, so one that cannot be read back is
+            # not an answer: without this, an unreachable registry would pass the comparison by failing to look.
+            rc=0
+            helm show chart "${OCI_REPO}/${name}" --version "${version}" >"${tmp}/pub.yaml" 2>"${tmp}/pub.err" || rc=$?
+            if [ "${rc}" != 0 ]; then
+              err="$(head -n 1 "${tmp}/pub.err" || true)"
+              echo "::error::${name} ${version}: cannot read the PUBLISHED chart back from ${OCI_REPO} (${err:-no output}), so its appVersion is unverified. It was published moments ago; this check does not pass by failing to look."
+              refused+=("${name} ${version} (unreadable)")
+              continue
+            fi
+            pub="$(yq -r '.appVersion // ""' "${tmp}/pub.yaml")"
+            checked=$(( checked + 1 ))
+            if [ "${pub}" != "${want}" ]; then
+              echo "::error::${name} ${version} is published with appVersion '${pub:-<none>}', but this run resolved '${want:-<none>}' for it (its appVersion authored the ${source} placeholder). The published value is the one consumers get."
+              refused+=("${name} ${version}")
+              continue
+            fi
+            echo "ok: ${name} ${version} is published with appVersion '${pub}', the ${source} this run resolved"
+          done < <(jq -r '.[] | [.name, .version, .source, .want] | @tsv' <<< "${EXPECT:-[]}")
+          if [ "${#refused[@]}" -gt 0 ]; then
+            echo "::error::published charts carry an appVersion this run did not resolve: ${refused[*]}. A published version is immutable: publish a corrected version, do not re-push these."
+            exit 1
+          fi
+          if [ "${checked}" = 0 ] && [ "${skipped}" = 0 ]; then
+            echo "::error::no chart of this release was listed for verification, so this check read nothing. A release publishes at least one chart, so this is the wiring, not the charts: nothing checked is not nothing wrong."
+            exit 1
+          fi
+          echo "appVersion verified against ${OCI_REPO}: ${checked} compared with what this run resolved, ${skipped} skipped (no appVersion placeholder authored)"
+          # END published appVersion check
 
       # The packages this run built, in both modes: a rehearsal's proof of what it would have pushed,
       # and a release's record of what it did (see the header).
