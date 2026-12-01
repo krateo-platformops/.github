@@ -558,8 +558,8 @@ jobs:
       chart_version: ${{ inputs.chart_version }}
       app_version: ${{ inputs.app_version }}
       chart_root: ${{ inputs.chart_root }}
-      ref: ${{ needs.mode.outputs.sha }}
       vendored_dependencies: ${{ inputs.vendored_dependencies }}
+      ref: ${{ needs.mode.outputs.sha }}
 
   # The repository's own preflight, strictly before anything is pushed (see the header).
   release-preflight:
