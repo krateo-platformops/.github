@@ -305,9 +305,20 @@ repository-local release often staged the file itself (krateo-keycloak-blueprint
 stage it. So **a CompositionDefinition two or more levels above its chart worked for every past release
 and fails at exactly the moment of migration.**
 
-Before `3.6.0`, that failure was **silent**: `index_channel: auto` derived `evidence=no-cd` for the chart,
-and the release went **green** into the **operators** index. Since `3.6.0` it is refused
-(`release-oci.yaml:1348`), and the message names both paths. Do not rely on the refusal. Check first:
+How it fails depends on the channel input:
+
+- **A fixed `index_channel: blueprints`:** the index gate derives the channel itself, reads "no
+  CompositionDefinition" as `operators`, and refuses the mismatch (`krateo-blueprints/charts`
+  `.github/actions/index-gate/gate.sh:112-122`, PUBLISHING.md rule 2). It fails loudly.
+- **`index_channel: auto`, before `3.6.0`:** the workflow derives `evidence=no-cd`, so `operators`. The gate
+  derives `operators` from the same missing file, so the two **agree**, and the gate then skips every
+  CompositionDefinition check for that channel. The release goes **green and wrong**, into the
+  operators index. Two instruments that read the same broken input agree with each other; only the
+  repository's inventory of CompositionDefinitions shows the contradiction.
+- **`index_channel: auto`, since `3.6.0`:** that inventory is checked, and the release is refused
+  (`release-oci.yaml:1348`) with a message that names both paths.
+
+Do not rely on the refusal. Check first:
 
 ```sh
 # every CompositionDefinition, and the chart(s) that can reach it (own dir, or parent)
@@ -367,7 +378,7 @@ jobs:
 
 A dry run stops before any push. `collect`, `publish-index-blueprints`, `publish-index-pages`,
 `publish-index-operators` and `index-report` are all gated on `dry_run != 'true'`
-(`release-oci.yaml:1835-1837` and the jobs from `:1922` to `:1967`). **No rehearsal exercises the index
+(`collect` is gated directly, `release-oci.yaml:1837`; the `publish-index*` jobs and `index-report` are gated through `collect`'s result, `:1918-:1967`, and none of them reads `dry_run` itself). **No rehearsal exercises the index
 half of the release.** The first real tag is its first execution. Assert in a rehearsal:
 
 - the rehearse job's **conclusion** AND the `derivation` output, **together**. A green run with a wrong
