@@ -660,6 +660,9 @@ jobs:
       release_charts: ${{ steps.release.outputs.release_charts }}
       # The subset of release_charts that is INDEXED, each with the channel it goes to: [{name, version, channel}].
       index_charts: ${{ steps.release.outputs.index_charts }}
+      # `index_channel: auto` only (empty otherwise): per chart, the channel derived and the evidence it came from,
+      # [{dir, name, channel, evidence, compositiondefinition}]. The derivation, before `index_charts` narrows it.
+      channel_derivation: ${{ steps.release.outputs.channel_derivation }}
     runs-on: ubuntu-latest
     # One check-and-push at a time per repository. Without it, two releases of one repo that overlap,
     # e.g. two tags pushed close together, or a tag and a workflow_dispatch, could both find a
@@ -1201,22 +1204,40 @@ jobs:
           ic="${INDEX_CHARTS:-}"
           declare -A channel_of=()
           declare -A name_of=()
+          declare -A evidence_of=()
           for d in "${charts[@]}"; do
             name_of["${d}"]="$(yq -r '.name' "${d}/Chart.yaml")"
             case "${INDEX_CHANNEL:-none}" in
               none) ch="" ;;
               auto)
                 if [ -z "${cd_of[${d}]:-}" ]; then
-                  ch=operators
+                  ch=operators; ev="no CompositionDefinition"
                 elif [ "$(yq -r '.annotations."krateo.io/kind" // ""' "${d}/Chart.yaml")" = page-set ]; then
-                  ch=pages
+                  ch=pages; ev="krateo.io/kind: page-set"
                 else
-                  ch=blueprints
-                fi ;;
+                  ch=blueprints; ev="neither (default)"
+                fi
+                evidence_of["${d}"]="${ev}" ;;
               *) ch="${INDEX_CHANNEL}" ;;
             esac
             channel_of["${d}"]="${ch}"
           done
+          # What `auto` decided for EACH chart, and from what. The aggregate `channels` output cannot show it: a run
+          # that collapsed several charts into one channel emits the same array as a correct run whenever the set of
+          # distinct channels matches, so "chart X derived blueprints" had nothing to be read from. The evidence is
+          # the part that matters: `operators` is right for a chart that ships no CompositionDefinition and wrong for
+          # one whose CompositionDefinition was not FOUND, and the answer alone is the same string for both. This is
+          # the derivation, before `index_charts` narrows it. Machine-readable as the `channel_derivation` output
+          # (and in the step summary); only for auto, where there is something to derive.
+          if [ "${INDEX_CHANNEL:-none}" = auto ]; then
+            channel_derivation='[]'
+            for d in "${charts[@]}"; do
+              echo "index channel derived: ${d} (${name_of[${d}]}) -> ${channel_of[${d}]} [evidence: ${evidence_of[${d}]}]${cd_of[${d}]:+ [CompositionDefinition: ${cd_of[${d}]}]}"
+              channel_derivation="$(jq -c --arg d "${d}" --arg n "${name_of[${d}]}" --arg c "${channel_of[${d}]}" --arg e "${evidence_of[${d}]}" --arg cd "${cd_of[${d}]:-}" '. + [{dir: $d, name: $n, channel: $c, evidence: $e, compositiondefinition: $cd}]' <<< "${channel_derivation}")"
+              echo "- \`${d}\` (${name_of[${d}]}): **${channel_of[${d}]}** from ${evidence_of[${d}]}" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+            done
+            echo "channel_derivation=${channel_derivation}" >> "${GITHUB_OUTPUT:-/dev/null}"
+          fi
           if [ -n "${ic//[[:space:]]/}" ]; then
             for n in ${ic}; do
               found=""

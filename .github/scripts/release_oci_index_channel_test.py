@@ -19,7 +19,7 @@ ROOT = sys.argv[1] if len(sys.argv) > 1 else "."
 TEXT = open(os.path.join(ROOT, ".github", "workflows", "release-oci.yaml")).read()
 bad = []
 ARMS = 0
-EXPECTED_ARMS = 45
+EXPECTED_ARMS = 47
 
 
 def blk(begin, end):
@@ -162,6 +162,15 @@ rc, out, res = harness("auto", charts_sel="app", pushed=["operator"])
 check("a selected chart that was not pushed yields nothing to index", rc == 0 and res == [], out + str(res))
 rc, out, res = harness("blueprints", charts_sel="   ")
 check("blank index_charts is unset: everything indexed", rc == 0 and len(res) == 5, out)
+
+# 2a. the per-chart derivation is printed WITH its evidence, and only for auto -----------------------------
+rc, out, _ = harness("auto")
+want = {"app": ("blueprints", "neither (default)"), "pageset": ("pages", "krateo.io/kind: page-set"),
+        "operator": ("operators", "no CompositionDefinition"), "other": ("blueprints", "neither (default)")}
+lines = {m.group(1): (m.group(2), m.group(3)) for m in re.finditer(r"^index channel derived: (\S+) \(\S+\) -> (\w+) \[evidence: ([^\]]+)\]", out, re.M)}
+check("auto prints one line per chart: channel and the evidence it came from", rc == 0 and len(lines) == 5 and all(lines.get(k) == v for k, v in want.items()), out)
+rc, out, _ = harness("blueprints")
+check("a fixed channel prints no derivation (control)", rc == 0 and "index channel derived" not in out, out)
 
 # 2b. the per-channel report, and the re-run property -------------------------------------------------------
 rep_block = blk("index report", "index report")
