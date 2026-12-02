@@ -32,7 +32,9 @@
 #
 # A file found this way is not trusted to be about this chart. `verify` requires it to install
 # exactly <oci repo>/<name> at the package's version, so a CompositionDefinition beside a chart for a
-# different reason refuses the release, loudly, instead of shipping inside the wrong chart.
+# different reason refuses the release, loudly, instead of shipping inside the wrong chart. When the
+# file was the parent's and the chart has none of its own, the refusal says so and names both
+# directories (krateo-platformops/.github#144); what is refused, and when, is the same either way.
 #
 # Needs: bash, tar, awk, GNU sed, yq v4.
 set -euo pipefail
@@ -42,12 +44,40 @@ die() {
   exit 1
 }
 
-source_of() { # $1=chart dir
+# Which of the two places held the file: own, parent, or none. `source` prints only the path, and a
+# caller that has the path cannot tell the branches apart -- which is how a chart that ships NO
+# CompositionDefinition, and was handed a neighbour's from the shared parent directory, was refused
+# with a message about an install URL (krateo-keycloak-blueprint: nine siblings inherited `keycloak`'s
+# and `keycloak-operator` was sent to inspect its own, nonexistent, file). Selection is unchanged;
+# this only says where it looked.
+origin_of() { # $1=chart dir
   if [ -f "$1/compositiondefinition.yaml" ]; then
-    printf '%s\n' "$1/compositiondefinition.yaml"
+    echo own
   elif [ -f "$(dirname "$1")/compositiondefinition.yaml" ]; then
-    printf '%s\n' "$(dirname "$1")/compositiondefinition.yaml"
+    echo parent
+  else
+    echo none
   fi
+}
+
+source_of() { # $1=chart dir
+  case "$(origin_of "$1")" in
+    own) printf '%s\n' "$1/compositiondefinition.yaml" ;;
+    parent) printf '%s\n' "$(dirname "$1")/compositiondefinition.yaml" ;;
+  esac
+}
+
+# `verify` is handed only the package, and by then `prepare` has copied an inherited file into the
+# chart directory, so the package looks identical whichever branch supplied it. `prepare` is the last
+# step that knows, so it leaves a note keyed by chart name for `verify` to read when it must refuse.
+# A missing or stale-looking note falls back to the plain wording: the note only ever adds a cause, it
+# never changes what is refused.
+origin_note() { # $1=chart name
+  printf '%s/%s\n' "${SHIP_CD_STATE:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}/ship-cd-origin}" "$1"
+}
+
+chart_name_of() { # $1=chart dir ; Chart.yaml's top-level name, quotes stripped; empty when unreadable
+  { sed -n 's/^name:[[:space:]]*//p' "$1/Chart.yaml" 2>/dev/null || true; } | head -n1 | tr -d "\"'\r " || true
 }
 
 # A .helmignore line that excludes exactly this file: with or without the leading slash, with
@@ -79,6 +109,18 @@ case "$cmd" in
     version="${3:-}"
     src="$(source_of "$d")"
     [ -n "$src" ] || exit 0
+    # Record where the file came from before it is copied over (see origin_note). Always rewritten, so
+    # a note left by an earlier run on this chart cannot outlive the layout it described.
+    cname="$(chart_name_of "$d")"
+    if [ -n "$cname" ]; then
+      note="$(origin_note "$cname")"
+      mkdir -p "$(dirname "$note")"
+      if [ "$(origin_of "$d")" = parent ]; then
+        printf '%s\n%s\n' "$d" "$src" >"$note"
+      else
+        rm -f "$note"
+      fi
+    fi
     # The same stamp release-oci applies to Chart.yaml, so chart and CompositionDefinition carry one
     # number. The file is in the release's own checkout; nothing is written back to the repository.
     if [ -n "$version" ]; then
@@ -115,8 +157,15 @@ case "$cmd" in
     cd_url="$(yq ea -r 'select(.kind == "CompositionDefinition") | .spec.chart.url' <<<"$cd_yaml")"
     cd_ver="$(yq ea -r 'select(.kind == "CompositionDefinition") | .spec.chart.version' <<<"$cd_yaml")"
     want_url="${oci}/${name}"
-    [ "$cd_url" = "$want_url" ] ||
+    if [ "$cd_url" != "$want_url" ]; then
+      note="$(origin_note "$name")"
+      if [ -f "$note" ]; then
+        inh_dir="$(sed -n 1p "$note")"
+        inh_src="$(sed -n 2p "$note")"
+        die "${base}: ${inh_dir} ships no compositiondefinition.yaml of its own, so it inherited ${inh_src}, which installs '${cd_url}', not ${want_url}, where this package is pushed. Give ${inh_dir} its own compositiondefinition.yaml, or move the shared one into the chart that owns it. Refusing to push."
+      fi
       die "${base}: its CompositionDefinition installs '${cd_url}', not ${want_url}, where this package is pushed. Refusing to push."
+    fi
     [ "$cd_ver" = "$version" ] ||
       die "${base}: its CompositionDefinition installs version '${cd_ver}', not ${version}. Refusing to push."
     echo "${base}: carries ${name}/compositiondefinition.yaml installing ${want_url} ${version}"
