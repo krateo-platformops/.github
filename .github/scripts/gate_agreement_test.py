@@ -43,8 +43,10 @@ def void(msg):
 
 def one_pin(text, what, where):
     pins = re.findall(r"uses:\s*krateo-blueprints/charts/%s@([0-9a-f]{40})\b" % re.escape(what), text)
-    if len(pins) != 1:
-        void("expected one commit pin of %s in %s, found %d" % (what, where, len(pins)))
+    # One COMMIT, possibly named more than once: release-oci calls publish-chart once per channel (index_channel:
+    # auto), and every call must be the same commit. Two different commits are still VOID.
+    if len(set(pins)) != 1:
+        void("expected one commit pin of %s in %s, found %d distinct (%d uses)" % (what, where, len(set(pins)), len(pins)))
     return pins[0]
 
 

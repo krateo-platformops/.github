@@ -14,6 +14,7 @@ on:
       - ".github/workflows/chart-images.yaml"
       - ".github/workflows/test-release-oci-index.yaml"
       - ".github/scripts/release_oci_index_test.py"
+      - ".github/scripts/release_oci_index_channel_test.py"
       - ".github/scripts/prune_agreement_test.py"
       - ".github/scripts/gate_agreement_test.py"
       - ".github/scripts/gate_content_test.py"
@@ -25,6 +26,7 @@ on:
       - ".github/workflows/chart-images.yaml"
       - ".github/workflows/test-release-oci-index.yaml"
       - ".github/scripts/release_oci_index_test.py"
+      - ".github/scripts/release_oci_index_channel_test.py"
       - ".github/scripts/prune_agreement_test.py"
       - ".github/scripts/gate_agreement_test.py"
       - ".github/scripts/gate_content_test.py"
@@ -45,6 +47,7 @@ jobs:
           python3 -m venv /tmp/venv
           /tmp/venv/bin/pip install --quiet "pyyaml==6.0.2"
           PYTHONDONTWRITEBYTECODE=1 /tmp/venv/bin/python -I .github/scripts/release_oci_index_test.py .
+          PYTHONDONTWRITEBYTECODE=1 /tmp/venv/bin/python -I .github/scripts/release_oci_index_channel_test.py .
           PYTHONDONTWRITEBYTECODE=1 /tmp/venv/bin/python -I .github/scripts/prune_agreement_test.py .
           PYTHONDONTWRITEBYTECODE=1 /tmp/venv/bin/python -I .github/scripts/gate_agreement_test.py .
           PYTHONDONTWRITEBYTECODE=1 /tmp/venv/bin/python -I .github/scripts/gate_content_test.py .

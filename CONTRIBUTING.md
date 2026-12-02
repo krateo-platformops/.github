@@ -130,7 +130,7 @@ jobs:
       contents: read
       packages: write
     with:
-      index_channel: none # required: blueprints, pages, operators, or none
+      index_channel: none # required: blueprints, pages, operators, auto, or none
       # dry_run: auto (default): a tag push publishes, any other event rehearses; pass 'false' only if this workflow decides releases outside a tag push. Never an empty value.
     # for any channel but none, also pass the publish token by name:
     # secrets:
