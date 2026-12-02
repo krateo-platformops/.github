@@ -1,0 +1,24 @@
+name: values-schema-strip
+description: >-
+  Makes values_schema_strip.py available to a job and outputs its path. The script removes a list of JSON keys from a
+  chart's values.schema.json, schema-aware: property names are kept and default/const/enum/examples are instance data.
+  Run it as: python3 -I "$path" <values.schema.json> <comma-separated-keys>. Other repositories vendor the script at a
+  pinned commit of this repository; see its docstring for the contract.
+
+# Locate mode only, like chart-version-guard and chart-push: a reusable workflow's steps run in the CALLER's checkout,
+# so a path relative to this repository cannot be used; the path is exported from GITHUB_ACTION_PATH instead.
+outputs:
+  path:
+    description: "Absolute path of values_schema_strip.py."
+    value: ${{ steps.locate.outputs.path }}
+runs:
+  using: composite
+  steps:
+    - id: locate
+      shell: bash
+      run: |
+        set -euo pipefail
+        command -v python3 >/dev/null 2>&1 || { echo "::error::values-schema-strip needs 'python3' on the runner"; exit 1; }
+        here="$(cd "${GITHUB_ACTION_PATH}" && pwd -P)"
+        test -f "${here}/values_schema_strip.py" || { echo "::error::values_schema_strip.py is missing from ${here}"; exit 1; }
+        echo "path=${here}/values_schema_strip.py" >> "$GITHUB_OUTPUT"

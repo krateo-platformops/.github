@@ -1,0 +1,52 @@
+# NOT reusable: this repo's own CI for the values-schema-strip action (.github/actions/values-schema-strip), whose script
+# release-oci.yaml's `values_schema_strip` input will run and other repositories vendor. The suite compares the script
+# with the inline statement it replaces, byte for byte and line for line (A), proves the comparison can differ (B),
+# holds the three schema properties (C), the unreadable-input contract (D) and the usage exit (E); the mutation job
+# applies nine one-line mutants, requires each to compile, and requires the arms named for it to fail. The action is
+# then called through `uses:` in locate mode, as release-oci.yaml calls chart-push and chart-version-guard.
+name: test-values-schema-strip
+
+on:
+  pull_request:
+    paths:
+      - ".github/actions/values-schema-strip/**"
+      - ".github/workflows/test-values-schema-strip.yaml"
+      - ".github/workflows/release-oci.yaml"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/actions/values-schema-strip/**"
+      - ".github/workflows/test-values-schema-strip.yaml"
+      - ".github/workflows/release-oci.yaml"
+
+permissions:
+  contents: read
+
+jobs:
+  strip:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: A, B, C, D, E, F
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -I .github/actions/values-schema-strip/values_schema_strip_test.py .
+      - name: Every mutant compiles and is caught by the arms named for it
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -I .github/actions/values-schema-strip/values_schema_strip_test.py . --mutants
+      - name: The action reports a runnable script (locate mode, as release-oci.yaml will call it)
+        id: strip
+        uses: ./.github/actions/values-schema-strip
+      - name: Assert the reported path, and run the script through it
+        env:
+          STRIP: ${{ steps.strip.outputs.path }}
+        run: |
+          set -euo pipefail
+          test -f "$STRIP" && test "$STRIP" -ef "$GITHUB_WORKSPACE/.github/actions/values-schema-strip/values_schema_strip.py"
+          d="$(mktemp -d)"
+          cp .github/scripts/testdata/release-oci-values-schema-strip/chart/values.schema.json "$d/"
+          out="$(python3 -I "$STRIP" "$d/values.schema.json" description)"
+          case "$out" in
+            "values_schema_strip: $d/values.schema.json removed 11 occurrence(s) of [description]: "*) ;;
+            *) echo "::error::unexpected summary: $out"; exit 1 ;;
+          esac
