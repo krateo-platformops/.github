@@ -335,7 +335,9 @@
 #   • it ships one, anything else                         -> blueprints
 # "Ships a CompositionDefinition" is the same question the packaging step already asks (ship-cd.sh `source`: a
 # compositiondefinition.yaml beside Chart.yaml, or in its parent), and the annotation is read from the chart's
-# own source Chart.yaml. Each channel's charts are then put through the index's own content gate for THAT
+# own source Chart.yaml. A CompositionDefinition elsewhere in the repository that installs a chart `auto` derived
+# no-cd for (one two or more levels above it, which that question never reaches) refuses the release, naming both
+# paths, in a dry run too. Each channel's charts are then put through the index's own content gate for THAT
 # channel before anything is pushed, and indexed by one publish-chart call per channel after the push. The
 # calls run one after another, never together: they share the index's single concurrency group, which keeps
 # only one waiting run, so two at once would cancel one. A channel that fails stops the ones after it; the
@@ -1255,6 +1257,53 @@ jobs:
               echo "::error::index_charts selects no chart. To index nothing, call with index_channel: none. Nothing is pushed."
               exit 1
             fi
+          fi
+          # The repository's CompositionDefinitions against what `auto` just derived, two instruments on ONE
+          # question. ship-cd.sh `source` looks only in a chart's own directory and its parent, so a
+          # compositiondefinition.yaml two or more levels up (krateo-keycloak-blueprint: one at the repository
+          # root, charts in helm/keycloak and helm/keycloak-operator) is found for NO chart, and the chart it
+          # names derives operators / no-cd: a blueprint published to the operators index by a green release.
+          # The name check at ship-cd.sh `verify` cannot see it: it compares a file that WAS found, and nothing
+          # was. The selector is deliberately left alone (widening its search changes which file every existing
+          # repository ships, and the chart that OWNS a shared parent file reaches it by the very fallback its
+          # siblings inherit through, so a check before the selector refuses the owner too). So the
+          # contradiction is made unshippable here instead: a CompositionDefinition in the repository that
+          # installs <oci_repo>/<chart>, for a chart that is indexed and derived no-cd, refuses the release,
+          # naming both paths. Only an INDEXED chart: an excluded one reaches no channel, so nothing is
+          # misfiled. The inventory is the whole checkout, not chart_root (the file sits above it), pruned like
+          # chart discovery. Runs in a dry run, which is how a caller finds this. An unreadable file is refused,
+          # never skipped: it might be the one that names the chart.
+          if [ "${INDEX_CHANNEL:-none}" = auto ]; then
+            cd_files=()
+            while IFS= read -r -d '' f; do cd_files+=("${f}"); done < <(find . \( -name .git -o -name node_modules -o -name examples -o -name example -o -name __fixtures__ -o -name fixtures -o -name testdata -o -name test -o -name tests -o -name e2e -o -name sample -o -name samples -o -name docs -o -name templates \) -prune -o -type f -name compositiondefinition.yaml -print0 | sort -z)
+            for f in ${cd_files[@]+"${cd_files[@]}"}; do
+              cd_urls_rc=0
+              cd_urls="$(yq ea -r 'select(.kind == "CompositionDefinition") | .spec.chart.url // ""' "${f}" 2>&1)" || cd_urls_rc=$?
+              if [ "${cd_urls_rc}" -ne 0 ]; then
+                echo "::error::${f}: cannot be read as YAML (${cd_urls}), so it cannot be ruled out as the CompositionDefinition of a chart that derived no-cd. Fix or remove it. Nothing is pushed."
+                exit 1
+              fi
+              for d in "${charts[@]}"; do
+                if [ -n "${channel_of[${d}]}" ] && [ "${evidence_of[${d}]}" = no-cd ] \
+                  && grep -qxF -- "${OCI_REPO%/}/${name_of[${d}]}" <<<"${cd_urls}"; then
+                  # The remedy depends on what the parent holds. A file moved into a parent that other charts
+                  # also sit in is found by EACH of them (ship-cd.sh `source`), and the ones it does not name
+                  # are then refused at `verify`: the advice would trade this silent failure for the loud one.
+                  sibs=0
+                  for d2 in "${charts[@]}"; do
+                    if [ "${d2}" != "${d}" ] && [ "$(dirname "${d2}")" = "$(dirname "${d}")" ]; then sibs=$(( sibs + 1 )); fi
+                  done
+                  if [ "${sibs}" -gt 0 ]; then
+                    if [ "${sibs}" -eq 1 ]; then sib_is="1 other chart sits"; sib_who="it would find"; else sib_is="${sibs} other charts sit"; sib_who="every one of them would find"; fi
+                    fix="Move the file into ${d}, the chart's own directory. Not into its parent $(dirname "${d}"): ${sib_is} there, ${sib_who} that file, and each it does not name is refused at packaging"
+                  else
+                    fix="Move the file into ${d} or into its parent $(dirname "${d}"), where no other chart sits"
+                  fi
+                  echo "::error::${f} is a CompositionDefinition installing ${OCI_REPO%/}/${name_of[${d}]}, but ${d}/Chart.yaml (chart '${name_of[${d}]}') derived evidence=no-cd: it ships none. A chart ships the file in its own directory or in its parent directory and no higher, so this one was not found for it and the chart would be published to the operators index. ${fix}. Nothing is pushed."
+                  exit 1
+                fi
+              done
+            done
           fi
           # What `auto` decided for EVERY chart, and from what, AFTER `index_charts` has narrowed it, so a chart it
           # excluded gets its own line (channel=none evidence=not-in-index_charts) instead of being absent. Absence
