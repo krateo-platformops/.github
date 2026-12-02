@@ -27,11 +27,12 @@ import json, os, re, shutil, subprocess, sys, tarfile, tempfile
 ROOT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else ".")
 TEXT = open(os.path.join(ROOT, ".github", "workflows", "release-oci.yaml")).read()
 FIX = os.path.join(ROOT, ".github", "scripts", "testdata", "release-oci-values-schema-strip")
+STRIP_PY = os.path.join(ROOT, ".github", "actions", "values-schema-strip", "values_schema_strip.py")
 GUARD = os.path.join(ROOT, ".github", "actions", "chart-version-guard", "guard.sh")
 REG = os.environ.get("TEST_REGISTRY", "")
 bad = []
 ARMS_RUN = 0
-EXPECTED_ARMS = 39
+EXPECTED_ARMS = 41
 
 
 def arms_guard(ran):
@@ -78,6 +79,9 @@ def run_strip(chart_dir, keys):
     # `${VALUES_SCHEMA_STRIP}` is referenced under set -u exactly as the step references it: the workflow always
     # exports the variable (empty when the input is unset), so the harness does too.
     env.setdefault("VALUES_SCHEMA_STRIP", "")
+    # The workflow takes this from the pinned values-schema-strip action's `path` output; the harness points it at the
+    # script in this checkout, which is the file that commit holds.
+    env["VALUES_SCHEMA_STRIP_PY"] = STRIP_PY
     return sh('set -euo pipefail\nd=%s\n%s' % (shq(chart_dir), STRIP), env)
 
 
@@ -135,6 +139,12 @@ check("the workflow declares the input, default empty, not required",
       re.search(r"values_schema_strip:\n(?:\s+.*\n)*?\s+required: false\n\s+type: string\n\s+default: ''", TEXT) is not None)
 check("the step reads the input into VALUES_SCHEMA_STRIP",
       "VALUES_SCHEMA_STRIP: ${{ inputs.values_schema_strip }}" in TEXT)
+check("the workflow pins the values-schema-strip action by 40-hex commit, with a `# main <date>` comment, as its sibling actions are",
+      re.search(r"^\s+id: strip\n\s+uses: krateo-platformops/\.github/\.github/actions/values-schema-strip@[0-9a-f]{40} # main 20\d\d-\d\d-\d\d$", TEXT, re.M) is not None)
+check("the step receives the action's path output, and the strip statement runs that file and carries no inline python",
+      "VALUES_SCHEMA_STRIP_PY: ${{ steps.strip.outputs.path }}" in TEXT
+      and 'python3 -I "${VALUES_SCHEMA_STRIP_PY}" "${d}/values.schema.json" "${VALUES_SCHEMA_STRIP}"' in STRIP
+      and "python3 -I -c" not in STRIP and "json.dumps" not in STRIP)
 check("both statements carry BEGIN/END markers",
       "# END values_schema_strip" in TEXT and "# END values_schema_strip refusal" in TEXT)
 

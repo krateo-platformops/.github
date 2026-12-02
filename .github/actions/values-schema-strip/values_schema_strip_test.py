@@ -7,8 +7,9 @@ Arms (each reported by NAME; a failure lists names, never just a count):
                      testdata/inline_3_7_0.py) are run over the same schema, in separate directories, with the same
                      relative path. The files are byte-identical and the printed summary lines are identical, for four
                      key sets and two schemas (the committed fixture, and a generated one with non-ASCII text, a property
-                     called `properties`, a compact layout and every JSON scalar). `A drift` proves the frozen copy IS the
-                     statement still in release-oci.yaml (retire it, with the frozen copy, when that statement moves).
+                     called `properties`, a compact layout and every JSON scalar). The frozen copy is the oracle: it is the
+                     statement release-oci 3.7.0 carried, kept so that a change to the vendored script that changes its
+                     output is seen here (the workflow no longer carries it, so there is no drift arm).
   B  control         A fixture where the two SHOULD differ does: the inline statement asked for `title` against the
                      script asked for `description`. Without it A passes when both paths are broken the same way.
   C  semantics       C1 a values property NAMED like a stripped key survives, with its `required` entry. C2 instance data
@@ -33,8 +34,7 @@ HERE = os.path.join(ROOT, ".github", "actions", "values-schema-strip")
 SCRIPT = os.environ.get("VSS_SCRIPT") or os.path.join(HERE, "values_schema_strip.py")
 INLINE = os.path.join(HERE, "testdata", "inline_3_7_0.py")
 FIXTURE = os.path.join(ROOT, ".github", "scripts", "testdata", "release-oci-values-schema-strip", "chart", "values.schema.json")
-WORKFLOW = os.path.join(ROOT, ".github", "workflows", "release-oci.yaml")
-EXPECTED_ARMS = 33
+EXPECTED_ARMS = 32
 bad, ran = [], []
 
 for p in (SCRIPT, INLINE, FIXTURE):
@@ -98,10 +98,6 @@ for sname, data in SCHEMAS.items():
         check("A same output: %s schema, keys %r: the files are byte-identical" % (sname, keys), read(a) == read(b) and rs == ri == 0)
         check("A same output: %s schema, keys %r: the summary line is identical (%r)" % (sname, keys, oi.decode().strip()[:60]),
               os_ == oi and es == ei and oi.startswith(b"values_schema_strip: values.schema.json removed "))
-wf = open(WORKFLOW, encoding="utf-8").read() if os.path.isfile(WORKFLOW) else ""
-body = open(INLINE, encoding="utf-8").read().strip("\n")
-ind = "\n".join(l[10:] if l.startswith(" " * 10) else l for l in wf.split("\n"))
-check("A drift: the frozen inline copy is the statement still in release-oci.yaml", body in ind)
 
 # ---- B ---------------------------------------------------------------------------------------------------------
 a = put(os.path.join(work, "b-s"), SCHEMAS["fixture"])

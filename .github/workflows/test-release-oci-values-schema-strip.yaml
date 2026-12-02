@@ -1,6 +1,7 @@
 # NOT reusable: this repo's own check of release-oci.yaml's `values_schema_strip` input.
 #
-# The strip statement and the refusal statement are cut out of release-oci.yaml and run as written over committed
+# The strip statement and the refusal statement are cut out of release-oci.yaml and run as written (the strip through
+# values-schema-strip's script, whose path the workflow takes from the pinned action) over committed
 # fixtures, followed by a real `helm package` (A: the strip works inside the .tgz; B: unset leaves it byte-identical;
 # C: unset leaves the package CONTENTS identical, compared by chart-version-guard's guard.sh against a registry, never
 # by .tgz bytes; D: a chart that ships a compositiondefinition*.yaml is refused naming the chart and the file, and the
@@ -17,6 +18,7 @@ on:
       - ".github/scripts/release_oci_values_schema_strip_test.py"
       - ".github/scripts/testdata/release-oci-values-schema-strip/**"
       - ".github/actions/chart-version-guard/guard.sh"
+      - ".github/actions/values-schema-strip/**"
   push:
     branches:
       - main
@@ -26,13 +28,14 @@ on:
       - ".github/scripts/release_oci_values_schema_strip_test.py"
       - ".github/scripts/testdata/release-oci-values-schema-strip/**"
       - ".github/actions/chart-version-guard/guard.sh"
+      - ".github/actions/values-schema-strip/**"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  strip:
+  strip-integration:
     runs-on: ubuntu-latest
     services:
       registry:
