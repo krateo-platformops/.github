@@ -283,6 +283,159 @@ inferred. Any **non-library** chart that does not render is still refused, uncha
 the version that carries this to callers: the change landed in `chart-images.yaml` and `3.2.0` is the
 pin bump that lets a caller of `release-oci.yaml` see it.
 
+## 6. An end-to-end migration, as a checklist
+
+Sections 1-5 map inputs. This section is the order of work that took one repository from a
+repository-local `release-tag.yaml` to a published release on the shared path. The repository is
+`krateo-blueprints/krateo-keycloak-blueprint`, which has two charts in two channels
+(`helm/keycloak` to `blueprints`, `helm/keycloak-operator` to `operators`). It was migrated on
+`index_channel: auto` on 2026-12-02. **Line numbers in this section are read at tag `3.6.0`
+(`36959c09771caaa981bb4b51816ccc15fec844d1`)**, not at `3.2.0` like the sections above. The
+rehearsal record is that repository's PR #34 and scratch PR #36.
+
+Each step names what went wrong when it was skipped, because the failures are what make the steps
+worth keeping.
+
+### 6.1 Before writing any workflow: where is the CompositionDefinition?
+
+`ship-cd.sh` looks for `<chart dir>/compositiondefinition.yaml`, then for one in the chart directory's
+**parent**, and never higher (`.github/actions/chart-version-guard/ship-cd.sh:22`, `:48-49`). A
+repository-local release often staged the file itself (krateo-keycloak-blueprint's old release ran
+`cp compositiondefinition.yaml helm/keycloak/compositiondefinition.yaml`). The shared release does not
+stage it. So **a CompositionDefinition two or more levels above its chart worked for every past release
+and fails at exactly the moment of migration.**
+
+Before `3.6.0`, that failure was **silent**: `index_channel: auto` derived `evidence=no-cd` for the chart,
+and the release went **green** into the **operators** index. Since `3.6.0` it is refused
+(`release-oci.yaml:1348`), and the message names both paths. Do not rely on the refusal. Check first:
+
+```sh
+# every CompositionDefinition, and the chart(s) that can reach it (own dir, or parent)
+git ls-files '*compositiondefinition.yaml'
+git ls-files '*Chart.yaml'
+```
+
+If a CompositionDefinition is not in its chart's directory, `git mv` it there. Put it in the chart's
+**own** directory, not the parent, when the parent holds another chart: every chart in that directory
+would find the file, and each chart it does not name is refused at packaging. Then delete the local
+staging step and fix the README's apply instructions. Point them at the stamped file attached to each
+GitHub release, not the unstamped repository copy.
+
+### 6.2 Make the chart render at its defaults, or give it `ci/*-values.yaml`
+
+The image gate renders each chart with only its own `ci/*-values.yaml`
+(`.github/workflows/chart-images.yaml:380`). A chart whose defaults do not render (a required value
+with no default) fails the release before anything is pushed. Add `helm/<chart>/ci/render-values.yaml`
+with the smallest valid values, and a `.helmignore` line `ci/` so the file stays out of the package.
+(`krateo-keycloak-realm` needed this: `parentClient.redirectUris` has no default.)
+
+### 6.3 Rehearse from a draft PR, not a dispatch
+
+`workflow_dispatch` only runs a workflow that is already on the default branch, so a new caller
+cannot be rehearsed that way before it is merged. A `pull_request` trigger runs from the PR's own
+branch. Open a **draft** PR whose caller is the future `release.yaml`, triggered on `pull_request`:
+
+```yaml
+on:
+  pull_request:
+jobs:
+  rehearse:
+    uses: krateo-platformops/.github/.github/workflows/release-oci.yaml@<40-hex> # X.Y.Z
+    permissions:
+      contents: read
+      packages: write          # release-oci's jobs inherit it; a caller cannot grant less and still run
+    with:
+      chart_version: "0.4.3"   # REHEARSAL ONLY: remove when this becomes release.yaml
+      dry_run: "true"          # a string; explicit, so a later tag trigger cannot publish from this file
+      index_channel: auto
+      index_charts: "keycloak keycloak-operator"
+      oci_repo: oci://ghcr.io/krateo-blueprints/charts   # the default is krateo-platformops: wrong org here
+    secrets:
+      charts_publish_token: ${{ secrets.PACKAGES_TOKEN }}
+```
+
+- **`chart_version` is required in a rehearsal.** Empty, it falls back to the ref
+  (`release-oci.yaml:790`, `CHART_VERSION="${CHART_VERSION_INPUT:-${GITHUB_REF_NAME}}"`). On a pull
+  request the ref is `<n>/merge`, and release-preflight refuses: `release version '34/merge' is not a
+  plain X.Y.Z`. Use the unpublished version you will actually cut, so the stamp checks see real values.
+- **The pin comment must be true.** The org pinned-uses lint accepts `# X.Y.Z`, `# main YYYY-MM-DD` or
+  `# floating: …`, and refuses `# floating` on a 40-hex pin. A rehearsal against an **unmerged** commit
+  has no honest passing form. Leave pinned-uses red on the draft rather than write `# main` for a commit
+  that is not on main.
+
+### 6.4 What a rehearsal can and cannot prove
+
+A dry run stops before any push. `collect`, `publish-index-blueprints`, `publish-index-pages`,
+`publish-index-operators` and `index-report` are all gated on `dry_run != 'true'`
+(`release-oci.yaml:1835-1837` and the jobs from `:1922` to `:1967`). **No rehearsal exercises the index
+half of the release.** The first real tag is its first execution. Assert in a rehearsal:
+
+- the rehearse job's **conclusion** AND the `derivation` output, **together**. A green run with a wrong
+  derivation is the defect, not a pass. Label such a run in the PR body so it is never cited as a pass.
+- the per-chart `derive: chart=… channel=… evidence=…` lines, **anchored on the log's timestamp
+  prefix**. The log also echoes the workflow's own shell source (`release-oci.yaml:1366`), so an
+  unanchored count includes the program.
+- every index job as **positively `skipped`** in the jobs API (`gh api repos/<o>/<r>/actions/runs/<id>/jobs`),
+  not inferred from its absence.
+- GHCR: the rehearsed version is **absent**, and the previous version is present as a control.
+
+Read job logs with `gh run view <run> --job <id> --log`. `gh api …/logs --allow-escape-sequences` does
+not exist on every `gh` (absent on 2.86.0). A script using it fails as an empty read and never
+reaches its assertion.
+
+A useful three-arm record when the CompositionDefinition moves:
+
+1. **BEFORE:** the old layout on the old pin, to record whatever it does today. Expected: green.
+2. **REFUSAL:** the old layout on a pin that refuses it.
+3. **MOVED:** the new layout, giving the right derivation and green.
+
+### 6.5 Convert the rehearsal into the release
+
+- Trigger on `push: tags: ["[0-9]+.[0-9]+.[0-9]+"]` only, and pin a **tag**. Do not pin a real release to
+  an untagged commit.
+- **Remove `chart_version`.** A real release takes its version from the tag. A leftover hardcode stamps
+  every future release with one number while looking correct, and a published version is immutable.
+  Check its absence with a **paired control**, on the committed file:
+  ```sh
+  S=$(git rev-parse HEAD); f=.github/workflows/release.yaml
+  absent=$(git show "${S}:${f}" | grep -c chart_version || true)    # must be 0
+  control=$(git show "${S}:${f}" | grep -c index_channel || true)   # must be > 0, else the check is INVALID
+  ```
+  A comment that mentions `chart_version` counts too. Reword it.
+- Remove `dry_run` (the default `auto` publishes on a tag push) and any rehearsal-only job.
+- Keep, as caller jobs:
+  - a `preflight` that the commit's lint run concluded success, which release-oci `needs`;
+  - a `packages-are-our-charts` that the `release-oci-charts` artifact is exactly the expected archives,
+    each declaring its name and version;
+  - a `release-assets` that attaches the stamped CompositionDefinition to the GitHub release
+    (release-oci is `contents: read`).
+- Delete `release-tag.yaml` and anything that asserted it, such as a local `check-chart-push.py`.
+
+### 6.6 Assert on the published artefacts, not on the run
+
+A green run and "published" in `index-report` are the workflow's opinion of itself. Check what was
+published:
+
+- **GHCR:** the new version of every chart is present. The previous version is present (control), and
+  an impossible version is absent (control).
+- **Each channel's served index lists the version**, with `sources:` naming the repository. Read the index
+  at `https://krateo-blueprints.github.io/charts/<channel>/index.yaml`, the file the Marketplace reads.
+  "Resolves anonymously from GHCR" and "the index lists it" are different claims.
+  `krateo-openstack-blueprint` had only the first one true from 2026-10-09 to 0.3.36: every release
+  succeeded while the Marketplace installed 0.2.0.
+- **Cross-channel absence:** each chart is **not** listed in the other channels' indexes. Without
+  this, "each index lists its chart" is also satisfied by publishing everything everywhere, and that
+  is the one thing `auto` exists to decide.
+- **Bytes:** the archive the index points at is byte-identical (sha256) to `helm pull` from GHCR.
+- **Version came from the tag:** `Chart.yaml` inside the published archive reads the tag's version. This
+  checks the effect, which the absence-grep in 6.5 cannot.
+- **Content, for the consumer:** `helm template` the previous and new versions at the same values and
+  diff them. Mask values a chart generates per render (random passwords, secrets) before diffing, and
+  never print them. When nothing functional changed, say so: consumers then need no pin change.
+
+An extractor that finds nothing in a multi-megabyte index is more likely broken than right. Give it a
+must-be-present control (a chart and version you know is listed) before trusting an absence.
+
 ## Re-reading this file
 
 The facts above were read once, at one commit. Two of them are the kind that move: the narrow
