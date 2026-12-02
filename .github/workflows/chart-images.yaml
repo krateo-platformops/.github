@@ -335,7 +335,11 @@ jobs:
             lit_re="${cap_re}"'[[:space:](]*("[^"]+"|'"'"'[^'"'"']+'"'"'|`[^`]+`)'
             # `|| true` for the same reason as `floor` above: grep exits 1 on no match, the normal case.
             cap_calls="$( { grep -aoE "${cap_re}" "$flat" || true; } | wc -l | tr -d ' ')"
-            cap_lits="$( { grep -aoE "${lit_re}" "$flat" || true; } | sed -E 's/^.*\.Has[[:space:](]*//; s/^.//; s/.$//' )"
+            # The piped spelling, `"name" | .Capabilities.APIVersions.Has`, is valid Go template and gates
+            # exactly like the ordinary one, so the name is read from BEFORE the call as well.
+            pipe_re='("[^"]+"|'"'"'[^'"'"']+'"'"'|`[^`]+`)[[:space:]]*\|[[:space:]]*'"${cap_re}"
+            cap_lits="$( { { grep -aoE "${lit_re}" "$flat" || true; } | sed -E 's/^.*\.Has[[:space:](]*//; s/^.//; s/.$//'
+                           { grep -aoE "${pipe_re}" "$flat" || true; } | sed -E 's/[[:space:]]*\|.*$//; s/^.//; s/.$//'; } )"
             apiargs=(); apinames=""
             while IFS= read -r cap; do
               [ -n "$cap" ] || continue

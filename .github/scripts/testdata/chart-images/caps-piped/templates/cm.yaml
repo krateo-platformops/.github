@@ -5,5 +5,5 @@ metadata:
 data:
   note: the capability name is piped into Has, so it follows the call instead of trailing it
 {{- if ("example.invalid/piped" | .Capabilities.APIVersions.Has) }}
-  image: registry.invalid/piped-never-seen:1.0.0
+  image: registry.invalid/piped-seen:1.0.0
 {{- end }}

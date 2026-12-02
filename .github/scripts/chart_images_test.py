@@ -35,7 +35,7 @@ ARMS_RUN = 0
 # The number of arms this suite runs. A suite that silently stops running an arm looks exactly like a suite that
 # passed, so the count is declared here and compared with the number actually executed (arms_guard, at the end).
 # Adding or removing an arm means changing this number in the same commit, on purpose. Idea: oasgen-provider.
-EXPECTED_ARMS = 33
+EXPECTED_ARMS = 34
 
 
 def arms_guard(ran):
@@ -265,10 +265,17 @@ expect("api-versions: a computed argument is reported, not passed off as covered
        rc == 0 and "::warning::caps-dynamic: 1 use(s) of .Capabilities.APIVersions.Has have no literal argument after them" in out
        and "never-seen" not in out, out)
 
+# The piped spelling renders and gates like the ordinary one (helm itself, below), so the name must be DECLARED.
+# The assertion on silence matters: against the code before this change the fixture produced no warning at all,
+# which is what made it dangerous; a loud miss would be a different, lesser bug.
+pw, _, _pr = helm_images(os.path.join(FIX, "caps-piped"))
+pd, _, _ = helm_images(os.path.join(FIX, "caps-piped"), "--api-versions", "example.invalid/piped")
+expect("api-versions: control, the piped guard hides its image until the name is declared (fixture can express it)",
+       pw == [] and pd == ["registry.invalid/piped-seen:1.0.0"], f"{pw} {pd}")
 rc, out = gate_in(one("caps-piped"))
-expect("api-versions: the piped spelling is unmatched but ACCOUNTED for, never silent",
-       rc == 0 and "::warning::caps-piped: 1 use(s) of .Capabilities.APIVersions.Has have no literal argument after them" in out
-       and "piped-never-seen" not in out, out)
+expect("api-versions: a name PIPED into the call is declared and its image checked",
+       rc == 0 and "declaring 1 API version(s)" in out and "example.invalid/piped" in out
+       and "  OK      registry.invalid/piped-seen:1.0.0" in out and "::warning::" not in out, out)
 
 shutil.rmtree(tmp)
 arms_guard(ARMS_RUN)
