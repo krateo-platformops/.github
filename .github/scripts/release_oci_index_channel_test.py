@@ -19,7 +19,7 @@ ROOT = sys.argv[1] if len(sys.argv) > 1 else "."
 TEXT = open(os.path.join(ROOT, ".github", "workflows", "release-oci.yaml")).read()
 bad = []
 ARMS = 0
-EXPECTED_ARMS = 48
+EXPECTED_ARMS = 50
 
 
 def blk(begin, end):
@@ -178,6 +178,11 @@ check("a chart index_charts excludes gets its own line, not an absence", rc == 0
       and all(v == ("none", "not-in-index_charts") for k, v in d.items() if k != "app"), out)
 rc, out, _ = harness("blueprints")
 check("a fixed channel prints no derivation (control)", rc == 0 and "derive:" not in out, out)
+for ch in ("blueprints", "none"):
+    rc, out, _ = harness(ch)
+    o = open(f"{work}/out").read()
+    m = re.findall(r"^derivation=(.*)$", o, re.M)
+    check(f"{ch}: the derivation OUTPUT is exactly {{}} and parses (a caller's fromJSON must not fail)", rc == 0 and m == ["{}"] and json.loads(m[0]) == {}, o)
 
 # 2b. the per-channel report, and the re-run property -------------------------------------------------------
 rep_block = blk("index report", "index report")

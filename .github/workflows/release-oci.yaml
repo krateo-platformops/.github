@@ -1273,6 +1273,10 @@ jobs:
               derivation="$(jq -c --arg n "${name_of[${d}]}" --arg c "${dch}" --arg e "${dev}" '. + {($n): {channel: $c, evidence: $e}}' <<< "${derivation}")"
             done
             echo "derivation=${derivation}" >> "${GITHUB_OUTPUT:-/dev/null}"
+          else
+            # Always a valid JSON document: the output's contract says {} otherwise, and a caller's fromJSON('')
+            # does not fail gracefully, it errors the whole expression on a release that was otherwise fine.
+            echo "derivation={}" >> "${GITHUB_OUTPUT:-/dev/null}"
           fi
           # END index selection
 
