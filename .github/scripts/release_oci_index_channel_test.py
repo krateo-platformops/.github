@@ -19,7 +19,7 @@ ROOT = sys.argv[1] if len(sys.argv) > 1 else "."
 TEXT = open(os.path.join(ROOT, ".github", "workflows", "release-oci.yaml")).read()
 bad = []
 ARMS = 0
-EXPECTED_ARMS = 64
+EXPECTED_ARMS = 65
 
 
 def blk(begin, end):
@@ -249,12 +249,18 @@ check("silent case: a CompositionDefinition two levels above the chart it names 
       and "Nothing is pushed" in out and "keycloak-operator/Chart.yaml" not in out, out)
 check("silent case: with siblings in the parent the remedy names ONLY the chart's own directory and says why not the parent",
       rc != 0 and "Move the file into helm/keycloak, the chart's own directory. Not into its parent helm" in out
-      and "or into its parent" not in out and "or its parent" not in out, out)
+      and "or into its parent" not in out and "or its parent" not in out
+      and "1 other chart sits there, it would find that file" in out and "chart(s)" not in out, out)
 rc, out = run_sel(silent, SILENT_DIRS, channel="blueprints")
 check("silent case, control: a fixed channel derives nothing, so the same files are accepted", rc == 0, out)
 rc, out = run_sel(silent, SILENT_DIRS, charts_sel="keycloak-operator")
 check("silent case, control: the chart the file names is not indexed (index_charts), so nothing is misfiled and it is accepted",
       rc == 0 and "derive: chart=keycloak channel=none evidence=not-in-index_charts" in out, out)
+three = mkrepo({"compositiondefinition.yaml": cd_yaml("keycloak"), "helm/keycloak/Chart.yaml": chart_yaml("keycloak"),
+                "helm/a/Chart.yaml": chart_yaml("a"), "helm/b/Chart.yaml": chart_yaml("b")})
+rc, out = run_sel(three, ["helm/keycloak", "helm/a", "helm/b"])
+check("silent case: the sibling count is grammatical (2 other charts sit there, every one of them would find / 1 other chart sits there, it would find)",
+      rc != 0 and "2 other charts sit there, every one of them would find that file" in out and "chart(s)" not in out, out)
 lone = mkrepo({"compositiondefinition.yaml": cd_yaml("keycloak"), "helm/keycloak/Chart.yaml": chart_yaml("keycloak")})
 rc, out = run_sel(lone, ["helm/keycloak"])
 check("silent case: with no other chart in the parent the remedy offers the chart's directory AND its parent",

@@ -1294,7 +1294,8 @@ jobs:
                     if [ "${d2}" != "${d}" ] && [ "$(dirname "${d2}")" = "$(dirname "${d}")" ]; then sibs=$(( sibs + 1 )); fi
                   done
                   if [ "${sibs}" -gt 0 ]; then
-                    fix="Move the file into ${d}, the chart's own directory. Not into its parent $(dirname "${d}"): ${sibs} other chart(s) sit there, every one of them would find that file, and each it does not name is refused at packaging"
+                    if [ "${sibs}" -eq 1 ]; then sib_is="1 other chart sits"; sib_who="it would find"; else sib_is="${sibs} other charts sit"; sib_who="every one of them would find"; fi
+                    fix="Move the file into ${d}, the chart's own directory. Not into its parent $(dirname "${d}"): ${sib_is} there, ${sib_who} that file, and each it does not name is refused at packaging"
                   else
                     fix="Move the file into ${d} or into its parent $(dirname "${d}"), where no other chart sits"
                   fi
