@@ -341,12 +341,17 @@ jobs:
               [ -n "$cap" ] || continue
               apiargs+=(--api-versions "$cap"); apinames="${apinames:+${apinames}, }${cap}"
             done < <(printf '%s\n' "$cap_lits" | sort -u)
+            # The accounting that makes this self-checking: every occurrence of the call is either a name read
+            # as a literal or counted here, so a spelling nobody anticipated (the piped form, `"x" | ...Has`,
+            # was one) shows up as an unaccounted occurrence and is announced, instead of being a guard whose
+            # block never rendered with nothing printed. Widening the regex would close one spelling and leave
+            # the class open; this closes the class.
             cap_nonlit=$(( cap_calls - $(printf '%s\n' "$cap_lits" | grep -c . || true) ))
             if [ "${#apiargs[@]}" -gt 0 ]; then
               echo "${name}: declaring $(( ${#apiargs[@]} / 2 )) API version(s) its templates ask about: ${apinames}"
             fi
             if [ "$cap_nonlit" -gt 0 ]; then
-              echo "::warning::${name}: ${cap_nonlit} use(s) of .Capabilities.APIVersions.Has take a non-literal argument, which cannot be read without rendering, so what they guard may not have been rendered and its images not checked. Pass a literal, or give the chart a ci/*-values.yaml that does not depend on the capability."
+              echo "::warning::${name}: ${cap_nonlit} use(s) of .Capabilities.APIVersions.Has have no literal argument after them (a computed name, a variable, or a piped one), which cannot be read without rendering, so what they guard may not have been rendered and its images not checked. Pass a literal, or give the chart a ci/*-values.yaml that does not depend on the capability."
             fi
 
             # A chart whose DEFAULTS are not a valid configuration supplies the smallest one that
