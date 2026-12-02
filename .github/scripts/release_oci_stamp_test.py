@@ -125,9 +125,9 @@ pushdef = script.find("push_chart() {")
 checks.append(("the dry-run exit comes before push_chart is defined", 0 <= dry < pushdef))
 checks.append(("the stamp check comes before push_chart is defined", 0 <= script.find("# BEGIN stamp check") < pushdef))
 checks.append(("Chart.yaml is stamped with a global, unanchored substitution",
-               re.search(r'sed -i "s/CHART_VERSION/\$\{CHART_VERSION\}/g; s/SOURCE_REF/\$\{CHART_VERSION\}/g" "\$\{d\}/Chart.yaml"', script) is not None))
+               re.search(r'sed -i "s/CHART_VERSION/\$\{CHART_VERSION\}/g; s/SOURCE_REF/\$\{CHART_VERSION\}/g" "\$\{d\}/Chart.yaml"', script) is not None))  # sed-i-ok: asserts the workflow's text (Linux), never runs it
 checks.append(("values.yaml is stamped with a global, unanchored substitution",
-               re.search(r'sed -i "s/CHART_VERSION/\$\{CHART_VERSION\}/g" "\$\{d\}/values.yaml"', script) is not None))
+               re.search(r'sed -i "s/CHART_VERSION/\$\{CHART_VERSION\}/g" "\$\{d\}/values.yaml"', script) is not None))  # sed-i-ok: asserts the workflow's text (Linux), never runs it
 checks.append(("no substitution is anchored on a version key",
                re.search(r's/[A-Za-z_]*[Vv]ersion:\s*CHART_VERSION', script) is None))
 upload = [st for st in jobs["package-and-push"]["steps"] if st.get("name") == "Upload the packages"]

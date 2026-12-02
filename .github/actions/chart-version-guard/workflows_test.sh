@@ -17,6 +17,13 @@ trap 'rm -rf "$tmp"' EXIT
 run_id="$(date +%s)-$$"
 fail=0
 
+# In-place edit that runs on GNU and BSD sed. The bare in-place flag is GNU-only: BSD takes the script as its suffix.
+sed_inplace() { # $1=script $2=file
+  local t
+  t="$(mktemp "$2.XXXXXX")" || return 1
+  cp -p "$2" "$t" && sed "$1" "$2" >"$t" && mv "$t" "$2" || { rm -f "$t"; return 1; }
+}
+
 step() { # $1=workflow file $2=job $3=step name
   local s
   s="$(yq ".jobs[\"$2\"].steps[] | select(.name == \"$3\") | .run" "$root/.github/workflows/$1")"
@@ -148,7 +155,7 @@ fi
 changed="$tmp/src-changed"
 cp -R "$src" "$changed"
 printf '  extra: changed\n' >>"$changed/charts/other/templates/cm.yaml"
-sed -i 's/^version: 0.1.0/version: 0.1.1/' "$changed/charts/app/Chart.yaml"
+sed_inplace 's/^version: 0.1.0/version: 0.1.1/' "$changed/charts/app/Chart.yaml"
 CV=3.1.33 SHA=3333333333333333333333333333333333333333
 release "$changed"
 expect "release: a template changed without a bump: refused, nothing pushed" fail \
@@ -158,7 +165,7 @@ expect "release: ... the bumped chart was not pushed either" any "=$(digest app 
 
 appv="$tmp/src-appv"
 cp -R "$src" "$appv"
-sed -i 's/^appVersion: "1.0.0"/appVersion: "1.0.1"/' "$appv/charts/app/Chart.yaml"
+sed_inplace 's/^appVersion: "1.0.0"/appVersion: "1.0.1"/' "$appv/charts/app/Chart.yaml"
 release "$appv"
 expect "release: appVersion changed without a bump: refused" fail \
   "+app-0.1.0.tgz (published with different contents)" "+changed:           Chart.yaml" "+appVersion: 1.0.1" "-Pushing"
@@ -172,7 +179,7 @@ OCI="$ns"
 
 crds="$tmp/src-crds"
 cp -R "$src" "$crds"
-sed -i 's/^version: 0.1.0/version: 0.1.1/' "$crds/charts/app-crds/Chart.yaml"
+sed_inplace 's/^version: 0.1.0/version: 0.1.1/' "$crds/charts/app-crds/Chart.yaml"
 CV=3.1.34 SHA=4444444444444444444444444444444444444444
 release "$crds"
 expect "release: only the CRD chart bumped: it is pushed, its skipped app chart does not hold it back" 0 \
@@ -266,8 +273,8 @@ expect "cd: the same version with a changed template: refused, nothing pushed" f
 
 builder_next="$tmp/src-builder-next"
 cp -R "$builder_changed" "$builder_next"
-sed -i 's/^version: 0.4.0/version: 0.4.1/' "$builder_next/Chart.yaml"
-sed -i 's/version: 0.4.0/version: 0.4.1/' "$builder_next/compositiondefinition.yaml"
+sed_inplace 's/^version: 0.4.0/version: 0.4.1/' "$builder_next/Chart.yaml"
+sed_inplace 's/version: 0.4.0/version: 0.4.1/' "$builder_next/compositiondefinition.yaml"
 CV=0.4.1 SHA=9999999999999999999999999999999999999999
 release "$builder_next"
 expect "cd: the next version is pushed carrying its CompositionDefinition" 0 \
@@ -353,7 +360,7 @@ expect "pr: a template changed without a bump: fails, naming chart, version and 
   "+changed:           templates/cm.yaml" "+./charts/app: 0.1.1 is not published yet"
 bumped="$tmp/src-bumped"
 cp -R "$changed" "$bumped"
-sed -i 's/^version: 0.2.0/version: 0.2.1/' "$bumped/charts/other/Chart.yaml"
+sed_inplace 's/^version: 0.2.0/version: 0.2.1/' "$bumped/charts/other/Chart.yaml"
 pr_check "$bumped"
 expect "pr: the same change with a bump: passes" 0 "+./charts/other: 0.2.1 is not published yet" "+0 refused"
 pr_check "$src_tag"

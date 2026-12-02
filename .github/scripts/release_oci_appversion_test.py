@@ -411,7 +411,7 @@ checks = [
     ("it reads the expectations the push step emitted", "appversion_expect" in str(verify.get("env", {}))),
     ("it takes no credential of its own", not re.search(r"secrets\.|REGISTRY_PASSWORD", str(verify.get("env", {})))),
     ("the appVersion source is read BEFORE Chart.yaml is stamped",
-     0 <= push_script.find("# BEGIN appVersion source") < push_script.find('sed -i "s/CHART_VERSION/')),
+     0 <= push_script.find("# BEGIN appVersion source") < push_script.find('sed -i "s/CHART_VERSION/')),  # sed-i-ok: asserts the workflow's text (Linux), never runs it
     ("the app-version input gate comes before push_chart is defined",
      0 <= push_script.find("# BEGIN app-version input gate") < push_script.find("push_chart() {")),
     ("the gate reads the app_version INPUT, not only the resolved value", "APP_VERSION_INPUT" in GATE),
