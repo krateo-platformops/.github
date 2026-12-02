@@ -285,10 +285,13 @@ blind = mkrepo({"manifests/compositiondefinition-probe.yaml": cd_yaml("probe"), 
 rc, out = run_sel(blind, ["chart"])
 check("blind case: a differently-named CompositionDefinition (manifests/compositiondefinition-probe.yaml) naming a no-cd chart REFUSES",
       rc != 0 and "./manifests/compositiondefinition-probe.yaml" in out and "chart/Chart.yaml" in out and "evidence=no-cd" in out, out)
-two = mkrepo({"chart/compositiondefinition.yaml": cd_yaml("probe"), "manifests/compositiondefinition-probe.yaml": cd_yaml("probe"),
+# The estate's real shape: the packaged copy installs from the OCI registry, the applied copy from an in-cluster chart
+# server, DELIBERATELY (a lab iterating on an unpublished chart must not have to publish it first).
+lab_cd = cd_yaml("probe").replace(f"{OCI}/probe", "http://chartrepo.openstack.svc.cluster.local/probe-1.0.0.tgz")
+two = mkrepo({"chart/compositiondefinition.yaml": cd_yaml("probe"), "manifests/compositiondefinition-probe.yaml": lab_cd,
               "chart/Chart.yaml": chart_yaml("probe")})
 rc, out = run_sel(two, ["chart"])
-check("two copies (regression control): an in-chart copy AND a differently-named copy both naming the chart derives cd and is NOT refused (no multiple-match rule)",
+check("two copies (regression control): an in-chart copy AND a differently-named copy of the same chart from a different chart source derives cd and is NOT refused (no multiple-match rule)",
       rc == 0 and "derive: chart=probe channel=blueprints evidence=cd" in out, out)
 pruned2 = mkrepo({"testdata/compositiondefinition-probe.yaml": cd_yaml("probe"), "tests/compositiondefinition-probe.yaml": cd_yaml("probe"),
                   "chart/Chart.yaml": chart_yaml("probe")})
