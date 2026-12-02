@@ -310,7 +310,9 @@
 #     `description` would silently empty `kubectl explain` and the portal's generated form, with every check here
 #     green. The refusal runs in a dry run too.
 # Both statements are the `# BEGIN values_schema_strip` and `# BEGIN values_schema_strip refusal` blocks and are run
-# as written by the test above.
+# as written by the test above. The removal itself is .github/actions/values-schema-strip/values_schema_strip.py, run
+# through the pinned action's `path` output; its traversal is derived from JSON Schema semantics and is consumed by
+# other repositories, so it lives in one file rather than in a heredoc.
 #
 # Version ranges are refused in vendored mode. Measured scope: a census on 2026-12-01 parsed 96 candidate
 # Chart.yaml files across krateo-platformops, krateo-agentiko and krateo-blueprints and found ranges in exactly
@@ -920,6 +922,14 @@ jobs:
         id: index-gate
         uses: krateo-blueprints/charts/.github/actions/index-gate@cf6280d1bd70b0bce31eea55cfb7d2aebd5102fc # main 2026-12-01
 
+      # values_schema_strip.py, located (a reusable workflow's steps run in the CALLER's checkout, so a path in this
+      # repository cannot be used). Pinned by commit like the two actions above; the script is the algorithm the
+      # `# BEGIN values_schema_strip` statement below runs, and krateo-platformops/installer vendors it from the same
+      # commit. A change to the script reaches release-oci by moving this pin.
+      - name: Values schema strip
+        id: strip
+        uses: krateo-platformops/.github/.github/actions/values-schema-strip@b11a7940415398e80ab669519917a2f3aab83ef4 # main 2026-12-02
+
       - name: Discover, version, package & push every first-class chart
         id: release
         env:
@@ -946,6 +956,7 @@ jobs:
           INDEX_GATE: ${{ steps.index-gate.outputs.path }}
           VENDORED_DEPENDENCIES: ${{ inputs.vendored_dependencies }}
           VALUES_SCHEMA_STRIP: ${{ inputs.values_schema_strip }}
+          VALUES_SCHEMA_STRIP_PY: ${{ steps.strip.outputs.path }}
         run: |
           set -euo pipefail
           if [ ! -d "${CHART_ROOT:-.}" ]; then
@@ -1081,37 +1092,7 @@ jobs:
             # `description` is kept (dropping it would break `required` and every values file that sets it), and
             # default/const/enum/examples hold instance data, which is not touched.
             if [ -n "${VALUES_SCHEMA_STRIP//[[:space:],]/}" ] && [ -f "${d}/values.schema.json" ]; then
-              # shellcheck disable=SC2016 # `$defs` is a JSON Schema keyword inside the python source, not a shell variable
-              python3 -I -c '
-          import json, sys
-          path, keys = sys.argv[1], {k.strip() for k in sys.argv[2].split(",") if k.strip()}
-          NAMES = {"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"}
-          DATA = {"default", "const", "enum", "examples"}
-          removed = 0
-          def walk(node, is_names=False):
-              global removed
-              if isinstance(node, list):
-                  return [walk(x) for x in node]
-              if not isinstance(node, dict):
-                  return node
-              out = {}
-              for k, v in node.items():
-                  if not is_names and k in keys:
-                      removed += 1
-                      continue
-                  out[k] = v if (not is_names and k in DATA) else walk(v, not is_names and k in NAMES)
-              return out
-          try:
-              raw = open(path, encoding="utf-8").read()
-              new = walk(json.loads(raw))
-          except (OSError, ValueError) as e:
-              print("::error::values_schema_strip: cannot read %s as JSON: %s. Nothing is packaged or pushed." % (path, e))
-              sys.exit(1)
-          text = json.dumps(new, indent=2, ensure_ascii=False) + "\n"
-          json.loads(text)
-          open(path, "w", encoding="utf-8").write(text)
-          print("values_schema_strip: %s removed %d occurrence(s) of [%s]: %d -> %d bytes" % (path, removed, ", ".join(sorted(keys)), len(raw.encode("utf-8")), len(text.encode("utf-8"))))
-              ' "${d}/values.schema.json" "${VALUES_SCHEMA_STRIP}"
+              python3 -I "${VALUES_SCHEMA_STRIP_PY}" "${d}/values.schema.json" "${VALUES_SCHEMA_STRIP}"
             fi
             # END values_schema_strip
             if [ "${VENDORED_DEPENDENCIES}" = true ]; then
