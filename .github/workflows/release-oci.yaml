@@ -507,7 +507,7 @@ on:
 
     secrets:
       charts_publish_token:
-        description: "CHARTS_PUBLISH_TOKEN, required for any index_channel but none (auto included). Checked for presence and shape only, never used here."
+        description: "A token with write access to the chart index registry (PACKAGES_TOKEN by convention). Required for any index_channel but none (auto included). Checked for presence and shape only, never used here."
         required: false
 
 permissions:
@@ -663,7 +663,7 @@ jobs:
             exit 0
           fi
           if [ -z "${CHARTS_PUBLISH_TOKEN}" ]; then
-            echo "::error::index_channel ${INDEX_CHANNEL} needs the charts_publish_token secret (CHARTS_PUBLISH_TOKEN), and none was passed. Without it the charts would be pushed and never indexed. Nothing is pushed."
+            echo "::error::index_channel ${INDEX_CHANNEL} needs the charts_publish_token secret, and none was passed (pass a token with write access to the chart index registry, PACKAGES_TOKEN by convention). Without it the charts would be pushed and never indexed. Nothing is pushed."
             exit 1
           fi
           if [[ "${CHARTS_PUBLISH_TOKEN}" =~ [[:space:]] ]]; then
