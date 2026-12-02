@@ -124,7 +124,12 @@ case "$cmd" in
     # The same stamp release-oci applies to Chart.yaml, so chart and CompositionDefinition carry one
     # number. The file is in the release's own checkout; nothing is written back to the repository.
     if [ -n "$version" ]; then
-      sed -i "s/CHART_VERSION/${version}/g; s/SOURCE_REF/${version}/g" "$src"
+      # Edited through a temp file, not sed's in-place flag: bare -i is GNU-only (BSD sed takes the script as
+      # its backup suffix). cp -p gives the temp file the original's mode, which the redirect keeps; the mv
+      # then replaces the path, as the in-place flag does.
+      t="$(mktemp "$src.XXXXXX")"
+      cp -p "$src" "$t"
+      sed "s/CHART_VERSION/${version}/g; s/SOURCE_REF/${version}/g" "$src" >"$t" && mv "$t" "$src" || { rm -f "$t"; die "cannot stamp ${src}"; }
     fi
     dst="$d/compositiondefinition.yaml"
     if ! [ "$src" -ef "$dst" ]; then

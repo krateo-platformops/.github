@@ -1,0 +1,34 @@
+# NOT reusable: this repo's own check that no tracked shell or Python file uses a bare in-place sed
+# (.github/scripts/sed_inplace_lint.py). The bare flag is a GNU extension: on BSD/macOS it reads the script as the
+# backup suffix, so a script that passes here on Linux fails on a developer's machine. The suite plants each spelling
+# and must refuse it, plants the portable forms and must accept them, and repeats the plant on a copy of this tree.
+name: test-sed-inplace-lint
+
+on:
+  pull_request:
+    paths:
+      - ".github/**"
+      - "**.sh"
+      - "**.py"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/**"
+      - "**.sh"
+      - "**.py"
+
+permissions:
+  contents: read
+
+jobs:
+  sed-inplace-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The lint proves it refuses what it must and accepts what it may
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -I .github/scripts/sed_inplace_lint_test.py .
+      - name: No bare in-place sed in a tracked .sh or .py file
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -I .github/scripts/sed_inplace_lint.py .
