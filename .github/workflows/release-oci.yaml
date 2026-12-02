@@ -1286,7 +1286,19 @@ jobs:
               for d in "${charts[@]}"; do
                 if [ -n "${channel_of[${d}]}" ] && [ "${evidence_of[${d}]}" = no-cd ] \
                   && grep -qxF -- "${OCI_REPO%/}/${name_of[${d}]}" <<<"${cd_urls}"; then
-                  echo "::error::${f} is a CompositionDefinition installing ${OCI_REPO%/}/${name_of[${d}]}, but ${d}/Chart.yaml (chart '${name_of[${d}]}') derived evidence=no-cd: it ships none. A chart ships the file in its own directory or in its parent directory and no higher, so this one was not found for it and the chart would be published to the operators index. Move the file into ${d} or its parent, or give the chart its own. Nothing is pushed."
+                  # The remedy depends on what the parent holds. A file moved into a parent that other charts
+                  # also sit in is found by EACH of them (ship-cd.sh `source`), and the ones it does not name
+                  # are then refused at `verify`: the advice would trade this silent failure for the loud one.
+                  sibs=0
+                  for d2 in "${charts[@]}"; do
+                    if [ "${d2}" != "${d}" ] && [ "$(dirname "${d2}")" = "$(dirname "${d}")" ]; then sibs=$(( sibs + 1 )); fi
+                  done
+                  if [ "${sibs}" -gt 0 ]; then
+                    fix="Move the file into ${d}, the chart's own directory. Not into its parent $(dirname "${d}"): ${sibs} other chart(s) sit there, every one of them would find that file, and each it does not name is refused at packaging"
+                  else
+                    fix="Move the file into ${d} or into its parent $(dirname "${d}"), where no other chart sits"
+                  fi
+                  echo "::error::${f} is a CompositionDefinition installing ${OCI_REPO%/}/${name_of[${d}]}, but ${d}/Chart.yaml (chart '${name_of[${d}]}') derived evidence=no-cd: it ships none. A chart ships the file in its own directory or in its parent directory and no higher, so this one was not found for it and the chart would be published to the operators index. ${fix}. Nothing is pushed."
                   exit 1
                 fi
               done
