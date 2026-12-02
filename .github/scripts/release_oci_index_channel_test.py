@@ -19,7 +19,7 @@ ROOT = sys.argv[1] if len(sys.argv) > 1 else "."
 TEXT = open(os.path.join(ROOT, ".github", "workflows", "release-oci.yaml")).read()
 bad = []
 ARMS = 0
-EXPECTED_ARMS = 65
+EXPECTED_ARMS = 68
 
 
 def blk(begin, end):
@@ -277,6 +277,24 @@ check("silent case: an unreadable CompositionDefinition is refused, not skipped"
 pruned = mkrepo({"testdata/compositiondefinition.yaml": cd_yaml("keycloak"), "helm/keycloak/Chart.yaml": chart_yaml("keycloak")})
 rc, out = run_sel(pruned, ["helm/keycloak"])
 check("silent case, control: a file under a pruned directory (testdata) is not inventory and is accepted", rc == 0, out)
+
+# 1b. THE NON-STANDARD NAME: the inventory matched compositiondefinition.yaml EXACTLY, so a CompositionDefinition under
+# any other filename (openstack-ironic-operator-kog applies manifests/compositiondefinition-<chart>.yaml with
+# `make composition-up`) was invisible and the chart it names derived operators / no-cd silently. See #144.
+blind = mkrepo({"manifests/compositiondefinition-probe.yaml": cd_yaml("probe"), "chart/Chart.yaml": chart_yaml("probe")})
+rc, out = run_sel(blind, ["chart"])
+check("blind case: a differently-named CompositionDefinition (manifests/compositiondefinition-probe.yaml) naming a no-cd chart REFUSES",
+      rc != 0 and "./manifests/compositiondefinition-probe.yaml" in out and "chart/Chart.yaml" in out and "evidence=no-cd" in out, out)
+two = mkrepo({"chart/compositiondefinition.yaml": cd_yaml("probe"), "manifests/compositiondefinition-probe.yaml": cd_yaml("probe"),
+              "chart/Chart.yaml": chart_yaml("probe")})
+rc, out = run_sel(two, ["chart"])
+check("two copies (regression control): an in-chart copy AND a differently-named copy both naming the chart derives cd and is NOT refused (no multiple-match rule)",
+      rc == 0 and "derive: chart=probe channel=blueprints evidence=cd" in out, out)
+pruned2 = mkrepo({"testdata/compositiondefinition-probe.yaml": cd_yaml("probe"), "tests/compositiondefinition-probe.yaml": cd_yaml("probe"),
+                  "chart/Chart.yaml": chart_yaml("probe")})
+rc, out = run_sel(pruned2, ["chart"])
+check("pruned paths (regression control): differently-named files under testdata/ and tests/ are not inventory and are accepted",
+      rc == 0 and "derive: chart=probe channel=operators evidence=no-cd" in out, out)
 
 # 2. THE INHERITED CASE (loud today, in ship-cd.sh verify): two charts share a parent file naming only the first
 inh = mkrepo({"blueprints/compositiondefinition.yaml": cd_yaml("first"), "blueprints/first/Chart.yaml": chart_yaml("first"),
