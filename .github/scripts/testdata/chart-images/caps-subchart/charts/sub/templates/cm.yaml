@@ -1,0 +1,8 @@
+{{- if .Capabilities.APIVersions.Has "example.invalid/sub" }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sub
+data:
+  image: registry.invalid/guarded-sub:1.0.0
+{{- end }}
