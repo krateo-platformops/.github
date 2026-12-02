@@ -1,0 +1,5 @@
+apiVersion: v2
+name: values-schema-strip-fixture
+version: CHART_VERSION
+appVersion: CHART_VERSION
+description: A fixture for release-oci's values_schema_strip input. Never published.

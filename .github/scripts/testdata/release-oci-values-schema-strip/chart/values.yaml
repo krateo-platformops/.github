@@ -1,0 +1,2 @@
+replicas: 1
+description: a values property that is itself NAMED description

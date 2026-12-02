@@ -291,6 +291,27 @@
 # (chart-images.yaml, `verify-images` below), so a caller that sets it gets no dependency fetch in either the
 # image gate or the packaging step.
 #
+# values_schema_strip (optional string, default empty): comma-separated JSON keys to remove from every chart's
+# values.schema.json before `helm package`, for a chart whose schema is large mostly because of prose (installer:
+# 1,288,233 bytes, 447,689 of them `description` strings). It exists here because the removal has to happen between
+# the version substitutions and `helm package`, a place no caller can inject a step. Empty (the default) changes
+# nothing at all: no file is read or written and nothing is logged, so every existing caller packages exactly as
+# before (.github/scripts/release_oci_values_schema_strip_test.py compares the package CONTENTS with guard.sh, not
+# the .tgz bytes). Set, each chart's values.schema.json is rewritten (indent 2, key order kept) with every listed key
+# removed at every depth, and the log says which keys, how many occurrences and the before/after bytes; a chart
+# without that file is skipped silently, and a schema that is not JSON fails the run naming the file.
+#   • The removal is schema-aware, a deliberate narrowing of "every depth": the keys of a `properties`,
+#     `patternProperties`, `$defs`, `definitions` or `dependentSchemas` map are NAMES, so a values property that is
+#     itself called `description` is kept (dropping it would delete the property while `required` still names it),
+#     and what sits under `default`, `const`, `enum` and `examples` is instance data and is not touched.
+#   • REFUSED for a blueprint: if any chart in the run has a compositiondefinition*.yaml in its own directory or
+#     its parent (the glob the index derivation uses), the run fails before any chart is touched, naming the chart
+#     AND the file. core-provider builds a blueprint's Composition CRD from values.schema.json, so stripping
+#     `description` would silently empty `kubectl explain` and the portal's generated form, with every check here
+#     green. The refusal runs in a dry run too.
+# Both statements are the `# BEGIN values_schema_strip` and `# BEGIN values_schema_strip refusal` blocks and are run
+# as written by the test above.
+#
 # Version ranges are refused in vendored mode. Measured scope: a census on 2026-12-01 parsed 96 candidate
 # Chart.yaml files across krateo-platformops, krateo-agentiko and krateo-blueprints and found ranges in exactly
 # one repository, krateo-blueprints/krateo-openstack-blueprint (37 charts, all `helm-toolkit '>= 0.1.0'`, the
@@ -493,6 +514,16 @@ on:
         description: "true: the repository vendors its Helm subcharts (charts/<name>-<version>.tgz next to a Chart.lock). Packaging then runs NO `helm dependency build/update`, and FAILS naming the chart and the archive if any Chart.lock dependency has no archive, or a chart declares dependencies but has no Chart.lock. false (default): unchanged, every chart is built with `helm dependency build || update` as before. See `vendored_dependencies` in the header."
         type: boolean
         default: false
+      values_schema_strip:
+        description: >-
+          Comma-separated JSON keys to remove from every chart's values.schema.json
+          before `helm package`. Empty (the default) changes nothing: no file is touched and nothing is logged.
+          Removal is schema-aware (a values property that is NAMED like a listed key is kept, and instance data under
+          default/const/enum/examples is left alone). Refused, naming the chart and the file, when a chart in the run
+          ships a compositiondefinition*.yaml. See `values_schema_strip` in the header.
+        required: false
+        type: string
+        default: ''
 
     outputs:
       mode:
@@ -914,6 +945,7 @@ jobs:
           INDEX_CHARTS: ${{ inputs.index_charts }}
           INDEX_GATE: ${{ steps.index-gate.outputs.path }}
           VENDORED_DEPENDENCIES: ${{ inputs.vendored_dependencies }}
+          VALUES_SCHEMA_STRIP: ${{ inputs.values_schema_strip }}
         run: |
           set -euo pipefail
           if [ ! -d "${CHART_ROOT:-.}" ]; then
@@ -938,6 +970,26 @@ jobs:
             echo "::error::no first-class charts found"; exit 1
           fi
           echo "First-class charts: ${charts[*]}"
+
+          # BEGIN values_schema_strip refusal (.github/scripts/release_oci_values_schema_strip_test.py runs it as written)
+          # values_schema_strip (see the header) is refused for a blueprint, BEFORE any chart is touched: core-provider
+          # builds a blueprint's Composition CRD from values.schema.json, so removing `description` would silently
+          # empty `kubectl explain` and the portal's generated form, with every check here green. "Ships a
+          # CompositionDefinition" is the same glob the index derivation uses (compositiondefinition*.yaml, which
+          # also finds compositiondefinition-<chart>.yaml), looked for where the package step looks: the chart
+          # directory and its parent. Every offending chart is named, not just the first. Inactive input: nothing runs.
+          if [ -n "${VALUES_SCHEMA_STRIP//[[:space:],]/}" ]; then
+            strip_refused=0
+            for d in "${charts[@]}"; do
+              while IFS= read -r -d '' f; do
+                strip_name="$(yq -r '.name // ""' "${d}/Chart.yaml" 2>/dev/null || true)"
+                echo "::error::values_schema_strip is set, but chart '${strip_name:-${d}}' (${d}) ships ${f}. For a blueprint core-provider builds the Composition CRD from values.schema.json, so stripping '${VALUES_SCHEMA_STRIP}' would silently empty kubectl explain and the portal's generated form. Drop values_schema_strip for this run, or call this workflow separately for the charts that ship no CompositionDefinition. Nothing is packaged or pushed."
+                strip_refused=1
+              done < <(find "${d}" "$(dirname "${d}")" -maxdepth 1 -type f -name 'compositiondefinition*.yaml' -print0 | sort -zu)
+            done
+            if [ "${strip_refused}" -ne 0 ]; then exit 1; fi
+          fi
+          # END values_schema_strip refusal
 
           mkdir -p dist
           # Outside the checkout: a chart at the repository root would otherwise package this too.
@@ -1021,6 +1073,47 @@ jobs:
             if [ -n "${APP_VERSION}" ]; then
               sed -i "s/APP_VERSION/${APP_VERSION}/g" "${d}/Chart.yaml"
             fi
+            # BEGIN values_schema_strip (.github/scripts/release_oci_values_schema_strip_test.py runs it as written)
+            # Opt-in (see the header). Empty input: no file is read or written and nothing is logged. A chart without
+            # values.schema.json is skipped silently. Python, not sed or jq string surgery: the file is nested and
+            # must stay valid JSON, and an unreadable one fails the run naming the file rather than packaging it.
+            # The removal is schema-aware: the keys of a `properties`-style map are NAMES, so a values property called
+            # `description` is kept (dropping it would break `required` and every values file that sets it), and
+            # default/const/enum/examples hold instance data, which is not touched.
+            if [ -n "${VALUES_SCHEMA_STRIP//[[:space:],]/}" ] && [ -f "${d}/values.schema.json" ]; then
+              # shellcheck disable=SC2016 # `$defs` is a JSON Schema keyword inside the python source, not a shell variable
+              python3 -I -c '
+          import json, sys
+          path, keys = sys.argv[1], {k.strip() for k in sys.argv[2].split(",") if k.strip()}
+          NAMES = {"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"}
+          DATA = {"default", "const", "enum", "examples"}
+          removed = 0
+          def walk(node, is_names=False):
+              global removed
+              if isinstance(node, list):
+                  return [walk(x) for x in node]
+              if not isinstance(node, dict):
+                  return node
+              out = {}
+              for k, v in node.items():
+                  if not is_names and k in keys:
+                      removed += 1
+                      continue
+                  out[k] = v if (not is_names and k in DATA) else walk(v, not is_names and k in NAMES)
+              return out
+          try:
+              raw = open(path, encoding="utf-8").read()
+              new = walk(json.loads(raw))
+          except (OSError, ValueError) as e:
+              print("::error::values_schema_strip: cannot read %s as JSON: %s. Nothing is packaged or pushed." % (path, e))
+              sys.exit(1)
+          text = json.dumps(new, indent=2, ensure_ascii=False) + "\n"
+          json.loads(text)
+          open(path, "w", encoding="utf-8").write(text)
+          print("values_schema_strip: %s removed %d occurrence(s) of [%s]: %d -> %d bytes" % (path, removed, ", ".join(sorted(keys)), len(raw.encode("utf-8")), len(text.encode("utf-8"))))
+              ' "${d}/values.schema.json" "${VALUES_SCHEMA_STRIP}"
+            fi
+            # END values_schema_strip
             if [ "${VENDORED_DEPENDENCIES}" = true ]; then
               # BEGIN vendored check (.github/scripts/release_oci_vendored_test.py runs it as written)
               # vendored_dependencies: no build, no update, no download. The archives the lock names must
