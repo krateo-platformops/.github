@@ -197,6 +197,24 @@ jobs:
             '''^\s*const secret = "eyJ[A-Za-z0-9_-]{17}\.[A-Za-z0-9_-]{11}\.[A-Za-z0-9_-]{3}"\s*$''',
           ]
           [[allowlists]]
+          description = "Asana's published webhook-handshake example in a vendored spec"
+          # test_specs/ in krateo-platformops/libopenapi holds VENDORED UPSTREAM specifications, not our
+          # code. asana.yaml was committed by the upstream libopenapi author in 2022 (e3b37cbf 2022-07-18,
+          # 68743113 2022-09-01). The value appears twice, inside the spec's own documentation of a webhook
+          # handshake whose host is example.com, so it is Asana's published example constant: no credential
+          # of ours is exposed and there is nothing to rotate. It recurs in the working tree, so a
+          # fingerprint would break when the line moves (#32). Scoped to that file AND that exact line
+          # shape and value: a different secret in that file, or this value under another key or in
+          # another file, is still caught. Authorised by Diego 2026-12-02 after triage.
+          condition = "AND"
+          regexTarget = "line"
+          paths = [
+            '''(^|/)test_specs/asana\.yaml$''',
+          ]
+          regexes = [
+            '''^\s*X-Hook-Secret: b537207f20cbfa02357cf448134da559e8bd39d61597dcd5631b8012eae53e81\s*$''',
+          ]
+          [[allowlists]]
           description = "OpenStack-Helm's published libvirt secret UUID"
           # The UUID that names the libvirt secret every hypervisor defines for Ceph (cinder's rbd_secret_uuid,
           # libvirt's and nova's secret_uuid, the umbrella's libvirtSecretUUID in
