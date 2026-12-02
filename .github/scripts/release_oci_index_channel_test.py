@@ -213,7 +213,9 @@ def cd_yaml(name, oci=OCI):
 def run_sel(repo, dirs, charts_sel="", channel="auto"):
     srcs = []
     for d in dirs:
-        p = subprocess.run(["bash", SHIP, "source", d], cwd=repo, capture_output=True, text=True, check=True)
+        p = subprocess.run(["bash", SHIP, "source", d], cwd=repo, capture_output=True, text=True)
+        if p.returncode:  # the selector refusing is a verdict on the arm, not a crash of the suite
+            return p.returncode, "ship-cd.sh source refused " + d + ": " + p.stdout + p.stderr
         srcs.append(f'cd_of["{d}"]="{p.stdout.strip()}"')
     prog = (f'set -euo pipefail\ncharts=({" ".join(dirs)})\ndeclare -A cd_of=()\n' + "\n".join(srcs)
             + f'\nGITHUB_OUTPUT="{repo}/.out"; : > "$GITHUB_OUTPUT"\n{sel}\n')
