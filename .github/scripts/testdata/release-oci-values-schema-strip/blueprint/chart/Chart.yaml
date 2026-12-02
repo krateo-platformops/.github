@@ -1,0 +1,4 @@
+apiVersion: v2
+name: strip-blueprint-fixture
+version: CHART_VERSION
+appVersion: CHART_VERSION

@@ -1,0 +1,50 @@
+# NOT reusable: this repo's own check of release-oci.yaml's `values_schema_strip` input.
+#
+# The strip statement and the refusal statement are cut out of release-oci.yaml and run as written over committed
+# fixtures, followed by a real `helm package` (A: the strip works inside the .tgz; B: unset leaves it byte-identical;
+# C: unset leaves the package CONTENTS identical, compared by chart-version-guard's guard.sh against a registry, never
+# by .tgz bytes; D: a chart that ships a compositiondefinition*.yaml is refused naming the chart and the file, and the
+# same fixture with the input unset packages). The mutants that break each arm are named in the pull request that
+# added this. There is deliberately no rehearsal that calls the real release-oci.yaml: it holds a concurrency group
+# that already carries two callers (see test-release-oci-vendored).
+name: test-release-oci-values-schema-strip
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/release-oci.yaml"
+      - ".github/workflows/test-release-oci-values-schema-strip.yaml"
+      - ".github/scripts/release_oci_values_schema_strip_test.py"
+      - ".github/scripts/testdata/release-oci-values-schema-strip/**"
+      - ".github/actions/chart-version-guard/guard.sh"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/release-oci.yaml"
+      - ".github/workflows/test-release-oci-values-schema-strip.yaml"
+      - ".github/scripts/release_oci_values_schema_strip_test.py"
+      - ".github/scripts/testdata/release-oci-values-schema-strip/**"
+      - ".github/actions/chart-version-guard/guard.sh"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  strip:
+    runs-on: ubuntu-latest
+    services:
+      registry:
+        image: registry:2.8.3
+        ports: ["5000:5000"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: helm and yq are present (the arms need both)
+        run: helm version --short && yq --version | grep -q 'version v4\.'
+      - name: A, B, C, D
+        env:
+          TEST_REGISTRY: localhost:5000
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -I .github/scripts/release_oci_values_schema_strip_test.py .

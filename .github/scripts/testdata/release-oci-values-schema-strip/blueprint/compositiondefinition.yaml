@@ -1,0 +1,9 @@
+apiVersion: core.krateo.io/v1alpha1
+kind: CompositionDefinition
+metadata:
+  name: strip-blueprint-fixture
+spec:
+  chart:
+    repo: strip-blueprint-fixture
+    url: oci://ghcr.io/krateo-blueprints/charts/strip-blueprint-fixture
+    version: CHART_VERSION
