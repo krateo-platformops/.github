@@ -19,7 +19,7 @@ ROOT = sys.argv[1] if len(sys.argv) > 1 else "."
 TEXT = open(os.path.join(ROOT, ".github", "workflows", "release-oci.yaml")).read()
 bad = []
 ARMS = 0
-EXPECTED_ARMS = 50
+EXPECTED_ARMS = 62
 
 
 def blk(begin, end):
@@ -183,6 +183,112 @@ for ch in ("blueprints", "none"):
     o = open(f"{work}/out").read()
     m = re.findall(r"^derivation=(.*)$", o, re.M)
     check(f"{ch}: the derivation OUTPUT is exactly {{}} and parses (a caller's fromJSON must not fail)", rc == 0 and m == ["{}"] and json.loads(m[0]) == {}, o)
+
+
+# 2a'. the repository's CompositionDefinitions against what `auto` derived (silent wrong channel) -----------------
+# Real layouts on disk; cd_of is what the REAL ship-cd.sh `source` finds, never a stand-in, because the defect is
+# exactly a file that selector does not reach. Each arm that must refuse has a control that is accepted by the same
+# harness over the same files with one thing changed.
+SHIP = os.path.join(os.path.abspath(ROOT), ".github", "actions", "chart-version-guard", "ship-cd.sh")
+OCI = "oci://ghcr.io/krateo-blueprints/charts"
+
+
+def mkrepo(layout):
+    """layout: {path: yaml text}. Returns the repo directory."""
+    r = tempfile.mkdtemp(prefix="cdrepo")
+    for rel, text in layout.items():
+        os.makedirs(os.path.dirname(os.path.join(r, rel)), exist_ok=True)
+        open(os.path.join(r, rel), "w").write(text)
+    return r
+
+
+def chart_yaml(name):
+    return f"apiVersion: v2\nname: {name}\nversion: 1.0.0\n"
+
+
+def cd_yaml(name, oci=OCI):
+    return f"apiVersion: core.krateo.io/v1alpha1\nkind: CompositionDefinition\nmetadata:\n  name: {name}\nspec:\n  chart:\n    url: {oci}/{name}\n    version: CHART_VERSION\n"
+
+
+def run_sel(repo, dirs, charts_sel="", channel="auto"):
+    srcs = []
+    for d in dirs:
+        p = subprocess.run(["bash", SHIP, "source", d], cwd=repo, capture_output=True, text=True, check=True)
+        srcs.append(f'cd_of["{d}"]="{p.stdout.strip()}"')
+    prog = (f'set -euo pipefail\ncharts=({" ".join(dirs)})\ndeclare -A cd_of=()\n' + "\n".join(srcs)
+            + f'\nGITHUB_OUTPUT="{repo}/.out"; : > "$GITHUB_OUTPUT"\n{sel}\n')
+    env = {"PATH": os.environ["PATH"], "INDEX_CHANNEL": channel, "INDEX_CHARTS": charts_sel, "OCI_REPO": OCI}
+    p = subprocess.run(["bash", "-c", prog], cwd=repo, env=env, capture_output=True, text=True)
+    return p.returncode, p.stdout + p.stderr
+
+
+def pkg_verify(repo, d, verify=True):
+    """What the release step does to one chart after discovery: prepare, package, verify. (rc, output)."""
+    out = ""
+    for cmd in (["bash", SHIP, "prepare", d, "1.0.0"], ["helm", "package", d, "-d", os.path.join(repo, ".dist")]):
+        p = subprocess.run(cmd, cwd=repo, capture_output=True, text=True)
+        out += p.stdout + p.stderr
+        if p.returncode:
+            return p.returncode, out
+    if not verify:
+        return 0, out
+    name = yaml.safe_load(open(os.path.join(repo, d, "Chart.yaml")))["name"]
+    p = subprocess.run(["bash", SHIP, "verify", os.path.join(repo, ".dist", f"{name}-1.0.0.tgz"), OCI], cwd=repo, capture_output=True, text=True)
+    return p.returncode, out + p.stdout + p.stderr
+
+
+# 1. THE SILENT CASE: the file is two levels above the chart it names
+silent = mkrepo({"compositiondefinition.yaml": cd_yaml("keycloak"), "helm/keycloak/Chart.yaml": chart_yaml("keycloak"),
+                 "helm/keycloak-operator/Chart.yaml": chart_yaml("keycloak-operator")})
+SILENT_DIRS = ["helm/keycloak", "helm/keycloak-operator"]
+rc, out = run_sel(silent, SILENT_DIRS)
+check("silent case: a CompositionDefinition two levels above the chart it names REFUSES, naming both paths",
+      rc != 0 and "./compositiondefinition.yaml" in out and "helm/keycloak/Chart.yaml" in out and "evidence=no-cd" in out
+      and "Nothing is pushed" in out and "keycloak-operator/Chart.yaml" not in out, out)
+rc, out = run_sel(silent, SILENT_DIRS, channel="blueprints")
+check("silent case, control: a fixed channel derives nothing, so the same files are accepted", rc == 0, out)
+rc, out = run_sel(silent, SILENT_DIRS, charts_sel="keycloak-operator")
+check("silent case, control: the chart the file names is not indexed (index_charts), so nothing is misfiled and it is accepted",
+      rc == 0 and "derive: chart=keycloak channel=none evidence=not-in-index_charts" in out, out)
+other_reg = mkrepo({"compositiondefinition.yaml": cd_yaml("keycloak", "oci://ghcr.io/somebody-else/charts"),
+                    "helm/keycloak/Chart.yaml": chart_yaml("keycloak")})
+rc, out = run_sel(other_reg, ["helm/keycloak"])
+check("silent case, control: a file installing the same name from ANOTHER registry is not this chart's and is accepted",
+      rc == 0 and "derive: chart=keycloak channel=operators evidence=no-cd" in out, out)
+bad_yaml = mkrepo({"compositiondefinition.yaml": "kind: [unterminated\n", "helm/keycloak/Chart.yaml": chart_yaml("keycloak")})
+rc, out = run_sel(bad_yaml, ["helm/keycloak"])
+check("silent case: an unreadable CompositionDefinition is refused, not skipped", rc != 0 and "cannot be read as YAML" in out, out)
+pruned = mkrepo({"testdata/compositiondefinition.yaml": cd_yaml("keycloak"), "helm/keycloak/Chart.yaml": chart_yaml("keycloak")})
+rc, out = run_sel(pruned, ["helm/keycloak"])
+check("silent case, control: a file under a pruned directory (testdata) is not inventory and is accepted", rc == 0, out)
+
+# 2. THE INHERITED CASE (loud today, in ship-cd.sh verify): two charts share a parent file naming only the first
+inh = mkrepo({"blueprints/compositiondefinition.yaml": cd_yaml("first"), "blueprints/first/Chart.yaml": chart_yaml("first"),
+              "blueprints/second/Chart.yaml": chart_yaml("second")})
+rc, out = run_sel(inh, ["blueprints/first", "blueprints/second"])
+check("inherited case: selection itself is unchanged (both derive a CompositionDefinition and neither is refused here)",
+      rc == 0 and "derive: chart=second channel=blueprints evidence=cd" in out, out)
+rc, out = pkg_verify(inh, "blueprints/second")
+check("inherited case: the second chart still refuses, at verify", rc != 0 and "installs '" + OCI + "/first'" in out, out)
+
+# 3. REGRESSION CONTROL, THE OWNER: the chart a shared parent file names, beside siblings, still publishes
+own = mkrepo({"compositiondefinition.yaml": cd_yaml("owner"), "chart/Chart.yaml": chart_yaml("owner"),
+              "sibling-a/Chart.yaml": chart_yaml("sibling-a"), "sibling-b/Chart.yaml": chart_yaml("sibling-b")})
+OWN_DIRS = ["chart", "sibling-a", "sibling-b"]
+rc, out = run_sel(own, OWN_DIRS)
+check("owner (regression control): the chart a shared parent CompositionDefinition names, beside siblings, is NOT refused",
+      rc == 0 and "derive: chart=owner channel=blueprints evidence=cd" in out, out)
+rc, out = pkg_verify(own, "chart")
+check("owner (regression control): ... and it packages and verifies, so it publishes", rc == 0 and "carries owner/compositiondefinition.yaml" in out, out)
+
+# 4. REGRESSION CONTROL, GENUINELY CD-LESS: no CompositionDefinition anywhere in the repository
+nocd = mkrepo({"helm/operator/Chart.yaml": chart_yaml("operator"), "helm/operator-crds/Chart.yaml": chart_yaml("operator-crds")})
+rc, out = run_sel(nocd, ["helm/operator", "helm/operator-crds"])
+check("CD-less (regression control): a chart with no CompositionDefinition anywhere still derives operators / no-cd and is not refused",
+      rc == 0 and "derive: chart=operator channel=operators evidence=no-cd" in out and "derive: chart=operator-crds channel=operators evidence=no-cd" in out, out)
+rc, out = pkg_verify(nocd, "helm/operator", verify=False)
+check("CD-less (regression control): ... and it still packages (the release step ships and verifies a file only when `source` found one)",
+      rc == 0 and os.path.exists(os.path.join(nocd, ".dist", "operator-1.0.0.tgz")), out)
 
 # 2b. the per-channel report, and the re-run property -------------------------------------------------------
 rep_block = blk("index report", "index report")
