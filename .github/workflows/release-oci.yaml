@@ -453,6 +453,9 @@ on:
       resolved_sha:
         description: "The commit every job read and the packages were built from: `ref` when set, else github.sha. A caller asserts it equals the commit it stamped its version from before it attaches or announces anything."
         value: ${{ jobs.mode.outputs.sha }}
+      derivation:
+        description: "index_channel auto only ({} otherwise): a JSON object keyed by chart name (the name: in Chart.yaml), {channel, evidence} for EVERY discovered chart, including those index_charts excludes (channel none, evidence not-in-index_charts). evidence is no-cd (no CompositionDefinition, operators), page-set (krateo.io/kind: page-set, pages) or cd (ships one, blueprints). Also in the log as `derive: chart=<name> channel=<ch> evidence=<ev>`. Available in a dry run."
+        value: ${{ jobs.package-and-push.outputs.derivation }}
 
     secrets:
       charts_publish_token:
@@ -660,9 +663,9 @@ jobs:
       release_charts: ${{ steps.release.outputs.release_charts }}
       # The subset of release_charts that is INDEXED, each with the channel it goes to: [{name, version, channel}].
       index_charts: ${{ steps.release.outputs.index_charts }}
-      # `index_channel: auto` only (empty otherwise): per chart, the channel derived and the evidence it came from,
-      # [{dir, name, channel, evidence, compositiondefinition}]. The derivation, before `index_charts` narrows it.
-      channel_derivation: ${{ steps.release.outputs.channel_derivation }}
+      # `index_channel: auto` only ({} otherwise): {"<chart name>": {channel, evidence}} for EVERY chart, the excluded
+      # ones included (channel none, evidence not-in-index_charts). Written before the dry-run exit, so a dry run has it.
+      derivation: ${{ steps.release.outputs.derivation }}
     runs-on: ubuntu-latest
     # One check-and-push at a time per repository. Without it, two releases of one repo that overlap,
     # e.g. two tags pushed close together, or a tag and a workflow_dispatch, could both find a
@@ -1211,33 +1214,17 @@ jobs:
               none) ch="" ;;
               auto)
                 if [ -z "${cd_of[${d}]:-}" ]; then
-                  ch=operators; ev="no CompositionDefinition"
+                  ch=operators; ev=no-cd
                 elif [ "$(yq -r '.annotations."krateo.io/kind" // ""' "${d}/Chart.yaml")" = page-set ]; then
-                  ch=pages; ev="krateo.io/kind: page-set"
+                  ch=pages; ev=page-set
                 else
-                  ch=blueprints; ev="neither (default)"
+                  ch=blueprints; ev=cd
                 fi
                 evidence_of["${d}"]="${ev}" ;;
               *) ch="${INDEX_CHANNEL}" ;;
             esac
             channel_of["${d}"]="${ch}"
           done
-          # What `auto` decided for EACH chart, and from what. The aggregate `channels` output cannot show it: a run
-          # that collapsed several charts into one channel emits the same array as a correct run whenever the set of
-          # distinct channels matches, so "chart X derived blueprints" had nothing to be read from. The evidence is
-          # the part that matters: `operators` is right for a chart that ships no CompositionDefinition and wrong for
-          # one whose CompositionDefinition was not FOUND, and the answer alone is the same string for both. This is
-          # the derivation, before `index_charts` narrows it. Machine-readable as the `channel_derivation` output
-          # (and in the step summary); only for auto, where there is something to derive.
-          if [ "${INDEX_CHANNEL:-none}" = auto ]; then
-            channel_derivation='[]'
-            for d in "${charts[@]}"; do
-              echo "index channel derived: ${d} (${name_of[${d}]}) -> ${channel_of[${d}]} [evidence: ${evidence_of[${d}]}]${cd_of[${d}]:+ [CompositionDefinition: ${cd_of[${d}]}]}"
-              channel_derivation="$(jq -c --arg d "${d}" --arg n "${name_of[${d}]}" --arg c "${channel_of[${d}]}" --arg e "${evidence_of[${d}]}" --arg cd "${cd_of[${d}]:-}" '. + [{dir: $d, name: $n, channel: $c, evidence: $e, compositiondefinition: $cd}]' <<< "${channel_derivation}")"
-              echo "- \`${d}\` (${name_of[${d}]}): **${channel_of[${d}]}** from ${evidence_of[${d}]}" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
-            done
-            echo "channel_derivation=${channel_derivation}" >> "${GITHUB_OUTPUT:-/dev/null}"
-          fi
           if [ -n "${ic//[[:space:]]/}" ]; then
             for n in ${ic}; do
               found=""
@@ -1268,6 +1255,24 @@ jobs:
               echo "::error::index_charts selects no chart. To index nothing, call with index_channel: none. Nothing is pushed."
               exit 1
             fi
+          fi
+          # What `auto` decided for EVERY chart, and from what, AFTER `index_charts` has narrowed it, so a chart it
+          # excluded gets its own line (channel=none evidence=not-in-index_charts) instead of being absent. Absence
+          # proves nothing: a discovery bug that dropped charts before derivation leaves the same empty space as a
+          # correct exclusion. The evidence is what separates `operators` for a chart that ships no
+          # CompositionDefinition from `operators` for one whose CompositionDefinition was not FOUND: the answer
+          # alone is the same string for both. Evidence: no-cd | page-set | cd | not-in-index_charts. Keyed by the
+          # Chart.yaml `name` (what `index_charts` names), not the directory. Written HERE, before the dry-run exit
+          # further down: an output beside `index_charts` would never be written in a dry run. auto only.
+          if [ "${INDEX_CHANNEL:-none}" = auto ]; then
+            derivation='{}'
+            for d in "${charts[@]}"; do
+              if [ -n "${channel_of[${d}]}" ]; then dch="${channel_of[${d}]}"; dev="${evidence_of[${d}]}"; else dch=none; dev=not-in-index_charts; fi
+              echo "derive: chart=${name_of[${d}]} channel=${dch} evidence=${dev}"
+              echo "- \`${name_of[${d}]}\`: ${dch} (${dev})" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+              derivation="$(jq -c --arg n "${name_of[${d}]}" --arg c "${dch}" --arg e "${dev}" '. + {($n): {channel: $c, evidence: $e}}' <<< "${derivation}")"
+            done
+            echo "derivation=${derivation}" >> "${GITHUB_OUTPUT:-/dev/null}"
           fi
           # END index selection
 
