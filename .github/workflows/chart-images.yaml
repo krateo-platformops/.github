@@ -98,6 +98,15 @@ jobs:
           VENDORED_DEPENDENCIES: ${{ inputs.vendored_dependencies }}
         run: |
           set -euo pipefail
+          # A fixed locale, because this step deduplicates with `sort -u` and does arithmetic on command
+          # output. `sort -u` keeps one line per run of lines the locale's COLLATION calls equal, and a
+          # collation that ignores or folds punctuation and case can call two distinct strings equal -- then
+          # one is silently dropped. For the API version names below that is a name not passed to
+          # --api-versions, so the block it guards renders as absent and its images go unchecked: the very
+          # invisibility the flag exists to remove, reintroduced inside the fix. The image list at the end
+          # is deduplicated the same way, so a dropped line there is an image never looked at. C compares
+          # bytes, which cannot collapse two different names.
+          export LC_ALL=C
 
           CHART_VERSION="${CHART_VERSION_IN:-}"
           if [ -z "$CHART_VERSION" ]; then
