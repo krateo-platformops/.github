@@ -1,0 +1,4 @@
+apiVersion: v2
+name: caps-guarded
+version: CHART_VERSION
+appVersion: APP_VERSION

@@ -21,7 +21,7 @@ here, so the test cannot drift from the workflow.
 These fixtures are the only coverage the notice and the warning have: a healthy repository never reaches the
 first. Each fixture directory says so.
 """
-import os, re, shutil, subprocess, sys, tempfile
+import os, re, shutil, subprocess, sys, tarfile, tempfile
 import yaml
 
 ROOT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else ".")
@@ -35,7 +35,7 @@ ARMS_RUN = 0
 # The number of arms this suite runs. A suite that silently stops running an arm looks exactly like a suite that
 # passed, so the count is declared here and compared with the number actually executed (arms_guard, at the end).
 # Adding or removing an arm means changing this number in the same commit, on purpose. Idea: oasgen-provider.
-EXPECTED_ARMS = 24
+EXPECTED_ARMS = 32
 
 
 def arms_guard(ran):
@@ -184,6 +184,86 @@ rc, out = rc_one, out_one
 expect("one-object: a rendering application chart is verified, never skipped or marked not inspected",
        rc == 0 and "skipped" not in out and "not inspected" not in out and "OK: every chart-referenced image exists" in out
        and "library" not in out, out)
+
+
+# --- API versions the chart asks about (--api-versions) ---------------------------------------------------
+# helm template advertises only its built-in API list, so an image behind `.Capabilities.APIVersions.Has "..."`
+# renders as absent and the gate never sees it. The gate reads the names from the chart and declares them. A
+# `docker` shim on PATH answers "present" and records the reference, so what the gate SAW is observable with no
+# registry and no 60-minute wait for a missing one.
+shim = os.path.join(tmp, "shim")
+os.makedirs(shim)
+open(os.path.join(shim, "docker"), "w").write('#!/bin/bash\n[ "$1 $2" = "manifest inspect" ] && exit 0\nexit 1\n')
+os.chmod(os.path.join(shim, "docker"), 0o755)
+
+
+def gate_in(root):
+    env = dict(os.environ, CHART_VERSION_IN="1.2.3", APP_VERSION_IN="4.5.6", VENDORED_DEPENDENCIES="false", CHART_ROOT=root,
+               GH_TOKEN="unused", GITHUB_REPOSITORY="example/example", GITHUB_REF="refs/heads/test",
+               PATH=shim + os.pathsep + os.environ["PATH"])
+    p = subprocess.run(["bash", script], env=env, capture_output=True, text=True)
+    return p.returncode, p.stdout + p.stderr
+
+
+def helm_images(chart, *extra):
+    """Independent control: the image references helm itself renders, with and without the declared names."""
+    d = os.path.join(tmp, "ctl-" + os.path.basename(chart) + str(len(extra)))
+    shutil.copytree(chart, d)
+    cy = os.path.join(d, "Chart.yaml")
+    stamped = open(cy).read().replace("CHART_VERSION", "1.2.3").replace("APP_VERSION", "4.5.6")
+    open(cy, "w").write(stamped)
+    r = subprocess.run(["helm", "template", "x", d, *extra], capture_output=True, text=True)
+    return sorted(set(re.findall(r"registry\.invalid/[a-z-]+:[0-9.]+", r.stdout))), r.stderr, r.returncode
+
+
+def one(name):
+    root = tempfile.mkdtemp(dir=tmp, prefix="caproot-")
+    shutil.copytree(os.path.join(FIX, name), os.path.join(root, name))
+    return root
+
+
+GUARDED = ["registry.invalid/guarded-dq:1.0.0", "registry.invalid/guarded-dup:1.0.0",
+           "registry.invalid/guarded-nl:1.0.0", "registry.invalid/guarded-raw:1.0.0"]
+CAPS = ["example.invalid/v1", "example.invalid/v2", "example.invalid/v3"]
+without, _, _wr = helm_images(os.path.join(FIX, "caps-guarded"))
+with_, err, _ = helm_images(os.path.join(FIX, "caps-guarded"), *[a for c in CAPS for a in ("--api-versions", c)])
+expect("api-versions: control, helm renders NONE of the guarded images without the names declared (and did render)",
+       without == [] and _wr == 0, f"{without} rc={_wr}")
+expect("api-versions: control, helm renders all four with them declared (the fixture can express the defect)",
+       with_ == GUARDED, f"{with_}\n{err}")
+
+rc, out = gate_in(one("caps-guarded"))
+expect("api-versions: the gate sees every image behind a guard, in all four spellings",
+       rc == 0 and all(f"  OK      {i}" in out for i in GUARDED) and "checked 4 image reference(s)" in out, out)
+decl = [l for l in out.splitlines() if "declaring" in l]
+expect("api-versions: each name declared once (repeats collapsed), single-quoted text read too",
+       len(decl) == 1 and "declaring 4 API version(s)" in decl[0]
+       and all(decl[0].count(c) == 1 for c in CAPS + ["example.invalid/v4"]), out)
+
+rc, out = gate_in(one("caps-subchart"))
+expect("api-versions: a guard inside a subchart directory under charts/ is read",
+       rc == 0 and "  OK      registry.invalid/guarded-sub:1.0.0" in out and "example.invalid/sub" in out, out)
+
+# The same subchart as an ARCHIVE in charts/, built here so no binary is committed.
+root = one("caps-subchart")
+sub = os.path.join(root, "caps-subchart", "charts", "sub")
+# tarfile, not the tar binary: macOS tar adds ._ AppleDouble entries that helm rejects as content outside the chart.
+with tarfile.open(os.path.join(root, "caps-subchart", "charts", "sub-0.1.0.tgz"), "w:gz") as tf:
+    tf.add(sub, arcname="sub")
+shutil.rmtree(sub)
+rc, out = gate_in(root)
+expect("api-versions: a guard inside a subchart ARCHIVE under charts/ is read",
+       rc == 0 and "  OK      registry.invalid/guarded-sub:1.0.0" in out and "example.invalid/sub" in out, out)
+
+rc, out = gate_in(one("caps-none"))
+expect("api-versions: no guard, no flag and no output about API versions; the chart is checked as before",
+       rc == 0 and "API version" not in out and "Capabilities" not in out and "  OK      registry.invalid/plain:1.0.0" in out
+       and "checked 1 image reference(s)" in out, out)
+
+rc, out = gate_in(one("caps-dynamic"))
+expect("api-versions: a computed argument is reported, not passed off as covered",
+       rc == 0 and "::warning::caps-dynamic: 1 use(s) of .Capabilities.APIVersions.Has take a non-literal argument" in out
+       and "never-seen" not in out, out)
 
 shutil.rmtree(tmp)
 arms_guard(ARMS_RUN)

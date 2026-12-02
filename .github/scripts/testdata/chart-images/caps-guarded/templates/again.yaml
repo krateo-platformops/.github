@@ -1,0 +1,8 @@
+{{- if .Capabilities.APIVersions.Has "example.invalid/v1" }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: same-capability-again
+data:
+  image: registry.invalid/guarded-dup:1.0.0
+{{- end }}

@@ -282,6 +282,64 @@ jobs:
               echo "${name}: rendering at its declared floor ${floor} (kubeVersion: ${kv})"
             fi
 
+            # Declare the API versions the chart itself asks about, or the gate cannot see what is behind them.
+            #
+            # `helm template` renders against a cluster that advertises only helm's built-in API list, so a
+            # template guarded by `{{ if .Capabilities.APIVersions.Has "monitoring.coreos.com/v1" }}` renders as
+            # ABSENT, and every image inside it is never looked at. The chart ships that image; the gate reports
+            # the chart verified. It is the same failure as the kubeVersion one above -- a gate that goes green
+            # having checked nothing -- and quieter, because here the chart does not fail to render: it renders
+            # to nothing, and no warning fires (the zero-document check below only sees a render with NO objects
+            # at all, and a chart with any unguarded object passes it).
+            #
+            # The list is read from the chart rather than written here. No fixed list can name what every chart
+            # might gate on, and one that misses a name fails silently, which is the defect again. So: collect
+            # every literal argument of `.Capabilities.APIVersions.Has` in the chart and in its subcharts (the
+            # directories under charts/, and the archives there, unpacked into a scratch copy), and declare
+            # exactly those with --api-versions. A chart that starts gating on something new is covered with
+            # no change here, and one with no guard gets no flag and no output, so its render is unchanged.
+            #
+            # Over-declaring is harmless -- a name that only appears in a comment adds a flag and nothing else --
+            # while under-declaring is the bug, so the scan is deliberately loose: text, not a template parse,
+            # newlines flattened so `Has` and its argument may sit on different lines, and "..." , `...` and
+            # '...' accepted. ('...' is not a Go template string and a chart using it will not render; it is
+            # matched anyway because a loose scan costs nothing.) What cannot be read statically is a
+            # non-literal argument, `Has (printf ...)` or `Has $v`: those are COUNTED and reported, so the gap is
+            # visible instead of passing as covered.
+            capsrc="$work/$name.capsrc"; mkdir -p "$capsrc"; cp -r "$work/$name/." "$capsrc/"
+            # Subchart archives are unpacked in the scratch copy only (a few rounds, for archives holding
+            # archives); the chart being rendered is untouched. An archive that will not unpack is said so.
+            for _ in 1 2 3 4 5; do
+              unpacked=0
+              while IFS= read -r -d '' t; do
+                mkdir -p "${t%.tgz}.unpacked"
+                if tar -xzf "$t" -C "${t%.tgz}.unpacked" 2>/dev/null; then unpacked=1; else
+                  echo "::warning::${name}: could not unpack ${t#"$capsrc"/}, so API versions its templates ask about were not read from it"
+                fi
+                rm -f "$t"
+              done < <(find "$capsrc" -type f -name '*.tgz' -print0)
+              [ "$unpacked" = 1 ] || break
+            done
+            flat="$work/$name.flat"
+            find "$capsrc" -type f -exec cat {} + | tr '\r\n' '  ' > "$flat"
+            cap_re='\.Capabilities\.APIVersions\.Has'
+            lit_re="${cap_re}"'[[:space:](]*("[^"]+"|'"'"'[^'"'"']+'"'"'|`[^`]+`)'
+            # `|| true` for the same reason as `floor` above: grep exits 1 on no match, the normal case.
+            cap_calls="$( { grep -aoE "${cap_re}" "$flat" || true; } | wc -l | tr -d ' ')"
+            cap_lits="$( { grep -aoE "${lit_re}" "$flat" || true; } | sed -E 's/^.*\.Has[[:space:](]*//; s/^.//; s/.$//' )"
+            apiargs=(); apinames=""
+            while IFS= read -r cap; do
+              [ -n "$cap" ] || continue
+              apiargs+=(--api-versions "$cap"); apinames="${apinames:+${apinames}, }${cap}"
+            done < <(printf '%s\n' "$cap_lits" | sort -u)
+            cap_nonlit=$(( cap_calls - $(printf '%s\n' "$cap_lits" | grep -c . || true) ))
+            if [ "${#apiargs[@]}" -gt 0 ]; then
+              echo "${name}: declaring $(( ${#apiargs[@]} / 2 )) API version(s) its templates ask about: ${apinames}"
+            fi
+            if [ "$cap_nonlit" -gt 0 ]; then
+              echo "::warning::${name}: ${cap_nonlit} use(s) of .Capabilities.APIVersions.Has take a non-literal argument, which cannot be read without rendering, so what they guard may not have been rendered and its images not checked. Pass a literal, or give the chart a ci/*-values.yaml that does not depend on the capability."
+            fi
+
             # A chart whose DEFAULTS are not a valid configuration supplies the smallest one that
             # is, in ci/*-values.yaml -- Helm's own convention, the one chart-testing reads. Without
             # this, such a chart can NEVER publish: it "does not render", so its images are never
@@ -309,7 +367,7 @@ jobs:
             fi
 
             rendered="$work/$name.rendered.yaml"
-            if ! helm template verify "$work/$name" "${kvargs[@]}" "${vals[@]}" > "$rendered" 2> "$work/$name.err"; then
+            if ! helm template verify "$work/$name" "${kvargs[@]}" "${apiargs[@]}" "${vals[@]}" > "$rendered" 2> "$work/$name.err"; then
               echo "::error::${name} did not render, so its images could NOT be checked. A release gate that cannot inspect a chart has not verified it. $(head -c 300 "$work/$name.err")"
               # Say how to fix it, not only that it is broken: the usual cause is a chart whose defaults
               # are not a valid configuration, and the fix is a file the chart can carry itself.
