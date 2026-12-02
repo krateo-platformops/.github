@@ -1317,11 +1317,17 @@ jobs:
           # installs <oci_repo>/<chart>, for a chart that is indexed and derived no-cd, refuses the release,
           # naming both paths. Only an INDEXED chart: an excluded one reaches no channel, so nothing is
           # misfiled. The inventory is the whole checkout, not chart_root (the file sits above it), pruned like
-          # chart discovery. Runs in a dry run, which is how a caller finds this. An unreadable file is refused,
+          # chart discovery. The NAME is a glob, not an exact match: openstack-ironic-operator-kog keeps the packaged
+          # charts/<chart>/compositiondefinition.yaml AND the applied manifests/compositiondefinition-<chart>.yaml, and an
+          # exact name saw only the one that ships and was blind to the one that runs, so a repository keeping only the
+          # second derived operators for a chart whose CompositionDefinition sat right there (#144). A wider glob adds
+          # candidates to THIS check and nothing else: a file refuses only when it names an indexed no-cd chart. Several
+          # files naming one chart is deliberately not a rule (a cd-deriving chart with two copies is a working layout).
+          # Runs in a dry run, which is how a caller finds this. An unreadable file is refused,
           # never skipped: it might be the one that names the chart.
           if [ "${INDEX_CHANNEL:-none}" = auto ]; then
             cd_files=()
-            while IFS= read -r -d '' f; do cd_files+=("${f}"); done < <(find . \( -name .git -o -name node_modules -o -name examples -o -name example -o -name __fixtures__ -o -name fixtures -o -name testdata -o -name test -o -name tests -o -name e2e -o -name sample -o -name samples -o -name docs -o -name templates \) -prune -o -type f -name compositiondefinition.yaml -print0 | sort -z)
+            while IFS= read -r -d '' f; do cd_files+=("${f}"); done < <(find . \( -name .git -o -name node_modules -o -name examples -o -name example -o -name __fixtures__ -o -name fixtures -o -name testdata -o -name test -o -name tests -o -name e2e -o -name sample -o -name samples -o -name docs -o -name templates \) -prune -o -type f -name 'compositiondefinition*.yaml' -print0 | sort -z)
             for f in ${cd_files[@]+"${cd_files[@]}"}; do
               cd_urls_rc=0
               cd_urls="$(yq ea -r 'select(.kind == "CompositionDefinition") | .spec.chart.url // ""' "${f}" 2>&1)" || cd_urls_rc=$?
