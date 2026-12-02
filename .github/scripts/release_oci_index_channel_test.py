@@ -19,7 +19,7 @@ ROOT = sys.argv[1] if len(sys.argv) > 1 else "."
 TEXT = open(os.path.join(ROOT, ".github", "workflows", "release-oci.yaml")).read()
 bad = []
 ARMS = 0
-EXPECTED_ARMS = 68
+EXPECTED_ARMS = 71
 
 
 def blk(begin, end):
@@ -224,6 +224,9 @@ def run_sel(repo, dirs, charts_sel="", channel="auto"):
     return p.returncode, p.stdout + p.stderr
 
 
+os.environ["SHIP_CD_STATE"] = tempfile.mkdtemp(prefix="shipcdstate")  # where `prepare` leaves the origin note for `verify`
+
+
 def pkg_verify(repo, d, verify=True):
     """What the release step does to one chart after discovery: prepare, package, verify. (rc, output)."""
     out = ""
@@ -307,6 +310,27 @@ check("inherited case: selection itself is unchanged (both derive a CompositionD
       rc == 0 and "derive: chart=second channel=blueprints evidence=cd" in out, out)
 rc, out = pkg_verify(inh, "blueprints/second")
 check("inherited case: the second chart still refuses, at verify", rc != 0 and "installs '" + OCI + "/first'" in out, out)
+
+# 2c. THE WORDING OF THAT REFUSAL names the cause it has. Same refusal, same condition (the package installs another
+# chart); only the text differs. An inherited file says the chart shipped none of its own and names the parent; a
+# chart's own wrong file keeps the install-URL wording, because there the mismatch is the whole story.
+check("inherited case: the refusal names the cause -- this chart ships none of its own and inherited the parent's file",
+      rc != 0 and "blueprints/second ships no compositiondefinition.yaml of its own" in out
+      and "inherited blueprints/compositiondefinition.yaml" in out
+      and "or move the shared one into the chart that owns it" in out, out)
+rc, out = pkg_verify(inh, "blueprints/second")
+own_wrong = mkrepo({"blueprints/compositiondefinition.yaml": cd_yaml("first"), "blueprints/first/Chart.yaml": chart_yaml("first"),
+                    "blueprints/second/Chart.yaml": chart_yaml("second"), "blueprints/second/compositiondefinition.yaml": cd_yaml("first")})
+rc, out = pkg_verify(own_wrong, "blueprints/second")
+check("own directory (regression control): a chart's OWN file naming another chart keeps the plain install-URL wording, unchanged",
+      rc != 0 and "installs '" + OCI + "/first', not " + OCI + "/second, where this package is pushed. Refusing to push." in out
+      and "inherited" not in out and "of its own" not in out, out)
+# Known limit, pinned so it is not a surprise: `prepare` copies the inherited file into the chart directory, so a SECOND
+# prepare in the same checkout sees a file of the chart's own and the plain wording returns. The refusal is the same;
+# only the added cause is lost, and no note outlives the layout it described.
+rc, out = pkg_verify(inh, "blueprints/second")
+check("inherited case, second run in the same checkout: still refused, with the plain wording (the cause is only added, never invented)",
+      rc != 0 and "installs '" + OCI + "/first'" in out and "inherited" not in out, out)
 
 # 3. REGRESSION CONTROL, THE OWNER: the chart a shared parent file names, beside siblings, still publishes
 own = mkrepo({"compositiondefinition.yaml": cd_yaml("owner"), "chart/Chart.yaml": chart_yaml("owner"),
