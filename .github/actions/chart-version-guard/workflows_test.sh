@@ -83,8 +83,10 @@ release() { # $1=fixture repo; uses $OCI, $CV, $AV, $SHA, $DRY (dry_run, default
   # that passed no app_version, which is what every arm below but the app-version gate's models; the step
   # reads them unconditionally, so a harness that left them unset would die under `set -u` instead.
   # VENDORED_DEPENDENCIES is the release-oci input of that name: false, as every caller that does not set it.
+  # VALUES_SCHEMA_STRIP likewise: empty, as every caller that does not set values_schema_strip (the step reads it
+  # unconditionally, under set -u, and Actions always exports it, empty when the input is unset).
   DRY_RUN="${DRY:-false}" CHART_VERSION="$CV" APP_VERSION="$AV" CHART_ROOT=. OCI_REPO="$OCI" \
-    EVENT_NAME="${EVENT:-push}" APP_VERSION_INPUT="${AVI:-}" VENDORED_DEPENDENCIES=false \
+    EVENT_NAME="${EVENT:-push}" APP_VERSION_INPUT="${AVI:-}" VENDORED_DEPENDENCIES=false VALUES_SCHEMA_STRIP= \
     CHART_VERSION_GUARD="$here/guard.sh" SHIP_CD="$here/ship-cd.sh" CHART_PUSH="$root/.github/actions/chart-push/push.sh" REGISTRY_HOST=ghcr.io REGISTRY_USERNAME="" REGISTRY_PASSWORD="" \
     GIT_SHA="$SHA" SRC_URL="https://github.com/krateo-platformops/fixture" SRC_REF="$CV" \
     run_step "$tmp/release.sh" "$1"

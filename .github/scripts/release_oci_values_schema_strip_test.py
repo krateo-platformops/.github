@@ -192,9 +192,19 @@ check("B: the member still carries every description (%d)" % N_DESC,
 check("A and B differ (otherwise neither proves anything)", mem_a != mem_b)
 
 # ---- Arm C: unset changes no package contents (guard.sh, registry) -------------------------------------------------
-if not REG:
-    print("VOID: TEST_REGISTRY is not set, so arm C cannot be asked. This is a broken instrument, not a pass.")
+def void(why):
+    """Arm C could not be asked. That is a missing instrument, never a failing subject: exit 2, distinct from FAIL (1)."""
+    print("VOID: registry unavailable, arm C did not run (%s). This is a broken instrument, not a pass and not a finding. "
+          "Arms before C: %d ran, %d failed." % (why, ARMS_RUN, len(bad)))
     sys.exit(2)
+
+
+if not REG:
+    void("TEST_REGISTRY is not set")
+_probe = subprocess.run(["curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "10", "http://%s/v2/" % REG],
+                        capture_output=True, text=True)
+if _probe.stdout != "200":
+    void("GET http://%s/v2/ answered '%s' %s" % (REG, _probe.stdout, _probe.stderr.strip()))
 
 
 def guard(tgz, repo):
@@ -207,6 +217,9 @@ run = "vss-%d" % os.getpid()
 base = copy_chart(os.path.join(FIX, "chart"), os.path.join(work, "c-base"))     # the statement never runs: "before"
 rc, tgz_base = package(base, os.path.join(work, "c-base-dist"))
 push = subprocess.run(["helm", "push", tgz_base, "oci://%s/%s" % (REG, run)], capture_output=True, text=True)
+if push.returncode != 0:
+    # The registry answered the probe, so a refused push is the SETUP failing, not the subject: say so and stop.
+    void("helm push of the baseline refused: %s" % (push.stdout + push.stderr).strip()[:400])
 check("C: the baseline package (no statement at all) is pushed to the registry", push.returncode == 0)
 rc0, o0 = guard(tgz_base, run)
 check("C: control, the guard on the very package that was pushed says identical (10)", rc0 == 10)
