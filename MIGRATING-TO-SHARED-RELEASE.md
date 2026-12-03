@@ -497,6 +497,24 @@ Three things to get right:
    script is no part of it), a chart that fails to render at its defaults (6.2), and an unstamped
    placeholder. That is the `0.2.84` class, found on a pull request instead of on a tag.
 
+**Scope: it protects what goes into a package, not whether a publisher exists.** The rehearsal catches
+the `0.2.84` class and nothing else. A second burned tag is outside it. In
+`krateo-blueprints/zendesk-provider-kog`, tag `0.3.4` points at `762fa368`, committed
+2026-12-01T20:34:43Z, and the workflows directory at that commit holds `release-tag.yaml` but **no
+`release-oci.yaml`**: the migration to the shared release merged afterwards. The tag was pushed into a
+world with no publisher, and no workflow run was ever created for it. Measured on 2026-12-03: the
+repository's runs carry no `head_branch` of `0.3.4`, and its only `release-oci` runs are a
+`workflow_dispatch` on `main` and a push of the later tag `0.3.5`. The caller *does* trigger on
+`push: tags: ["[0-9]+.[0-9]+.[0-9]+"]`, and that pattern matches `0.3.4` perfectly. **The trigger was
+not there when the tag was pushed.** Packaging was never the problem, so a dry run of it is green and
+says nothing.
+
+The check that would catch this is a different one: before cutting a tag, assert that the release
+workflow exists on the commit the tag points at. That check is **a gap, not a feature of this
+section**. It has not been designed here, and the standing rehearsal must not be read as covering it.
+It is specific to migration, because it is the migration's own merge order (tag first, workflow
+later) that opens it.
+
 ## 7. Sweeping a fix in a shared workflow: key on the file the commit touched
 
 The rest of this file is about the repository that *calls* the shared release. This section is the
