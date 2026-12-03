@@ -519,6 +519,54 @@ section**. It has not been designed here, and the standing rehearsal must not be
 It is specific to migration, because it is the migration's own merge order (tag first, workflow
 later) that opens it.
 
+### 6.8 A repository that has only ever published by dispatch has never run its release path
+
+6.7 closes the gap before a tag: packaging, on a pull request. This is a different gap, and a
+rehearsal does not close it either, because the gap is not in packaging. It is in **which event
+the run was triggered by.** A `workflow_dispatch` and a tag push differ in exactly the two places
+that decide a release:
+
+1. **`dry_run: auto` publishes only on a tag push.** The "resolve mode" step reads
+   `if [ "${EVENT_NAME}" = push ] && [ "${REF_TYPE}" = tag ]; then dry=false; else dry=true; fi`
+   (`release-oci.yaml:588` at `3.8.0`). A dispatch publishes only when the caller passes
+   `dry_run: "false"` explicitly, which is a different code path from the one a tag takes.
+2. **`chart_version` falls back to the ref name on a tag and must be passed on a dispatch**:
+   `CHART_VERSION="${CHART_VERSION_INPUT:-${GITHUB_REF_NAME}}"` (`release-oci.yaml:823` at `3.8.0`). The fallback
+   is what every real release depends on, and a dispatch never exercises it.
+
+A green dispatch that published therefore proves that the packaging, the push and the index work
+when told the version and told to publish. It does not prove that a tag does either.
+
+**Measured on 2026-12-03, four repositories published only by dispatch.** Counts of
+`release-oci.yaml` runs by event, over all pages:
+
+| Repository | `release-oci` runs | by `workflow_dispatch` | by tag push |
+| --- | --- | --- | --- |
+| `krateo-blueprints/krateo-auth-blueprint` | 2 | 2 | 0 |
+| `krateo-blueprints/kyverno-blueprint` | 1 | 1 | 0 |
+| `krateo-blueprints/cloudnative-pg-blueprint` | 4 | 4 | 0 |
+| `krateo-blueprints/external-secrets-blueprint` | 2 | 2 | 0 |
+| control: `krateo-blueprints/zendesk-provider-kog` | 2 | 1 | 1 (tag `0.3.5`) |
+
+The control shows the count can see a tag push when there is one. In `krateo-auth-blueprint` the
+`0.1.6` tag push ran only `release-tag` and `release-notes`; `release-oci` was added later. This
+says nothing about any repository not in the table.
+
+**The consequence.** The first time these repositories take their real release path, it will be on
+a tag, and a tag is the one place a failure cannot be retried without burning a version number
+(6.7 has what a burned number costs).
+
+**The sharper half, for the two upstream-mirror repositories.** The tag must equal the wrapped
+upstream version, and both of those versions are already published. Their first tag push therefore
+does not exercise publishing at all: it takes `release-oci`'s identical-content skip path
+(`skipped: ... is already published, contents identical; the published artifact stays`,
+`release-oci.yaml:1538` at `3.8.0`), which is also untested there. **A mirror repository's first green tag push
+proves the skip, not the publish.** Do not read it as evidence the publish path works.
+
+There is no remedy in this section. Do not cut a throwaway tag to test: the number is permanent
+shared state. The plan is to exercise the real path on each repository's next genuine release and
+not to tag for the sake of testing.
+
 ## 7. Sweeping a fix in a shared workflow: key on the file the commit touched
 
 The rest of this file is about the repository that *calls* the shared release. This section is the
