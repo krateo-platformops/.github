@@ -7,7 +7,7 @@ Measured 2026-12-03, `krateo-blueprints/zendesk-provider-kog`:
     helm/zendesk-kog/Chart.yaml            -> name: zendesk-kog
     helm/zendesk-organisations/Chart.yaml  -> name: zendesk-organisations
 
-The packages are `charts/zendesk-kog` and `charts/zendesk-organisations`. `charts/zendesk-provider-kog`, the name the repository suggests, does not exist.
+The packages are `charts/zendesk-kog` and `charts/zendesk-organisations`. `charts/zendesk-provider-kog`, the name the repository suggests, does not exist today — and **it did**: a consumer's CI pulled `zendesk-provider-kog` 0.2.2 successfully on 2026-11-10, before the repository was renamed (11-22) and recut (12-01). Which of those removed it is unverified. So a repository-derived name may be not merely wrong but *retired*, and a consumer's working pin can stop resolving without anything being misconfigured.
 
 **Why this is written down:** probing that name returned a 403, and two sessions read it as a visibility fault. It was not one. GHCR answers **403 at the token endpoint for a package path that does not exist**, and **404 at the manifest for a version missing from a package that does**:
 
