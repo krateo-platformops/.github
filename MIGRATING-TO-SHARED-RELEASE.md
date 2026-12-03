@@ -413,7 +413,8 @@ A useful three-arm record when the CompositionDefinition moves:
   control=$(git show "${S}:${f}" | grep -c index_channel || true)   # must be > 0, else the check is INVALID
   ```
   A comment that mentions `chart_version` counts too. Reword it.
-- Remove `dry_run` (the default `auto` publishes on a tag push) and any rehearsal-only job.
+- Remove `dry_run` from `release.yaml` (the default `auto` publishes on a tag push). Do not delete the
+  rehearsal: it moves to its own file (6.7).
 - Keep, as caller jobs:
   - a `preflight` that the commit's lint run concluded success, which release-oci `needs`;
   - a `packages-are-our-charts` that the `release-oci-charts` artifact is exactly the expected archives,
@@ -446,6 +447,91 @@ published:
 
 An extractor that finds nothing in a multi-megabyte index is more likely broken than right. Give it a
 must-be-present control (a chart and version you know is listed) before trusting an absence.
+
+### 6.7 Keep the rehearsal: as a second file, not as the one you converted
+
+6.5 turns the rehearsal into `release.yaml`, and if that is all you do the repository ends with **no
+PR-time packaging check at all.** Packaging then runs for the first time on the tag push, where a
+refusal is no longer cheap. The incident: `krateo-selfservice-blueprint` tag `0.2.84` died at
+`package-and-push`. A newly added chart had no `.helmignore`, so its test script was swept into the
+package, and that script contained the literal `CHART_VERSION`. The guard refused with *"about to
+publish an unstamped placeholder"*. Nothing was published and the guard was right. **But the tag number
+is burned.** Tag numbers are shared sequential state: a hole reads as a downgrade to anything that
+orders by version, and re-cutting it later would carry whatever else merged in the meantime. A
+rehearsal on the pull request that added the chart would have failed the same way, on a branch, for
+free.
+
+So keep the rehearsal, **as a separate file**:
+
+| File | Trigger | `chart_version` | `dry_run` |
+| --- | --- | --- | --- |
+| `.github/workflows/release-rehearsal.yaml` | `on: pull_request` | a synthetic constant | `"true"` |
+| `.github/workflows/release.yaml` | `on: push: tags` | **absent** | `auto`, or omitted |
+
+The caller in `release-rehearsal.yaml` is the one in 6.3, unchanged except that it now lives on the
+default branch. Pin it to a tag as `release.yaml` does, which also removes the pinned-uses problem 6.3
+warns about, because the pin is no longer an unmerged commit.
+
+**The separation is structural, not stylistic.** The thing that makes the PR check work, a hardcoded
+`chart_version` (on a pull request the ref is `<n>/merge`, see 6.3), is the thing that must never
+appear in the real release: a hardcoded version *"freezes every future release at that number while
+looking entirely correct, and a published version is immutable"* (`release-oci.yaml:405-406` at
+`3.6.0`; 6.5 says the same). In one file, "remove `chart_version` when this becomes the release" is a
+comment the next person has to obey, with the constant one paste away from the real thing. In two
+files the release has no `chart_version` to get wrong, and 6.5's paired-control check stays a check on
+a file that has no legitimate reason to carry one.
+
+Three things to get right:
+
+1. **Pass `dry_run: "true"`, not `auto`**, in the rehearsal file, although a `pull_request` event
+   already resolves `auto` to a dry run (section 3). The header says why (`release-oci.yaml:409-410`
+   at `3.6.0`): pass it explicitly *"so that the file cannot publish if a tag trigger is added to it
+   later."* The action guarded is irreversible, so the file does not lean on a default that a later
+   edit to `on:` would silently change. Belt and braces.
+2. **It inherits 6.4's limit permanently.** A dry run skips `collect`, the three `publish-index-*` jobs
+   and `index-report`, so a green rehearsal says nothing about the index, on every pull request, for
+   as long as the file exists. The first real tag still is the index's first execution. 6.4 has what
+   to assert and what stays unproven; it is not repeated here.
+3. **What it does catch** is everything before the push: a file swept into a package that should not be
+   there (the missing `.helmignore` above, which nobody predicts because the chart renders and the
+   script is no part of it), a chart that fails to render at its defaults (6.2), and an unstamped
+   placeholder. That is the `0.2.84` class, found on a pull request instead of on a tag.
+
+## 7. Sweeping a fix in a shared workflow: key on the file the commit touched
+
+The rest of this file is about the repository that *calls* the shared release. This section is the
+question from the other side, asked after a fix lands in a shared workflow: **which repositories still
+lack it?** Key the sweep on the pin of **the file the commit touched**, not on the pin of the workflow
+you happen to own.
+
+Measured 2026-12-02 across all 90 non-archived repositories of `krateo-blueprints`,
+`krateo-platformops` and `krateo-agentiko`. Commit `8ab4a302` (#139) made `release-notes.yaml`
+announce feed and Slack failures instead of swallowing them. It changes **only**
+`.github/workflows/release-notes.yaml` (+37/-4), and `release-oci.yaml` never calls it: its header says
+release notes are top-level jobs of the caller, *"never nested here"* (`:442` at `3.6.0`). Where each
+repository's reference to `release-notes.yaml` stood:
+
+| Reference to `release-notes.yaml` | Repositories |
+| --- | --- |
+| SHA-pinned **below** the fix | 55 |
+| at or above it | 1 |
+| floating on `@main` | 33 |
+| defines it (the host) | 1 |
+
+A first sweep keyed on the `release-oci` pin read "11 of 12". Wrong set and wrong magnitude: a
+repository's `release-oci` pin says nothing about whether *its release-notes failures are silent*.
+
+**The 33 floating on `@main` got the fix with no work. The 55 that pinned traded automatic fixes for
+reproducibility, and paid for it with a failure mode nobody could see.** That is a trade with a cost,
+not an argument against pinning: pinning stays right at a publisher boundary, and nothing here reverses
+that. What it records is that the price of a pin is every fix to that file you did not take, and the
+only way to learn the size of the bill is to sweep for it.
+
+**Sweep on the call, not on a filename.** One repository called the reusable from `release-tag.yaml`
+rather than `release-notes.yaml`, and a filename-keyed sweep missed it. 58 of 59 call sites were in the
+conventionally named file: a convention true for 58 of 59 sites reads as a rule until it isn't. Search
+workflow contents for `uses: .../release-notes.yaml@`, and give the extractor a control, a call site you
+already know, so that an empty result reads as a broken extractor rather than as a clean org.
 
 ## Re-reading this file
 
