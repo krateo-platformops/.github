@@ -528,10 +528,10 @@ that decide a release:
 
 1. **`dry_run: auto` publishes only on a tag push.** The "resolve mode" step reads
    `if [ "${EVENT_NAME}" = push ] && [ "${REF_TYPE}" = tag ]; then dry=false; else dry=true; fi`
-   (`release-oci.yaml:588` at `3a71fcf`). A dispatch publishes only when the caller passes
+   (`release-oci.yaml:588` at `3.8.0`). A dispatch publishes only when the caller passes
    `dry_run: "false"` explicitly, which is a different code path from the one a tag takes.
 2. **`chart_version` falls back to the ref name on a tag and must be passed on a dispatch**:
-   `CHART_VERSION="${CHART_VERSION_INPUT:-${GITHUB_REF_NAME}}"` (`release-oci.yaml:823`). The fallback
+   `CHART_VERSION="${CHART_VERSION_INPUT:-${GITHUB_REF_NAME}}"` (`release-oci.yaml:823` at `3.8.0`). The fallback
    is what every real release depends on, and a dispatch never exercises it.
 
 A green dispatch that published therefore proves that the packaging, the push and the index work
@@ -560,7 +560,7 @@ a tag, and a tag is the one place a failure cannot be retried without burning a 
 upstream version, and both of those versions are already published. Their first tag push therefore
 does not exercise publishing at all: it takes `release-oci`'s identical-content skip path
 (`skipped: ... is already published, contents identical; the published artifact stays`,
-`release-oci.yaml:1538`), which is also untested there. **A mirror repository's first green tag push
+`release-oci.yaml:1538` at `3.8.0`), which is also untested there. **A mirror repository's first green tag push
 proves the skip, not the publish.** Do not read it as evidence the publish path works.
 
 There is no remedy in this section. Do not cut a throwaway tag to test: the number is permanent
