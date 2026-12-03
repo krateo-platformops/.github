@@ -470,7 +470,11 @@ So keep the rehearsal, **as a separate file**:
 
 The caller in `release-rehearsal.yaml` is the one in 6.3, unchanged except that it now lives on the
 default branch. Pin it to a tag as `release.yaml` does, which also removes the pinned-uses problem 6.3
-warns about, because the pin is no longer an unmerged commit.
+warns about, because the pin is no longer an unmerged commit. The constant is any plain `X.Y.Z`: the header's own rehearsal example uses
+`"0.0.1"` (`release-oci.yaml:419` at `3.6.0`), and preflight's only requirement is the plain form,
+which is why `<n>/merge` is refused. Pick one that cannot be mistaken for a real release of the
+repository (`0.0.99` and `0.99.0` both passed preflight in rehearsals on 2026-12-03, a figure carried
+over, not re-measured here), because a constant that looks like the next version is a trap of its own.
 
 **The separation is structural, not stylistic.** The thing that makes the PR check work, a hardcoded
 `chart_version` (on a pull request the ref is `<n>/merge`, see 6.3), is the thing that must never
