@@ -628,7 +628,7 @@ commits, opposite conclusion.
 
 Ancestry is also not adoption and not reachability. A tag can pass the check above, be widely
 adopted, and still not be offered to a caller yet. The usual cause is mundane: Dependabot applies a
-cooldown to a new version (measured as about three days by a caller) and offers the newest *eligible*
+cooldown to a new version (about three days by default; see the caveat below) and offers the newest *eligible*
 tag meanwhile. Measured 2026-12-05 across four callers, two releases of this workflow had been offered
 to nobody, and two callers opening PRs 11 hours apart were offered different older tags; tag age alone
 predicts all of it. **So a bump PR naming an older tag than the newest is usually correct behaviour,

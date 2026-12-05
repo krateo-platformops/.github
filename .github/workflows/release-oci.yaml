@@ -519,7 +519,7 @@
 #   - reachability  whether a caller's automation can OFFER it at all, YET
 #
 # Reachability has a mundane cause that looks like breakage: Dependabot applies a
-# COOLDOWN to a new version (measured as ~3 days by a caller) and falls back to the
+# COOLDOWN to a new version (about 3 days by default; see the caveat below) and falls back to the
 # newest ELIGIBLE tag meanwhile. Measured 2026-12-05 across four callers: two releases
 # of this workflow had been offered to nobody, and two callers opening PRs 11 hours
 # apart were offered DIFFERENT older tags -- all of it predicted by tag age alone.
