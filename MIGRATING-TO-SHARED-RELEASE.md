@@ -646,6 +646,17 @@ with either. Only the cooldown explained why two callers eleven hours apart were
 older tags. A hypothesis consistent with all of your data can still be the wrong one, if the
 observation that discriminates is the one it says nothing about.
 
+Before reporting a zero, ask what would have to be true for a positive result to be *possible*, and
+check that precondition separately. A control proving your instrument works says nothing about
+whether the phenomenon had a chance to occur.
+
+When two tags point at the same commit, write the newest accurate one beside your SHA. Both labels are
+true, so the newer one costs nothing in correctness and leaves nothing newer for an automated bump to
+propose. That is a fact about your file, not a prediction about a tool's behaviour. The cooldown does
+not bear on this choice: it governs when Dependabot *proposes* a version, not when you may pin one,
+and a hand-pin never waits for an offer. A correct measurement can be entirely irrelevant to the
+action you are deciding.
+
 Tags are still cut annotated, and the header says which endpoint resolves a
 SHA to a tag and which one audits the tag type: two endpoints for two questions, and the one that is
 right for resolving cannot see annotation. That is a resolution concern, not the cause of anything

@@ -536,6 +536,15 @@
 # a tag is DAYS old rather than hours, and if a bump PR still names an older tag well after
 # that, then the question is worth asking.
 #
+# WHICH TAG NAME TO WRITE BESIDE A SHA, when two tags point at the same commit:
+# write the NEWEST ACCURATE one. Both labels are true -- the tags share a commit -- so the
+# newer one costs nothing in correctness and leaves nothing newer for an automated bump to
+# propose. This is a fact about your file, not a prediction about a tool's behaviour.
+#
+# And note the cooldown above does NOT bear on this choice. It governs when Dependabot
+# PROPOSES a version, not when you may pin one: a hand-pin never waits for an offer. A
+# correct measurement can be entirely irrelevant to the action you are deciding.
+#
 # Cut tags ANNOTATED anyway: `git/refs/tags/<t>` -> `.object.type` tells annotated from
 # lightweight, and `repos/<r>/tags` cannot. That is a resolution concern, not the cause
 # of anything above.
