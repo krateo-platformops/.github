@@ -12,14 +12,14 @@ Runs the marked blocks of the workflow as written (never a copy):
   3. structure: every `index_channel` test in the file lands `auto` on the indexed side.
 Each refusal arm has a control that is accepted by the same harness, so a harness that refuses everything cannot pass.
 """
-import json, os, re, subprocess, sys, tempfile, textwrap
+import json, os, re, shutil, subprocess, sys, tempfile, textwrap
 import yaml
 
 ROOT = sys.argv[1] if len(sys.argv) > 1 else "."
 TEXT = open(os.path.join(ROOT, ".github", "workflows", "release-oci.yaml")).read()
 bad = []
 ARMS = 0
-EXPECTED_ARMS = 71
+EXPECTED_ARMS = 72
 
 
 def blk(begin, end):
@@ -121,6 +121,24 @@ def chmap(res):
 rc, out, res = harness("auto")
 want = {"app": "blueprints", "pageset": "pages", "operator": "operators", "operator-crds": "operators", "other": "blueprints"}
 check("auto derives blueprints / pages / operators per chart", rc == 0 and chmap(res) == want, out + str(res))
+# A page set ships no CompositionDefinition, so the annotation must be read BEFORE "no CompositionDefinition is
+# operators": the annotation with no CompositionDefinition is pages (evidence page-set), neither is still operators.
+# Run on its own chart set so the per-chart expectations elsewhere stay as they are.
+_saved = dict(CHARTS)
+CHARTS.clear()
+CHARTS.update({"pageset-nocd": (False, "page-set"), "plain-nocd": (False, "")})
+for _n in CHARTS:
+    os.makedirs(os.path.join(work, _n), exist_ok=True)
+    open(os.path.join(work, _n, "Chart.yaml"), "w").write(f"apiVersion: v2\nname: {_n}\nversion: 1.0.0\n" + ("annotations:\n  krateo.io/kind: page-set\n" if CHARTS[_n][1] else ""))
+    open(os.path.join(work, "dist", f"{_n}-1.0.0.tgz"), "w").write("x")
+rc_n, out_n, res_n = harness("auto")
+check("auto: the page-set annotation with NO CompositionDefinition is pages; neither is operators",
+      rc_n == 0 and chmap(res_n) == {"pageset-nocd": "pages", "plain-nocd": "operators"} and "chart=pageset-nocd channel=pages evidence=page-set" in out_n, out_n + str(res_n))
+CHARTS.clear()
+CHARTS.update(_saved)
+for _n in ("pageset-nocd", "plain-nocd"):
+    shutil.rmtree(os.path.join(work, _n))
+    os.remove(os.path.join(work, "dist", f"{_n}-1.0.0.tgz"))
 gl = [l for l in out.splitlines() if l.startswith("GATE")]
 check("auto gates each channel's charts, in its own directory, for that channel",
       len(gl) == 3 and "GATE channel=blueprints dir=blueprints files=app-1.0.0.tgz other-1.0.0.tgz" in gl[0]

@@ -352,10 +352,10 @@
 # states ("the channel follows from the content") and five repositories already carried in their own release
 # workflow before this one took it over (krateo-blueprints rook-ceph-blueprint, seaweedfs-blueprint,
 # ingress-blueprint, mariadb-operator-blueprint, rabbitmq-operator-blueprint):
-#   • the chart ships no CompositionDefinition            -> operators
-#   • it ships one and Chart.yaml carries the annotation
+#   • Chart.yaml carries the annotation
 #     `krateo.io/kind: page-set`                          -> pages
-#   • it ships one, anything else                         -> blueprints
+#   • otherwise, the chart ships no CompositionDefinition -> operators
+#   • otherwise (it ships one)                            -> blueprints
 # "Ships a CompositionDefinition" is the same question the packaging step already asks (ship-cd.sh `source`: a
 # compositiondefinition.yaml beside Chart.yaml, or in its parent), and the annotation is read from the chart's
 # own source Chart.yaml. A CompositionDefinition elsewhere in the repository that installs a chart `auto` derived
@@ -497,7 +497,7 @@ on:
         type: string
         default: "auto"
       index_channel:
-        description: "The krateo-blueprints index channel these charts are published to: blueprints, pages, operators, none (deliberately not indexed), or auto (the channel is derived per chart from its content: no CompositionDefinition is operators, krateo.io/kind page-set is pages, otherwise blueprints). Required (see the header)."
+        description: "The krateo-blueprints index channel these charts are published to: blueprints, pages, operators, none (deliberately not indexed), or auto (the channel is derived per chart from its content: krateo.io/kind page-set is pages, otherwise no CompositionDefinition is operators, otherwise blueprints). Required (see the header)."
         type: string
         required: true
       index_charts:
@@ -535,7 +535,7 @@ on:
         description: "The commit every job read and the packages were built from: `ref` when set, else github.sha. A caller asserts it equals the commit it stamped its version from before it attaches or announces anything."
         value: ${{ jobs.mode.outputs.sha }}
       derivation:
-        description: "index_channel auto only ({} otherwise): a JSON object keyed by chart name (the name: in Chart.yaml), {channel, evidence} for EVERY discovered chart, including those index_charts excludes (channel none, evidence not-in-index_charts). evidence is no-cd (no CompositionDefinition, operators), page-set (krateo.io/kind: page-set, pages) or cd (ships one, blueprints). Also in the log as `derive: chart=<name> channel=<ch> evidence=<ev>`. Available in a dry run."
+        description: "index_channel auto only ({} otherwise): a JSON object keyed by chart name (the name: in Chart.yaml), {channel, evidence} for EVERY discovered chart, including those index_charts excludes (channel none, evidence not-in-index_charts). evidence is page-set (krateo.io/kind: page-set, pages, whether or not it ships a CompositionDefinition), no-cd (otherwise no CompositionDefinition, operators) or cd (ships one, blueprints). Also in the log as `derive: chart=<name> channel=<ch> evidence=<ev>`. Available in a dry run."
         value: ${{ jobs.package-and-push.outputs.derivation }}
 
     secrets:
@@ -1322,8 +1322,11 @@ jobs:
           # read again after the push (the `index_charts` output) so the gate and the publisher cannot disagree.
           #   none            -> '' for every chart
           #   blueprints|pages|operators -> that channel for every chart
-          #   auto            -> derived from the chart's content (see the header): no CompositionDefinition is
-          #                      operators, krateo.io/kind page-set is pages, anything else is blueprints
+          #   auto            -> derived from the chart's content (see the header): krateo.io/kind page-set is
+          #                      pages, otherwise no CompositionDefinition is operators, anything else is blueprints
+          #                      `auto` derives pages ONLY from the annotation, and a chart with neither the annotation
+          #                      nor a CompositionDefinition is operators: a page set (which ships no CompositionDefinition)
+          #                      must carry `krateo.io/kind: page-set` or be published with an explicit index_channel: pages.
           # then `index_charts`, when set, empties the channel of every chart not named in it. A name that is no
           # discovered chart is refused: a typo must not leave a chart out of the index in silence.
           ic="${INDEX_CHARTS:-}"
@@ -1335,10 +1338,10 @@ jobs:
             case "${INDEX_CHANNEL:-none}" in
               none) ch="" ;;
               auto)
-                if [ -z "${cd_of[${d}]:-}" ]; then
-                  ch=operators; ev=no-cd
-                elif [ "$(yq -r '.annotations."krateo.io/kind" // ""' "${d}/Chart.yaml")" = page-set ]; then
+                if [ "$(yq -r '.annotations."krateo.io/kind" // ""' "${d}/Chart.yaml")" = page-set ]; then
                   ch=pages; ev=page-set
+                elif [ -z "${cd_of[${d}]:-}" ]; then
+                  ch=operators; ev=no-cd
                 else
                   ch=blueprints; ev=cd
                 fi
