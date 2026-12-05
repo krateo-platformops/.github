@@ -634,7 +634,19 @@ to nobody, and two callers opening PRs 11 hours apart were offered different old
 predicts all of it. **So a bump PR naming an older tag than the newest is usually correct behaviour,
 not a fault: check the offered tag's age before concluding anything is wrong.** Do not re-tag a
 release to make it visible, because a fresh tag restarts the cooldown and is strictly less reachable
-than the one it replaces. Tags are still cut annotated, and the header says which endpoint resolves a
+than the one it replaces. The three days is Dependabot's documented default, not a figure these observations measured: they
+bound it only to roughly 2.9 to 3.3 days, and any value in that window fits all of them. Treat the
+mechanism as established and the threshold as not, and do not compute an eligibility time to the hour.
+Check whether the tag is days old rather than hours; if a bump PR still names an older tag well after
+that, the question is worth asking.
+
+A note on how the cause was found, because it generalises. The earlier explanation (tag type) and the
+cooldown explained the headline correlation equally well: two releases offered to nobody is consistent
+with either. Only the cooldown explained why two callers eleven hours apart were offered *different*
+older tags. A hypothesis consistent with all of your data can still be the wrong one, if the
+observation that discriminates is the one it says nothing about.
+
+Tags are still cut annotated, and the header says which endpoint resolves a
 SHA to a tag and which one audits the tag type: two endpoints for two questions, and the one that is
 right for resolving cannot see annotation. That is a resolution concern, not the cause of anything
 above.

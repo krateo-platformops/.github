@@ -529,6 +529,13 @@
 # re-tag a release to "make it visible" -- a fresh tag restarts the cooldown and is
 # strictly LESS reachable than the one it replaces.
 #
+# The cooldown length here is Dependabot's DOCUMENTED DEFAULT, not a figure measured from
+# these observations: the two data points bound it only to roughly (2.9, 3.3) days, and any
+# value in that window fits both. So treat the mechanism as established and the exact
+# threshold as not. DO NOT COMPUTE AN ELIGIBILITY TIME TO THE HOUR FROM IT -- check whether
+# a tag is DAYS old rather than hours, and if a bump PR still names an older tag well after
+# that, then the question is worth asking.
+#
 # Cut tags ANNOTATED anyway: `git/refs/tags/<t>` -> `.object.type` tells annotated from
 # lightweight, and `repos/<r>/tags` cannot. That is a resolution concern, not the cause
 # of anything above.
