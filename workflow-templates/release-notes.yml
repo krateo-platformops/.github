@@ -8,8 +8,11 @@
 # down a nested call either, so ANTHROPIC_API_KEY would not arrive. Triggering at the top level gives
 # both natively — which is why this needs no PAT.
 #
-# Notes never fail a release: every sink in the reusable is independently guarded, and a missing or
-# expired credential skips the job with a warning rather than a red tick.
+# A MISSING credential skips the job with a warning rather than a red tick, and every sink in the
+# reusable is independently guarded. But a credential that is PRESENT and then fails to generate -
+# an exhausted quota is the live case - writes a factual fallback body and ENDS THE RUN RED. That is
+# deliberate: a thin body should not pass quietly. A caller pinned below that behaviour publishes the
+# same degraded body on a GREEN run instead, which is the state it exists to replace.
 name: release-notes
 
 on:
@@ -20,6 +23,15 @@ on:
       tag:
         description: "Tag to describe. Default: the ref that triggered this run."
         required: false
+      announce:
+        description: >-
+          auto: announce only if THIS run created the release, so repairing an old body stays quiet.
+          true: announce even though the release already existed - for a fresh release whose first
+          generation fell back and was never announced. false: never announce.
+        required: false
+        type: choice
+        default: auto
+        options: [auto, "true", "false"]
 
 jobs:
   release-notes:
@@ -30,3 +42,9 @@ jobs:
     secrets: inherit  # CLAUDE_CODE_OAUTH_TOKEN, and the optional Slack/feed credentials
     with:
       tag: ${{ github.event.inputs.tag || '' }}
+      # The reusable REFUSES an empty announce (exit 1, nothing claimed or announced), and on a tag
+      # push github.event.inputs.announce evaluates to nothing - so the `|| 'auto'` is load-bearing,
+      # not defensive. Without the input declared at all, a manual dispatch can only ever reclaim
+      # with `auto`, which repairs a fallback body SILENTLY; `gh run rerun` reuses the original
+      # push-run inputs, so it cannot pass announce either.
+      announce: ${{ github.event.inputs.announce || 'auto' }}
