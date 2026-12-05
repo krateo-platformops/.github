@@ -459,6 +459,97 @@
 # program as well as its output: anchor on the line's timestamp, `##[group]` or `##[error]` prefix.
 # From 1.x: add index_channel, the only breaking change.
 #
+# CHECK THE ANCESTRY BEFORE CLOSING OR TAKING A BUMP PR ON THIS PIN.
+# Neither a blanket close nor a blanket merge is right. Run:
+#
+#   gh api repos/krateo-platformops/.github/compare/<YOUR CURRENT PIN SHA>...<OFFERED TAG>
+#
+# and read `status`, NOT `behind_by` alone. THE BASE IS YOUR OWN PIN, WRITTEN FIRST.
+# Reversed, the dangerous bump prints the reassuring number. Measured by a caller repo
+# on a real 2.3.2 -> 3.8.0 bump offer, 2026-12-05:
+#
+#   compare/<pin>...3.8.0   status=ahead    ahead_by=67  behind_by=0   -> true descendant
+#   compare/3.8.0...<pin>   status=behind   ahead_by=0   behind_by=67  -> reads as REFUSE
+#
+# Same two commits, opposite conclusion, and the natural argument order is the wrong one.
+#
+#   status=ahead     + behind_by=0  -> a true descendant, a real upgrade, take it
+#   status=identical                -> a relabel of the same commit, a no-op, not an upgrade
+#   status=behind | diverged        -> it moves the pin backwards or sideways, CLOSE the PR
+#
+# RESOLVING A PIN SHA TO A TAG: two endpoints for two questions.
+#   RESOLVE (which commit is this tag?)  repos/<r>/tags      -> .commit.sha  (dereferenced)
+#   AUDIT   (can automation see it?)     git/refs/tags/<tag> -> .object.type (tag|commit)
+# The resolve endpoint reports annotated and lightweight tags IDENTICALLY. It is the right
+# tool for resolution and it is blind to the property that decides whether a release is
+# reachable. The fix for one blindness is the cause of the other. Measured in this repo
+# 2026-12-05: 19 of 21 tags were ANNOTATED, so filtering `git/refs/tags` on `.object.sha`
+# would have matched nothing for 90% of them -- and that reads exactly like
+# "this pin is not on any tag."
+#
+# TELLING AN ANNOTATED TAG FROM A LIGHTWEIGHT ONE IN ONE COMMAND -- READ BOTH FORMS.
+# (A resolution tool, offered by a caller repo: it answers "what commit is this tag, and which
+# kind of tag is it" in one round trip instead of two API calls. It does NOT diagnose why a
+# bump PR names the tag it names -- that is the cooldown, below.)
+#
+#   git ls-remote https://github.com/krateo-platformops/.github.git 'refs/tags/<T>'
+#   git ls-remote https://github.com/krateo-platformops/.github.git 'refs/tags/<T>^{}'
+#
+# `^{}` dereferences a TAG OBJECT to its commit. For a LIGHTWEIGHT tag there is no tag
+# object, so `^{}` RETURNS NOTHING -- and an empty result is indistinguishable from "that
+# tag does not exist" unless you also read the plain ref. Measured in this repo 2026-12-05:
+#
+#   tag      plain ref       ^{}             verdict
+#   3.8.1    ce313fc561      b963a32a7d      ANNOTATED, commit is the ^{} value
+#   3.6.0    697a6deeca      36959c0977      ANNOTATED
+#   3.8.0    b963a32a7d      (empty)         LIGHTWEIGHT, commit is the PLAIN value
+#   3.7.0    97f3532705      (empty)         LIGHTWEIGHT
+#   absent   (empty)         (empty)         NO SUCH TAG
+#
+# THREE OUTCOMES, NOT TWO. The emptiness of `^{}` is the DISCRIMINATOR, not a failure:
+#   both non-empty -> annotated; commit = ^{} value
+#   plain only     -> lightweight; commit = plain value
+#   both empty     -> the tag does not exist
+# A script that reads only the `^{}` form gets an empty SHA for every lightweight tag and
+# cannot tell it from an absent one.
+#
+# AND ANCESTRY IS NOT ADOPTION IS NOT REACHABILITY. Three separate properties:
+#   - ancestry      machine-checkable, above
+#   - adoption      how many callers actually run the offered tag
+#   - reachability  whether a caller's automation can OFFER it at all, YET
+#
+# Reachability has a mundane cause that looks like breakage: Dependabot applies a
+# COOLDOWN to a new version (about 3 days by default; see the caveat below) and falls back to the
+# newest ELIGIBLE tag meanwhile. Measured 2026-12-05 across four callers: two releases
+# of this workflow had been offered to nobody, and two callers opening PRs 11 hours
+# apart were offered DIFFERENT older tags -- all of it predicted by tag age alone.
+#
+# SO: A BUMP PR NAMING AN OLDER TAG THAN THE NEWEST IS USUALLY CORRECT BEHAVIOUR, NOT
+# A FAULT. Check the offered tag's age before concluding anything is wrong. Do not
+# re-tag a release to "make it visible" -- a fresh tag restarts the cooldown and is
+# strictly LESS reachable than the one it replaces.
+#
+# The cooldown length here is Dependabot's DOCUMENTED DEFAULT, not a figure measured from
+# these observations: the two data points bound it only to roughly (2.9, 3.3) days, and any
+# value in that window fits both. So treat the mechanism as established and the exact
+# threshold as not. DO NOT COMPUTE AN ELIGIBILITY TIME TO THE HOUR FROM IT -- check whether
+# a tag is DAYS old rather than hours, and if a bump PR still names an older tag well after
+# that, then the question is worth asking.
+#
+# WHICH TAG NAME TO WRITE BESIDE A SHA, when two tags point at the same commit:
+# write the NEWEST ACCURATE one. Both labels are true -- the tags share a commit -- so the
+# newer one costs nothing in correctness and leaves nothing newer for an automated bump to
+# propose. This is a fact about your file, not a prediction about a tool's behaviour.
+#
+# And note the cooldown above does NOT bear on this choice. It governs when Dependabot
+# PROPOSES a version, not when you may pin one: a hand-pin never waits for an offer. A
+# correct measurement can be entirely irrelevant to the action you are deciding.
+#
+# Cut tags ANNOTATED anyway: `git/refs/tags/<t>` -> `.object.type` tells annotated from
+# lightweight, and `repos/<r>/tags` cannot. That is a resolution concern, not the cause
+# of anything above.
+# (The same section is in MIGRATING-TO-SHARED-RELEASE.md, section 8.)
+#
 # What this workflow deliberately does not do, and where it lives instead:
 #   • Release notes, assets on the caller's GitHub release: a called workflow's permissions are capped
 #     at its caller's and this one is `contents: read`, so they are TOP-LEVEL jobs of the caller

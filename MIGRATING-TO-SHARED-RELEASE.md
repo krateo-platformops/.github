@@ -603,6 +603,130 @@ conventionally named file: a convention true for 58 of 59 sites reads as a rule 
 workflow contents for `uses: .../release-notes.yaml@`, and give the extractor a control, a call site you
 already know, so that an empty result reads as a broken extractor rather than as a clean org.
 
+## 8. Taking or closing a bump PR on your pin: check the ancestry first
+
+A caller that pins `release-oci.yaml` by SHA gets bump PRs from Dependabot, and neither a blanket
+close nor a blanket merge is right. The check, the argument order that matters, and the measured
+case are in the header of `release-oci.yaml`, under *CHECK THE ANCESTRY BEFORE CLOSING OR TAKING A
+BUMP PR ON THIS PIN*. The short form:
+
+```
+gh api repos/krateo-platformops/.github/compare/<YOUR CURRENT PIN SHA>...<OFFERED TAG>
+```
+
+Read `status`, not `behind_by` alone, and **write your own pin first**. Measured by a caller
+repository on a real `2.3.2` -> `3.8.0` offer, 2026-12-05: `compare/<pin>...3.8.0` said
+`status=ahead, ahead_by=67, behind_by=0` (a true descendant), while the reversed
+`compare/3.8.0...<pin>` said `status=behind, behind_by=67`, which reads as a refusal. Same two
+commits, opposite conclusion.
+
+| `status` | Meaning | Action |
+| --- | --- | --- |
+| `ahead` with `behind_by=0` | a true descendant | take it |
+| `identical` | a relabel of the same commit | a no-op, not an upgrade |
+| `behind` or `diverged` | moves the pin backwards or sideways | close the PR |
+
+Ancestry is also not adoption and not reachability. A tag can pass the check above, be widely
+adopted, and still not be offered to a caller yet. The usual cause is mundane: Dependabot applies a
+cooldown to a new version (about three days by default; see the caveat below) and offers the newest *eligible*
+tag meanwhile. Measured 2026-12-05 across four callers, two releases of this workflow had been offered
+to nobody, and two callers opening PRs 11 hours apart were offered different older tags; tag age alone
+predicts all of it. **So a bump PR naming an older tag than the newest is usually correct behaviour,
+not a fault: check the offered tag's age before concluding anything is wrong.** Do not re-tag a
+release to make it visible, because a fresh tag restarts the cooldown and is strictly less reachable
+than the one it replaces. The three days is Dependabot's documented default, not a figure these observations measured: they
+bound it only to roughly 2.9 to 3.3 days, and any value in that window fits all of them. Treat the
+mechanism as established and the threshold as not, and do not compute an eligibility time to the hour.
+Check whether the tag is days old rather than hours; if a bump PR still names an older tag well after
+that, the question is worth asking.
+
+A note on how the cause was found, because it generalises. The earlier explanation (tag type) and the
+cooldown explained the headline correlation equally well: two releases offered to nobody is consistent
+with either. Only the cooldown explained why two callers eleven hours apart were offered *different*
+older tags. A hypothesis consistent with all of your data can still be the wrong one, if the
+observation that discriminates is the one it says nothing about.
+
+Before reporting a zero, ask what would have to be true for a positive result to be *possible*, and
+check that precondition separately. A control proving your instrument works says nothing about
+whether the phenomenon had a chance to occur.
+
+When two tags point at the same commit, write the newest accurate one beside your SHA. Both labels are
+true, so the newer one costs nothing in correctness and leaves nothing newer for an automated bump to
+propose. That is a fact about your file, not a prediction about a tool's behaviour. The cooldown does
+not bear on this choice: it governs when Dependabot *proposes* a version, not when you may pin one,
+and a hand-pin never waits for an offer. A correct measurement can be entirely irrelevant to the
+action you are deciding.
+
+Tags are still cut annotated, and the header says which endpoint resolves a
+SHA to a tag and which one audits the tag type: two endpoints for two questions, and the one that is
+right for resolving cannot see annotation. That is a resolution concern, not the cause of anything
+above.
+
+The header also gives a one-command check, `git ls-remote <repo> 'refs/tags/<T>'` and the same with
+`^{}` appended, with the rule that an empty `^{}` means lightweight if the plain ref is non-empty and
+"no such tag" only if both are empty. It is a resolution tool and says nothing about why a bump PR
+names the tag it does.
+
+## 9. Moving to the shared workflow adds SHA-pinned refs: check Dependabot still covers them
+
+Everything above assumes the bump PR can be opened at all. Moving to the shared workflow adds
+SHA-pinned refs, and a SHA pin is only half of a trade: it is what stops a moving tag from handing a
+token to unreviewed code, and its cost is that nothing updates it. Dependabot is the other half, so
+capping it caps the protection, and a repository where it is absent has the cost with none of the
+protection.
+
+There are **two different failure modes**, not two points on one scale. They have different symptoms,
+and the second has none. A reader who thinks there is only one will check the limit and conclude they
+are fine.
+
+### Mode 1: configured, but the budget is full
+
+`open-pull-requests-limit` **defaults to 5 whether or not anyone writes it down**, which is how a
+repository ends up over the cap without anyone having decided to be. SHA-pinned refs alone can fill
+it, and then a major-version bump on any other ref (a tag-pinned action, say) **cannot surface at
+all** until some of the open PRs close.
+
+**Its tell is visible:** a standing queue of bump PRs sitting at exactly the limit.
+
+Measured 2026-12-05:
+
+| Repository | `open-pull-requests-limit` | Distinct SHA-pinned refs | State |
+| --- | --- | --- | --- |
+| caller A | 5 (explicit) | 5 | saturated |
+| caller B | 5 (default) | 6 | over |
+| caller C | 5 (default) | 7 | over |
+
+The repositories in both tables are not named here because this document is public; the owning teams were told
+directly.
+
+### Mode 2: not configured at all, so nothing is tracked
+
+Dependabot **security** updates run with no config; **version** updates require one. A repository
+with no `dependabot.yml` gets no version-update offers for its action refs, and **nobody is waiting
+for one**: there is no queue to notice and no symptom at all. That absence is the point.
+
+Measured 2026-12-05:
+
+| Repository | `dependabot.yml` | Distinct SHA-pinned refs | Version offers ever |
+| --- | --- | --- | --- |
+| caller D | none | 10 | zero |
+| caller E | none | 14 | zero |
+
+What hid this: those two repositories show 31 and 1 Dependabot pull requests respectively, **none of
+them for actions** (javascript and go, which are security updates). **A stream of Dependabot PRs is
+not evidence that your action pins are tracked. Check for a `github-actions` entry in
+`dependabot.yml`, never for Dependabot activity.**
+
+### Counting your own refs
+
+**The ref columns count SHA-pinned refs only, and are not the tracked count.** Dependabot tracks every
+`github-actions` ref, tag-pinned ones included, so for a configured repository the true tracked count
+is higher and the real saturation is worse than the tables show. One caller measured 5 SHA-pinned
+plus 6 tag-pinned, 11 tracked against a limit of 5. The one measured exception is the two
+unconfigured cases: both had zero tag-pinned refs, so the SHA count was the tracked count there and the
+understatement does not rescue them. Count all the `uses:` refs in your own repository, both pin
+styles, deduplicated, and compare that number to your limit.
+
 ## Re-reading this file
 
 The facts above were read once, at one commit. Two of them are the kind that move: the narrow
