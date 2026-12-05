@@ -658,9 +658,12 @@ Measured 2026-12-05:
 
 | Repository | `open-pull-requests-limit` | Distinct SHA-pinned refs | State |
 | --- | --- | --- | --- |
-| `arubacloud-provider-kog` | 5 (explicit) | 5 | saturated |
-| `openstack-neutron-operator-kog` | 5 (default) | 6 | over |
-| `github-provider-kog` | 5 (default) | 7 | over |
+| caller A | 5 (explicit) | 5 | saturated |
+| caller B | 5 (default) | 6 | over |
+| caller C | 5 (default) | 7 | over |
+
+The repositories in both tables are not named here because this document is public; the owning teams were told
+directly.
 
 ### Mode 2: not configured at all, so nothing is tracked
 
@@ -672,8 +675,8 @@ Measured 2026-12-05:
 
 | Repository | `dependabot.yml` | Distinct SHA-pinned refs | Version offers ever |
 | --- | --- | --- | --- |
-| `portal` | none | 10 | zero |
-| `frontend` | none | 14 | zero |
+| caller D | none | 10 | zero |
+| caller E | none | 14 | zero |
 
 What hid this: those two repositories show 31 and 1 Dependabot pull requests respectively, **none of
 them for actions** (javascript and go, which are security updates). **A stream of Dependabot PRs is
@@ -685,8 +688,8 @@ not evidence that your action pins are tracked. Check for a `github-actions` ent
 **The ref columns count SHA-pinned refs only, and are not the tracked count.** Dependabot tracks every
 `github-actions` ref, tag-pinned ones included, so for a configured repository the true tracked count
 is higher and the real saturation is worse than the tables show. One caller measured 5 SHA-pinned
-plus 6 tag-pinned, 11 tracked against a limit of 5. The one measured exception is `frontend` and
-`portal`, which have no tag-pinned refs, so for those two the SHA count is the tracked count and the
+plus 6 tag-pinned, 11 tracked against a limit of 5. The one measured exception is the two
+unconfigured cases: both had zero tag-pinned refs, so the SHA count was the tracked count there and the
 understatement does not rescue them. Count all the `uses:` refs in your own repository, both pin
 styles, deduplicated, and compare that number to your limit.
 
