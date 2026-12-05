@@ -603,6 +603,66 @@ conventionally named file: a convention true for 58 of 59 sites reads as a rule 
 workflow contents for `uses: .../release-notes.yaml@`, and give the extractor a control, a call site you
 already know, so that an empty result reads as a broken extractor rather than as a clean org.
 
+## 8. Taking or closing a bump PR on your pin: check the ancestry first
+
+A caller that pins `release-oci.yaml` by SHA gets bump PRs from Dependabot, and neither a blanket
+close nor a blanket merge is right. The check, the argument order that matters, and the measured
+case are in the header of `release-oci.yaml`, under *CHECK THE ANCESTRY BEFORE CLOSING OR TAKING A
+BUMP PR ON THIS PIN*. The short form:
+
+```
+gh api repos/krateo-platformops/.github/compare/<YOUR CURRENT PIN SHA>...<OFFERED TAG>
+```
+
+Read `status`, not `behind_by` alone, and **write your own pin first**. Measured by a caller
+repository on a real `2.3.2` -> `3.8.0` offer, 2026-12-05: `compare/<pin>...3.8.0` said
+`status=ahead, ahead_by=67, behind_by=0` (a true descendant), while the reversed
+`compare/3.8.0...<pin>` said `status=behind, behind_by=67`, which reads as a refusal. Same two
+commits, opposite conclusion.
+
+| `status` | Meaning | Action |
+| --- | --- | --- |
+| `ahead` with `behind_by=0` | a true descendant | take it |
+| `identical` | a relabel of the same commit | a no-op, not an upgrade |
+| `behind` or `diverged` | moves the pin backwards or sideways | close the PR |
+
+Ancestry is also not adoption and not reachability. A tag can pass the check above, be widely
+adopted, and still never be offered to a caller by its automation. Measured 2026-12-05: two releases
+of this workflow were cut as lightweight tags and no bump PR across four caller repos offered either
+one. Whether tag type is the cause is unresolved, but tags are cut annotated regardless. The header
+also says which endpoint resolves a SHA to a tag and which one audits the tag type; they are two
+endpoints for two questions, and the one that is right for resolving is blind to annotation.
+
+## 9. Moving to the shared workflow adds SHA-pinned refs: check your Dependabot PR budget
+
+Everything above assumes the bump PR can be opened at all. **Dependabot's `open-pull-requests-limit`
+defaults to 5 even when unset**, which is how a repository ends up over the cap without anyone having
+decided to be. Moving to the shared workflow adds SHA-pinned refs, and when SHA-pinned refs alone
+fill the budget, a major-version bump on a tag-pinned action **cannot surface at all** until some of
+them close.
+
+Measured 2026-12-05:
+
+| Repository | `open-pull-requests-limit` | Distinct SHA-pinned refs |
+| --- | --- | --- |
+| `arubacloud-provider-kog` | 5 (explicit) | 5 (saturated) |
+| `openstack-neutron-operator-kog` | 5 (default) | 6 |
+| `github-provider-kog` | 5 (default) | 7 |
+| `portal` | 5 (default) | 10 |
+| `frontend` | 5 (default) | 14 (nine refs cannot surface) |
+
+**Four of the five were over the cap while never having set a limit at all.**
+
+**That column counts SHA-pinned refs only, and it is not the tracked count.** Dependabot tracks every
+`github-actions` ref, tag-pinned ones included, so the true tracked count per repository is higher and
+the real saturation is worse than the table shows. One caller measured 5 SHA-pinned plus 6 tag-pinned,
+11 tracked against a limit of 5. Count all the `uses:` refs in your own repository, both pin styles,
+deduplicated, and compare that number to your limit.
+
+The trade this sits inside is one a caller's own config states: a SHA pin is what stops a moving tag
+from handing a token to unreviewed code, and the cost of a SHA pin is that nothing updates it.
+Dependabot is the other half of that trade, so capping it caps the protection.
+
 ## Re-reading this file
 
 The facts above were read once, at one commit. Two of them are the kind that move: the narrow

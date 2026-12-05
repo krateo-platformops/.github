@@ -459,6 +459,46 @@
 # program as well as its output: anchor on the line's timestamp, `##[group]` or `##[error]` prefix.
 # From 1.x: add index_channel, the only breaking change.
 #
+# CHECK THE ANCESTRY BEFORE CLOSING OR TAKING A BUMP PR ON THIS PIN.
+# Neither a blanket close nor a blanket merge is right. Run:
+#
+#   gh api repos/krateo-platformops/.github/compare/<YOUR CURRENT PIN SHA>...<OFFERED TAG>
+#
+# and read `status`, NOT `behind_by` alone. THE BASE IS YOUR OWN PIN, WRITTEN FIRST.
+# Reversed, the dangerous bump prints the reassuring number. Measured by a caller repo
+# on a real 2.3.2 -> 3.8.0 bump offer, 2026-12-05:
+#
+#   compare/<pin>...3.8.0   status=ahead    ahead_by=67  behind_by=0   -> true descendant
+#   compare/3.8.0...<pin>   status=behind   ahead_by=0   behind_by=67  -> reads as REFUSE
+#
+# Same two commits, opposite conclusion, and the natural argument order is the wrong one.
+#
+#   status=ahead     + behind_by=0  -> a true descendant, a real upgrade, take it
+#   status=identical                -> a relabel of the same commit, a no-op, not an upgrade
+#   status=behind | diverged        -> it moves the pin backwards or sideways, CLOSE the PR
+#
+# RESOLVING A PIN SHA TO A TAG: two endpoints for two questions.
+#   RESOLVE (which commit is this tag?)  repos/<r>/tags      -> .commit.sha  (dereferenced)
+#   AUDIT   (can automation see it?)     git/refs/tags/<tag> -> .object.type (tag|commit)
+# The resolve endpoint reports annotated and lightweight tags IDENTICALLY. It is the right
+# tool for resolution and it is blind to the property that decides whether a release is
+# reachable. The fix for one blindness is the cause of the other. Measured in this repo
+# 2026-12-05: 19 of 21 tags were ANNOTATED, so filtering `git/refs/tags` on `.object.sha`
+# would have matched nothing for 90% of them -- and that reads exactly like
+# "this pin is not on any tag."
+#
+# AND ANCESTRY IS NOT ADOPTION IS NOT REACHABILITY. Three separate properties:
+#   - ancestry     machine-checkable, above
+#   - adoption     how many callers actually run the offered tag
+#   - reachability whether a caller's automation can OFFER it at all
+# A tag can pass every ancestry check, be widely adopted, and still be invisible to the
+# automation that would move callers onto it. Measured 2026-12-05: two releases of this
+# workflow were cut as LIGHTWEIGHT tags and across four caller repos NO bump PR ever
+# offered either one, while six PRs offered three different older versions. Whether tag
+# type is the cause is UNRESOLVED -- two identically-configured callers were offered
+# different annotated tags on the same day -- but cut tags ANNOTATED regardless.
+# (The same section is in MIGRATING-TO-SHARED-RELEASE.md, section 8.)
+#
 # What this workflow deliberately does not do, and where it lives instead:
 #   • Release notes, assets on the caller's GitHub release: a called workflow's permissions are capped
 #     at its caller's and this one is `contents: read`, so they are TOP-LEVEL jobs of the caller
