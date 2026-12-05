@@ -637,43 +637,58 @@ endpoints for two questions, and the one that is right for resolving is blind to
 
 Everything above assumes the bump PR can be opened at all. Moving to the shared workflow adds
 SHA-pinned refs, and a SHA pin is only half of a trade: it is what stops a moving tag from handing a
-token to unreviewed code, and its cost is that nothing updates it. Dependabot is the other half, so a
-repository where Dependabot does not cover those refs has the cost without the protection. There are
-two ways that goes wrong, and the second one hides.
+token to unreviewed code, and its cost is that nothing updates it. Dependabot is the other half, so
+capping it caps the protection, and a repository where it is absent has the cost with none of the
+protection.
 
-**Failure mode 1: configured, but capped.** `open-pull-requests-limit` **defaults to 5 even when
-unset**, which is how a repository ends up over the cap without anyone having decided to be. When
-SHA-pinned refs alone fill the budget, a major-version bump on a tag-pinned action **cannot surface at
-all** until some of them close.
+There are **two different failure modes**, not two points on one scale. They have different symptoms,
+and the second has none. A reader who thinks there is only one will check the limit and conclude they
+are fine.
 
-**Failure mode 2: not configured at all.** Dependabot *security* updates run without a
-`dependabot.yml`; *version* updates require one. A repository with no config can therefore show plenty
-of Dependabot activity while its `github-actions` refs receive nothing. **A stream of Dependabot PRs
-in a repository is not evidence that your action pins are being tracked. Check for a `dependabot.yml`
-with a `github-actions` entry, not for Dependabot activity.**
+### Mode 1: configured, but the budget is full
+
+`open-pull-requests-limit` **defaults to 5 whether or not anyone writes it down**, which is how a
+repository ends up over the cap without anyone having decided to be. SHA-pinned refs alone can fill
+it, and then a major-version bump on any other ref (a tag-pinned action, say) **cannot surface at
+all** until some of the open PRs close.
+
+**Its tell is visible:** a standing queue of bump PRs sitting at exactly the limit.
 
 Measured 2026-12-05:
 
-| Repository | `github-actions` version updates | Distinct SHA-pinned refs |
-| --- | --- | --- |
-| `arubacloud-provider-kog` | configured, limit 5 (explicit) | 5 (saturated) |
-| `openstack-neutron-operator-kog` | configured, limit 5 (default) | 6 (over) |
-| `github-provider-kog` | configured, limit 5 (default) | 7 (over) |
-| `portal` | NOT CONFIGURED, so zero offers | 10 (never updated) |
-| `frontend` | NOT CONFIGURED, so zero offers | 14 (never updated) |
+| Repository | `open-pull-requests-limit` | Distinct SHA-pinned refs | State |
+| --- | --- | --- | --- |
+| `arubacloud-provider-kog` | 5 (explicit) | 5 | saturated |
+| `openstack-neutron-operator-kog` | 5 (default) | 6 | over |
+| `github-provider-kog` | 5 (default) | 7 | over |
 
-Mode 2 is measured, not inferred: `frontend` has no `.github/dependabot.yml` or `.yaml` and has had 0
-`github-actions` Dependabot PRs ever, against 31 other Dependabot PRs (javascript, go); `portal` has
-had 0 against 1 (javascript). Those are security updates. Neither repository has ever received a
-single update offer for its action refs.
+### Mode 2: not configured at all, so nothing is tracked
 
-**The ref column counts SHA-pinned refs only, and it is not the tracked count.** Dependabot tracks
-every `github-actions` ref, tag-pinned ones included, so for a configured repository the true tracked
-count is higher and the real saturation is worse than the table shows. One caller measured 5
-SHA-pinned plus 6 tag-pinned, 11 tracked against a limit of 5. The one measured exception is
-`frontend` and `portal`, which have no tag-pinned refs, so for those two the SHA count is the tracked
-count; the understatement does not rescue them. Count all the `uses:` refs in your own repository,
-both pin styles, deduplicated, and compare that number to your limit.
+Dependabot **security** updates run with no config; **version** updates require one. A repository
+with no `dependabot.yml` gets no version-update offers for its action refs, and **nobody is waiting
+for one**: there is no queue to notice and no symptom at all. That absence is the point.
+
+Measured 2026-12-05:
+
+| Repository | `dependabot.yml` | Distinct SHA-pinned refs | Version offers ever |
+| --- | --- | --- | --- |
+| `portal` | none | 10 | zero |
+| `frontend` | none | 14 | zero |
+
+What hid this: those two repositories show 31 and 1 Dependabot pull requests respectively, **none of
+them for actions** (javascript and go, which are security updates). **A stream of Dependabot PRs is
+not evidence that your action pins are tracked. Check for a `github-actions` entry in
+`dependabot.yml`, never for Dependabot activity.**
+
+### Counting your own refs
+
+**The ref columns count SHA-pinned refs only, and are not the tracked count.** Dependabot tracks every
+`github-actions` ref, tag-pinned ones included, so for a configured repository the true tracked count
+is higher and the real saturation is worse than the tables show. One caller measured 5 SHA-pinned
+plus 6 tag-pinned, 11 tracked against a limit of 5. The one measured exception is `frontend` and
+`portal`, which have no tag-pinned refs, so for those two the SHA count is the tracked count and the
+understatement does not rescue them. Count all the `uses:` refs in your own repository, both pin
+styles, deduplicated, and compare that number to your limit.
 
 ## Re-reading this file
 
