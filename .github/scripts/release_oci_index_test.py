@@ -93,7 +93,7 @@ CASES = [
 
 
 def run(script, channel, token, oci, caller=PO_CALLER):
-    env = {"PATH": os.environ["PATH"], "INDEX_CHANNEL": channel, "CHARTS_PUBLISH_TOKEN": token, "OCI_REPO": oci,
+    env = {"PATH": os.environ["PATH"], "INDEX_CHANNEL": channel, "PACKAGES_TOKEN": token, "OCI_REPO": oci,
            "CALLER_REPO": caller}
     p = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
     return p.returncode, p.stdout + p.stderr
