@@ -1,0 +1,44 @@
+# NOT reusable: this repo's own check of chart-images.yaml's declared-images contract (the Chart.yaml annotation
+# `krateo.io/images`): .github/scripts/chart_images_declared_test.py lifts the gate's step and runs it as written over
+# charts built by the test, with `docker`, `sleep` and `gh` shims (no registry, no network). It covers the no-op
+# guarantee for every chart that declares nothing (byte-identical to goldens captured from the pre-contract gate, plus
+# a positive control in the same environment), each of the three steps (parse, registry, render) with a fixture that
+# violates exactly that step, the stamping of CHART_VERSION/APP_VERSION, and a mutation per mechanism.
+name: test-chart-images-declared
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/chart-images.yaml"
+      - ".github/workflows/test-chart-images-declared.yaml"
+      - ".github/scripts/chart_images_declared_test.py"
+      - ".github/scripts/testdata/chart-images-declared/**"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/chart-images.yaml"
+      - ".github/workflows/test-chart-images-declared.yaml"
+      - ".github/scripts/chart_images_declared_test.py"
+      - ".github/scripts/testdata/chart-images-declared/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@dda3372f752e03dde6b3237bc9431cdc2f7a02a2 # v5.0.0
+        with:
+          version: v3.19.0
+      - name: declared images are parsed, looked up, and found in the render; a chart that declares nothing is unchanged
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install --quiet "pyyaml==6.0.2"
+          PYTHONDONTWRITEBYTECODE=1 /tmp/venv/bin/python -I .github/scripts/chart_images_declared_test.py .

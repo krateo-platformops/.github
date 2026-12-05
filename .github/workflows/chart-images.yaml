@@ -35,6 +35,33 @@
 # chart_images_vendored_test.py assert the same messages. This removes the
 # warn-and-continue path for these callers: a gate that checked nothing must not read as passing. The check lives
 # in the `# BEGIN vendored check` block and is run as written by .github/scripts/chart_images_vendored_test.py.
+#
+# DECLARED IMAGES (the Chart.yaml annotation `krateo.io/images`). WHAT YOU DECLARE IS VERIFIED; NOT EVERY IMAGE YOU
+# SHIP IS VERIFIED. READ THIS BEFORE TRUSTING A GREEN TICK.
+# The scan above finds images with one grep for `image: <ref>` over the rendered chart. An image that a chart carries
+# in any other shape -- JSON inside a Kyverno CEL expression (`"image": "..."`), a Go template, base64 -- is never
+# seen by it, and a chart whose only such image is missing passes. Detecting an UNDECLARED image inside an arbitrary
+# embedding would mean parsing every syntax a chart might use; that is the problem this contract exists to avoid, so
+# it is not attempted. Instead a chart may NAME its images, and then each name is verified:
+#   krateo.io/images: a Chart.yaml annotation, a newline-separated list of full refs (registry/repo:tag or
+#   registry/repo@sha256:<64 hex>). Blank lines and surrounding whitespace are ignored; anything else is an ERROR,
+#   by name. An absent or empty annotation declares nothing and is not an error: no caller that does not use it
+#   sees any difference (no step of the block runs, no line is printed, no count changes).
+#   1. parsed: every entry must be a well-formed ref. A malformed annotation fails distinctly from an absent one.
+#   2. exists in the registry: each ref is added to the stream the image loop probes, so it takes the SAME
+#      `docker manifest inspect` probe and retry budget as every other image (and is deduplicated with a ref the
+#      grep also found).
+#   3. appears in the render: each ref must occur literally in the rendered output, not preceded by a ref character
+#      and not followed by a tag character (so 1.2.3 is not "found" in 1.2.30 or 1.2.3-rc1). A declaration naming
+#      an image the chart no longer references FAILS BY NAME: without this a declaration rots silently when the ref
+#      is bumped inside the template and not in the annotation, and the gate verifies an image nobody deploys.
+# The annotation is read from the STAMPED copy of Chart.yaml (CHART_VERSION/SOURCE_REF/APP_VERSION substituted), the
+# one that was rendered, so `...:CHART_VERSION` declares the version the render contains. APP_VERSION is stamped only
+# when it resolved; a declared ref that still contains the placeholder is an ERROR (it could only be probed as a
+# literal, and skipping it would let a declared image pass unchecked): pass the app_version input.
+# A declaration can say nothing false that a green tick hides EXCEPT by omission: an image the chart ships and the
+# annotation does not list is exactly as unverified as before this contract existed. The two states read the same.
+# The block is `# BEGIN declared images` and is run as written by .github/scripts/chart_images_declared_test.py.
 name: chart-images
 
 on:
@@ -132,6 +159,7 @@ jobs:
           fi
 
           work="$(mktemp -d)"; failed=0; checked=0; charts=0; skipped=(); libraries=()
+          declared_total=0; decl_errors=0 # krateo.io/images (see the header); both stay 0 for a chart that declares nothing
 
           while IFS= read -r chart; do
             d="$(dirname "$chart")"
@@ -384,6 +412,7 @@ jobs:
               echo "${name}: rendering with $(( ${#vals[@]} / 2 )) ci values file(s)"
             fi
 
+            decl_file="$work/$name.declared"; rm -f "$decl_file" # filled by the declared-images block below, read by the image loop
             rendered="$work/$name.rendered.yaml"
             if ! helm template verify "$work/$name" "${kvargs[@]}" "${apiargs[@]}" "${vals[@]}" > "$rendered" 2> "$work/$name.err"; then
               echo "::error::${name} did not render, so its images could NOT be checked. A release gate that cannot inspect a chart has not verified it. $(head -c 300 "$work/$name.err")"
@@ -410,6 +439,65 @@ jobs:
               else
                 echo "::warning::${name}: could not count the rendered documents, so a render with no objects would not have been flagged"
               fi
+              # BEGIN declared images (.github/scripts/chart_images_declared_test.py runs it as written)
+              # krateo.io/images: the chart DECLARES the images it ships, one full ref per line, and the
+              # declaration is verified three ways -- parsed (anything not a well-formed ref is an error,
+              # by name), looked up in the registry by the loop below (the SAME docker probe and retry
+              # budget as every other image), and found in the rendered output (a declaration the chart no
+              # longer references fails by name, so it cannot rot into verifying an image nobody deploys).
+              # Read from the STAMPED copy, the one that was rendered: the git original still says
+              # CHART_VERSION, and comparing it with a stamped render would fail every release.
+              # A chart that does not mention the key at all takes no step of this block (the grep is the
+              # whole of its cost), so every existing caller runs exactly what it ran before.
+              if grep -Fq 'krateo.io/images' "$work/$name/Chart.yaml"; then
+                decl_type="$(yq -r '.annotations["krateo.io/images"] | type' "$work/$name/Chart.yaml" 2>/dev/null)" || decl_type=unreadable
+                decl_raw=""
+                case "$decl_type" in
+                  '!!null') ;; # key absent, or present with no value: nothing declared, not an error
+                  '!!str')
+                    decl_raw="$(yq -r '.annotations["krateo.io/images"]' "$work/$name/Chart.yaml")" || {
+                      echo "::error::${name}: annotation krateo.io/images could not be read from Chart.yaml"
+                      decl_errors=$((decl_errors+1)); decl_raw=""
+                    }
+                    ;;
+                  *)
+                    echo "::error::${name}: annotation krateo.io/images is not a string (yq reports ${decl_type}); it must be a newline-separated list of image refs"
+                    decl_errors=$((decl_errors+1))
+                    ;;
+                esac
+                decl_ref_re='^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]+)?(/[a-z0-9]+([._-][a-z0-9]+)*)+(:[A-Za-z0-9_][A-Za-z0-9._-]{0,127}|@sha256:[a-f0-9]{64})$'
+                decl_n=0
+                # One record per LINE: a ref cannot contain a newline, so a line-wise read loses nothing.
+                while IFS= read -r decl_line || [ -n "$decl_line" ]; do
+                  decl_ref="${decl_line#"${decl_line%%[![:space:]]*}"}"
+                  decl_ref="${decl_ref%"${decl_ref##*[![:space:]]}"}"
+                  [ -n "$decl_ref" ] || continue
+                  if ! [[ "$decl_ref" =~ $decl_ref_re ]]; then
+                    echo "::error::${name}: krateo.io/images entry '${decl_ref}' is not a well-formed image ref (registry/repo:tag or registry/repo@sha256:<64 hex>)"
+                    decl_errors=$((decl_errors+1)); continue
+                  fi
+                  case "$decl_ref" in
+                    *APP_VERSION*)
+                      # APP_VERSION is stamped only when it resolved (see the warning at the top). A ref still
+                      # holding the placeholder would reach the registry as a literal, and skipping it would
+                      # let a declared image pass unchecked, so it is an error: set the app_version input.
+                      echo "::error::${name}: krateo.io/images entry '${decl_ref}' still contains APP_VERSION, which could not be resolved, so it cannot be verified. Pass the app_version input."
+                      decl_errors=$((decl_errors+1)); continue ;;
+                  esac
+                  # Literal and bounded: the ref must be followed by no tag character and preceded by no
+                  # ref character, or 1.2.3 would be "found" inside 1.2.30 or 1.2.3-rc1. The ref was
+                  # validated above, so it holds no backslash for awk -v to interpret.
+                  if ! awk -v r="$decl_ref" 'BEGIN{n=length(r); t="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-"} { s=$0; while ((i=index(s,r))>0) { a=substr(s,i+n,1); b=(i>1)?substr(s,i-1,1):""; if (index(t,a)==0 || a=="") if (b=="" || (index(t,b)==0 && b!="/")) {f=1; exit} s=substr(s,i+1) } } END{exit !f}' "$rendered"; then
+                    echo "::error::${name}: krateo.io/images declares ${decl_ref}, but the rendered chart does not contain it. The declaration is stale (the ref was changed or removed in the templates), or the image is not rendered with the values given."
+                    decl_errors=$((decl_errors+1)); continue
+                  fi
+                  printf '%s\n' "$decl_ref" >> "$decl_file"
+                  decl_n=$((decl_n+1))
+                done <<< "$decl_raw"
+                declared_total=$((declared_total+decl_n))
+                echo "${name}: krateo.io/images: ${decl_n} declared image(s) found in the render, queued for the registry check"
+              fi
+              # END declared images
             fi
 
             # Grep the rendered output rather than parsing YAML: images appear both as container `image:`
@@ -448,8 +536,12 @@ jobs:
                 echo "::error::chart ${name} references an image that does not exist: ${img} (waited ~60m; the image-build workflow may have failed, or is still gated behind its test suite)"
                 failed=$((failed+1))
               fi
-            done < <(grep -oE 'image: *"?[A-Za-z0-9._/-]+:[A-Za-z0-9._-]+"?' "$rendered" \
-                      | sed -E 's/^image: *"?//; s/"?$//' | sort -u)
+            done < <({ grep -oE 'image: *"?[A-Za-z0-9._/-]+:[A-Za-z0-9._-]+"?' "$rendered" \
+                        | sed -E 's/^image: *"?//; s/"?$//' || true
+                       # The declared refs join the same stream, so they take the same probe and retry budget.
+                       # `|| true` above is load-bearing: a chart whose only image is a declared one has no
+                       # grep match, and a failing first pipeline would end this group before it was read.
+                       if [ -f "$decl_file" ]; then cat "$decl_file"; fi; } | sort -u)
           # Same prune list and vendored rule as release-oci.yaml's discovery; the root is never pruned.
           done < <(find "${CHART_ROOT:-.}" -mindepth 1 \( -name .git -o -name node_modules -o -name examples -o -name example -o -name __fixtures__ -o -name fixtures -o -name testdata -o -name test -o -name tests -o -name e2e -o -name sample -o -name samples -o -name docs \) -prune -o -name Chart.yaml -print | sort)
 
@@ -475,6 +567,13 @@ jobs:
             echo "::error::${#skipped[@]} chart(s) did not render, so their images were NOT checked: ${skipped[*]}" >&2
             echo "::error::Fix the rendering error above. This gate cannot vouch for a chart it could not render." >&2
             exit 1
+          fi
+          if [ "$decl_errors" -gt 0 ]; then
+            echo "::error::${decl_errors} krateo.io/images declaration problem(s), named above. A declaration is verified only if it is well formed, rendered, and published." >&2
+            exit 1
+          fi
+          if [ "$declared_total" -gt 0 ]; then
+            echo "verified ${declared_total} image(s) declared in krateo.io/images (present in the render, probed in the registry above)"
           fi
           if [ "${#libraries[@]}" -gt 0 ]; then
             echo "OK: every chart-referenced image exists (${#libraries[@]} library chart(s) skipped, not verified: ${libraries[*]})"
