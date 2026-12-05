@@ -1972,7 +1972,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: ${{ inputs.index_channel != 'auto' }}
         with:
-          name: release-oci-index
+          name: release-oci-index-${{ inputs.index_channel }}
           path: index-dist/*.tgz
           if-no-files-found: error
       # `auto`: one artifact per channel that has charts, each holding only that channel's packages, because
@@ -2006,7 +2006,7 @@ jobs:
       source_repo: ${{ github.repository }}
       git_tag: ${{ inputs.chart_version || github.ref_name }}
       channel: ${{ inputs.index_channel }}
-      artifact: release-oci-index
+      artifact: release-oci-index-${{ inputs.index_channel }}
     secrets:
       PUBLISH_TOKEN: ${{ secrets.charts_publish_token }}
 
