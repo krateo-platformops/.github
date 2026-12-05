@@ -20,6 +20,11 @@ into a branch is followed a week later into a file where something else lives, w
 was once right. When either file changes, these numbers stay true of the ref named here and the text is
 re-read against the new one.
 
+Two further kinds of read appear, each dated where it is used. Byte counts and `use:` values of the
+publishers' lists are not line citations and are not pinned to a ref; they are dated reads of
+`krateo-agentiko/<repo>` at its `main` on that day, and they move (section 1.1). Citations to the
+installer's `release-oci.yaml` are read at the same installer ref as above.
+
 ## 1. The problem
 
 `krateo-platformops/installer` pins about 96 chart versions. A gate,
@@ -43,18 +48,33 @@ session's measurement of 2026-12-05 and we cite it as theirs.
 
 ### 1.1 What the gap has already cost
 
-The installer session measured this on 2026-12-01 and recorded it in the sources file
-(`retraction-sources.yaml:354-368`). We repeat their findings and credit them; we did not re-measure.
+Two reads of the same files, four days apart, by different sessions. Neither is timeless, and the
+difference between them is part of the argument.
 
-- `krateo-agentiko/kagent` has a list: 3014 bytes, with real entries. 0.1.25 and 0.1.26 are retracted,
-  with `use 0.1.24`. The reason the publisher gave is a private Go agent image with no pull secret
-  declared for the agent Deployments the kagent controller generates. On cluster krateo-057 on
-  2026-11-29 all 11 agent Deployments sat in `ImagePullBackOff` for hours. 0.1.27 fixed it.
-- `krateo-agentiko/authn-agent` has a list: 1299 bytes, `retracted: []`. Nothing is hidden there
-  today, but a future entry would be invisible in exactly the same way.
-- The installer pinned kagent 0.1.27 on 2026-12-01 (their PR #1289) **on the publisher's word alone,
-  because CI could not confirm the retraction.** That pin happens to be right. The gate could not have
-  told them if it were wrong.
+**The installer session, 2026-12-01** (recorded in the sources file, `retraction-sources.yaml:354-368`
+at the installer ref; we did not re-measure it):
+
+- `krateo-agentiko/kagent`: a list of 3014 bytes with real entries. 0.1.25 and 0.1.26 retracted, with
+  `use: 0.1.24`. The publisher's reason was a private Go agent image with no pull secret declared for
+  the agent Deployments the kagent controller generates; on cluster krateo-057 on 2026-11-29 all 11
+  agent Deployments sat in `ImagePullBackOff` for hours. 0.1.27 fixed it.
+- `krateo-agentiko/authn-agent`: a list of 1299 bytes, `retracted: []`.
+- The installer pinned kagent 0.1.27 on 2026-12-01 (their PR #1289) **without CI confirmation**,
+  because CI had no way to see the retraction.
+
+**The nova session, 2026-12-05**, re-reading the same files from `krateo-agentiko/<repo>` `main` with
+its own credentials (a negative control, a path that does not exist, correctly returned 404):
+
+- `krateo-agentiko/kagent`: 3668 bytes, `use: 0.1.27`, with both 0.1.25 and 0.1.26 retracted. The list
+  changed in four days and the remediation moved from 0.1.24 to 0.1.27. The entry's own `reason` now
+  records that 0.1.27 was observed working after installer 0.3.741 rolled.
+- `krateo-agentiko/authn-agent`: 1298 bytes, `retracted: []`. One byte off the 12-01 figure; these
+  numbers move and neither should be quoted as if fixed.
+
+Put together, that is a stronger illustration than either read alone. The installer pinned 0.1.27 on
+the publisher's word, and the publisher has **since** recorded 0.1.27 as the verified remediation after a
+real roll. The list is actively maintained, it was right, and **the gate still cannot see any of it.**
+The pin happened to be correct; had it been wrong, the gate could not have said so.
 
 The method of that probe is also theirs and worth keeping: use a personal token, where `gh api` on the
 list returns exit 0 and the raw URL returns 404, so that the list is shown to exist and to be private
@@ -116,22 +136,39 @@ error path would be the gate learning to tolerate a 404, which section 6 explain
 
 On every release, `release-oci` publishes the publisher's `retracted-versions.yaml` as an OCI artifact
 at a well-known path in the publisher's own registry namespace, from the job that already holds the
-registry credential. At `3.8.0` that job logs in with the run's `GITHUB_TOKEN` and the workflow holds
-`packages: write` (`release-oci.yaml:548` and `:904-905` at the `release-oci` ref), so the step needs no
-new secret and no new permission. That statement is read from the file, not measured: whether a
-non-chart artifact pushed under a package name in that namespace is accepted and linked to the calling
-repository is something the first rehearsal must prove, and section 7 makes it a precondition.
+registry credential. **Decided:** the push is not inline in `release-oci`. It is a separate reusable
+workflow (4.3) that `release-oci` calls.
+
+At `3.8.0` the job logs in with the run's `GITHUB_TOKEN` and the workflow holds `packages: write`
+(`release-oci.yaml:548` and `:904-905` at the `release-oci` ref). The one secret the workflow declares,
+`charts_publish_token`, is `required: false` and described as "Checked for presence and shape only,
+never used here" (`:542-544`). In the installer's own `release-oci.yaml`, the only occurrence of
+`charts_publish_token` is a comment on line 38; there is no `secrets:` block and the caller does not pass
+it (installer ref). So **for a publisher like the installer, nothing on this path holds a cross-namespace
+write credential at all.** The write side is structurally scoped to the publisher's own namespace; it is
+not merely that the step "needs no new secret". That pre-empts the obvious objection to adding a push
+step across about ninety repositories, that it widens what some token can reach. The installer session
+made this narrowing; we credit it to them.
+
+Read from the files, not measured: whether a non-chart artifact pushed under a package name in that
+namespace is accepted and linked to the calling repository. The first rehearsal must prove it, and
+section 7 makes it a precondition.
 
 *Owner: the nova session, who own this repository.*
 
 ### 4.3 A dispatchable publisher-side push
 
-The lists already exist: kagent's is 3014 bytes today. If the artifact were only published as part of a
+The lists already exist: kagent's was 3668 bytes on 2026-12-05 (section 1.1). If the artifact were only published as part of a
 chart release, coverage would wait for the publisher's next release, kagent 0.1.28, and the gap above
 would stay open until then. So the same push is also available on demand, so that an existing list is
-backfilled immediately. Shape, not decided here: a small reusable workflow in this repository that a
-publisher calls on `workflow_dispatch` and that `release-oci` itself calls, so that there is one push
-implementation and not two.
+backfilled immediately. **Decided:** the push is a small reusable workflow in this repository that a publisher calls on
+`workflow_dispatch` and that `release-oci` itself calls, so that there is one push implementation and
+not two, and it is not an inline job of `release-oci`. The repository owner decided this, and the
+installer session argued the same independently, for a consumer-side reason: **an inline push cannot be
+adopted incrementally.** Every caller gets it the moment it bumps its `release-oci` pin for an unrelated
+reason, which is how their tag 0.3.752 published nothing. As a separately pinned workflow, a publisher
+adopts deliberately, and the `mechanism: registry` flip stays paired with a decision someone made
+rather than an incidental ref bump.
 
 *Owner: the nova session.*
 
@@ -180,21 +217,30 @@ For each publisher, in order:
    every path.
 3. Only then does the installer's entry change to `mechanism: registry`, in its own pull request.
 
-Before step 1 for the first publisher, one thing must be proven in a rehearsal: that the push is
-accepted into that namespace and readable by the gate's credential, which section 4.2 states and does
-not measure. A candidate to go first is `krateo-agentiko/authn-agent`: its list is `retracted: []`, so
-getting it wrong costs nothing, and the entry that matters, kagent, goes second with the mechanism
+**The first rehearsal is on `krateo-agentiko/authn-agent`. Decided.** Its list is `retracted: []`, so
+getting it wrong costs nothing, and kagent, the entry that matters, goes second with the mechanism
 already proven.
+
+**A rehearsal has two arms, and they must fail differently.** The pass condition is both of:
+
+1. the push exits 0; and
+2. an independent read of the artifact, by a token scoped as a consumer's `PACKAGES_TOKEN` is, returns
+   the bytes of the publisher's list.
+
+This is the installer session's requirement. A push that succeeds followed by a read that answers 401
+is the exact failure that would reach their gate, and the push side cannot see it. **A rehearsal with
+only the push arm is not evidence.** It must also include the must-404 control of step 2 above.
 
 ## 8. What this does not change, and what is not decided
 
 - The gate stays fail-closed. No part of this adds a tolerated failure.
 - No credential is widened and no repository changes visibility. `krateo-agentiko` stays private.
 - Publishers that are readable today keep `mechanism: repo` and are untouched unless they choose to move.
-- Not decided: the artifact's path and media type; whether the registry mechanism should eventually
-  replace the repository one or sit beside it; and whether the push belongs inside `release-oci` or in
-  a separate reusable workflow that `release-oci` calls. The last is the real question for the decision,
-  because it sets how much of the ninety-repository blast radius this change carries.
+- Decided, recorded in 4.3 and section 7: the push is a separate reusable workflow that `release-oci`
+  calls, and the first rehearsal is `authn-agent`.
+- Not decided: the artifact's path and media type; and whether the registry mechanism should eventually
+  replace the repository one or sit beside it. The whole document remains a proposal until the owner
+  decides it.
 
 ## 9. Division of labour
 
