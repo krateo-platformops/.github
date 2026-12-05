@@ -1,0 +1,40 @@
+# NOT reusable: this repo's own check of workflow-templates/*.yml (.github/scripts/check_workflow_templates.py).
+# Each template is compared with the reusable it calls, read at the ref the template names: every `with:` key must be
+# a declared input, every required input present, every choice default among its options. The self-test runs first and
+# is offline; the real check then fetches the reusables.
+#
+# PATH FILTER WARNING: because of `paths:`, on a PR that touches none of these paths the WHOLE workflow is skipped and
+# its check stays PENDING (a job skipped by its own `if:` would report success; a skipped workflow does not). Do NOT
+# make this a required status check unless that is handled (e.g. an always-running aggregator job).
+name: test-workflow-templates
+
+on:
+  pull_request:
+    paths:
+      - "workflow-templates/**"
+      - ".github/scripts/check_workflow_templates.py"
+      - ".github/workflows/test-workflow-templates.yaml"
+  push:
+    branches:
+      - main
+    paths:
+      - "workflow-templates/**"
+      - ".github/scripts/check_workflow_templates.py"
+      - ".github/workflows/test-workflow-templates.yaml"
+
+permissions:
+  contents: read
+
+jobs:
+  workflow-templates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The checker rejects each planted defect and accepts a constructed clean template (offline)
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -I .github/scripts/check_workflow_templates.py --self-test
+      - name: Every starter template matches the reusable it calls
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -I .github/scripts/check_workflow_templates.py .
