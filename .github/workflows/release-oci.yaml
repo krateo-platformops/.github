@@ -487,6 +487,32 @@
 # would have matched nothing for 90% of them -- and that reads exactly like
 # "this pin is not on any tag."
 #
+# TELLING AN ANNOTATED TAG FROM A LIGHTWEIGHT ONE IN ONE COMMAND -- READ BOTH FORMS.
+# (A resolution tool, offered by a caller repo: it answers "what commit is this tag, and which
+# kind of tag is it" in one round trip instead of two API calls. It does NOT diagnose why a
+# bump PR names the tag it names -- that is the cooldown, below.)
+#
+#   git ls-remote https://github.com/krateo-platformops/.github.git 'refs/tags/<T>'
+#   git ls-remote https://github.com/krateo-platformops/.github.git 'refs/tags/<T>^{}'
+#
+# `^{}` dereferences a TAG OBJECT to its commit. For a LIGHTWEIGHT tag there is no tag
+# object, so `^{}` RETURNS NOTHING -- and an empty result is indistinguishable from "that
+# tag does not exist" unless you also read the plain ref. Measured in this repo 2026-12-05:
+#
+#   tag      plain ref       ^{}             verdict
+#   3.8.1    ce313fc561      b963a32a7d      ANNOTATED, commit is the ^{} value
+#   3.6.0    697a6deeca      36959c0977      ANNOTATED
+#   3.8.0    b963a32a7d      (empty)         LIGHTWEIGHT, commit is the PLAIN value
+#   3.7.0    97f3532705      (empty)         LIGHTWEIGHT
+#   absent   (empty)         (empty)         NO SUCH TAG
+#
+# THREE OUTCOMES, NOT TWO. The emptiness of `^{}` is the DISCRIMINATOR, not a failure:
+#   both non-empty -> annotated; commit = ^{} value
+#   plain only     -> lightweight; commit = plain value
+#   both empty     -> the tag does not exist
+# A script that reads only the `^{}` form gets an empty SHA for every lightweight tag and
+# cannot tell it from an absent one.
+#
 # AND ANCESTRY IS NOT ADOPTION IS NOT REACHABILITY. Three separate properties:
 #   - ancestry      machine-checkable, above
 #   - adoption      how many callers actually run the offered tag

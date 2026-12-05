@@ -639,6 +639,11 @@ SHA to a tag and which one audits the tag type: two endpoints for two questions,
 right for resolving cannot see annotation. That is a resolution concern, not the cause of anything
 above.
 
+The header also gives a one-command check, `git ls-remote <repo> 'refs/tags/<T>'` and the same with
+`^{}` appended, with the rule that an empty `^{}` means lightweight if the plain ref is non-empty and
+"no such tag" only if both are empty. It is a resolution tool and says nothing about why a bump PR
+names the tag it does.
+
 ## 9. Moving to the shared workflow adds SHA-pinned refs: check Dependabot still covers them
 
 Everything above assumes the bump PR can be opened at all. Moving to the shared workflow adds
