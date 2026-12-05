@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """chart-images.yaml: the declared-images contract (Chart.yaml annotation `krateo.io/images`).
 
-    python3 -I .github/scripts/chart_images_declared_test.py [repo-root]     (needs helm, yq, bash, awk on PATH)
+    python3 -I .github/scripts/chart_images_declared_test.py [repo-root]     (needs helm, yq, bash, awk and GNU sed on PATH;
+    like chart_images_test.py it FAILS on macOS, whose BSD sed lacks the GNU in-place flag form the step uses: run it on Linux or with GNU sed first on PATH)
 
 The step "Verify chart-referenced images exist" is lifted out of the workflow and run as written over charts BUILT
 HERE (nothing is picked from the estate and assumed clean), with `docker`, `sleep` and `gh` shims on PATH: `docker
@@ -74,8 +75,6 @@ write_exe("docker", '#!/bin/bash\n[ "$1 $2" = "manifest inspect" ] || exit 1\n'
                     'echo "$3" >> "$PROBE_LOG"\ngrep -Fxq -- "$3" "$EXISTS_FILE"\n')
 write_exe("sleep", "#!/bin/bash\nexit 0\n")
 write_exe("gh", "#!/bin/bash\nexit 1\n")
-if sys.platform == "darwin":  # local runs only: the step uses GNU `sed -i`
-    write_exe("sed", '#!/bin/bash\nif [ "$1" = "-i" ]; then shift; exec /usr/bin/sed -i "" "$@"; fi\nexec /usr/bin/sed "$@"\n')
 
 COUNTER = [0]
 
