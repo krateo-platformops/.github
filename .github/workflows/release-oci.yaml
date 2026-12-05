@@ -636,7 +636,7 @@ jobs:
         env:
           INDEX_CHANNEL: ${{ inputs.index_channel }}
           INDEX_CHARTS: ${{ inputs.index_charts }}
-          CHARTS_PUBLISH_TOKEN: ${{ secrets.charts_publish_token }}
+          PACKAGES_TOKEN: ${{ secrets.charts_publish_token }}
           OCI_REPO: ${{ inputs.oci_repo }}
           # The CALLING repository (in a reusable workflow the github context is the caller's), so the
           # organisation check below is derived from who is calling and not from a hard-coded list.
@@ -695,11 +695,11 @@ jobs:
             echo "index_channel none: these charts are deliberately not indexed; no token needed"
             exit 0
           fi
-          if [ -z "${CHARTS_PUBLISH_TOKEN}" ]; then
+          if [ -z "${PACKAGES_TOKEN}" ]; then
             echo "::error::index_channel ${INDEX_CHANNEL} needs the charts_publish_token secret, and none was passed (pass a token with write access to the chart index registry, PACKAGES_TOKEN by convention). Without it the charts would be pushed and never indexed. Nothing is pushed."
             exit 1
           fi
-          if [[ "${CHARTS_PUBLISH_TOKEN}" =~ [[:space:]] ]]; then
+          if [[ "${PACKAGES_TOKEN}" =~ [[:space:]] ]]; then
             echo "::error::charts_publish_token contains whitespace (a trailing newline breaks the publisher after the push). Re-set the secret without it. Nothing is pushed."
             exit 1
           fi

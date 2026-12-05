@@ -47,7 +47,7 @@ pre = blk("index preflight", "index preflight")
 
 
 def preflight(channel, token=TOKEN, oci=BP, caller="krateo-blueprints/x", charts=None):
-    env = {"PATH": os.environ["PATH"], "INDEX_CHANNEL": channel, "CHARTS_PUBLISH_TOKEN": token, "OCI_REPO": oci,
+    env = {"PATH": os.environ["PATH"], "INDEX_CHANNEL": channel, "PACKAGES_TOKEN": token, "OCI_REPO": oci,
            "CALLER_REPO": caller}
     if charts is not None:
         env["INDEX_CHARTS"] = charts
