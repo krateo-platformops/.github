@@ -1324,6 +1324,22 @@ jobs:
           #   blueprints|pages|operators -> that channel for every chart
           #   auto            -> derived from the chart's content (see the header): no CompositionDefinition is
           #                      operators, krateo.io/kind page-set is pages, anything else is blueprints
+          # THE ORDER IS LOAD-BEARING, and it matches the consumer: krateo-blueprints/charts'
+          # index-gate computes want_channel as page-set-when-CD-backed, else blueprints, and
+          # operators when the archive lacks values.schema.json OR compositiondefinition.yaml
+          # (.github/actions/index-gate/gate.sh). So A PAGE SET IS A CD-BACKED CHART CARRYING THE
+          # ANNOTATION; the annotation alone does nothing, because the no-CD branch fires first and
+          # a CD-less chart is operators however it is annotated. Deriving pages for a CD-less chart
+          # would make auto choose a channel the publisher refuses ("belongs in operators, not
+          # pages", PUBLISHING.md rule 2). A chart that ships no CompositionDefinition is not a page
+          # set in this model: publish it with an explicit index_channel, or with none.
+          # The two halves read DIFFERENT signals and that is deliberate: cd_of comes from the SOURCE
+          # TREE (ship-cd.sh source: a compositiondefinition*.yaml beside the chart or in its parent),
+          # while the gate reads the ARCHIVE (a <name>/compositiondefinition.yaml member of the .tgz).
+          # The gap between them is closed HERE, not there: ship-cd.sh verify refuses to push a package
+          # whose source tree had a CD that did not make it in ("Is it excluded by a .helmignore
+          # pattern?"), so a tree-but-not-package chart never reaches the gate at all. The gate repeats
+          # the url and version checks anyway, for charts published by paths that bypass this workflow.
           # then `index_charts`, when set, empties the channel of every chart not named in it. A name that is no
           # discovered chart is refused: a typo must not leave a chart out of the index in silence.
           ic="${INDEX_CHARTS:-}"
