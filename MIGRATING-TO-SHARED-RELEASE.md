@@ -627,11 +627,17 @@ commits, opposite conclusion.
 | `behind` or `diverged` | moves the pin backwards or sideways | close the PR |
 
 Ancestry is also not adoption and not reachability. A tag can pass the check above, be widely
-adopted, and still never be offered to a caller by its automation. Measured 2026-12-05: two releases
-of this workflow were cut as lightweight tags and no bump PR across four caller repos offered either
-one. Whether tag type is the cause is unresolved, but tags are cut annotated regardless. The header
-also says which endpoint resolves a SHA to a tag and which one audits the tag type; they are two
-endpoints for two questions, and the one that is right for resolving is blind to annotation.
+adopted, and still not be offered to a caller yet. The usual cause is mundane: Dependabot applies a
+cooldown to a new version (measured as about three days by a caller) and offers the newest *eligible*
+tag meanwhile. Measured 2026-12-05 across four callers, two releases of this workflow had been offered
+to nobody, and two callers opening PRs 11 hours apart were offered different older tags; tag age alone
+predicts all of it. **So a bump PR naming an older tag than the newest is usually correct behaviour,
+not a fault: check the offered tag's age before concluding anything is wrong.** Do not re-tag a
+release to make it visible, because a fresh tag restarts the cooldown and is strictly less reachable
+than the one it replaces. Tags are still cut annotated, and the header says which endpoint resolves a
+SHA to a tag and which one audits the tag type: two endpoints for two questions, and the one that is
+right for resolving cannot see annotation. That is a resolution concern, not the cause of anything
+above.
 
 ## 9. Moving to the shared workflow adds SHA-pinned refs: check Dependabot still covers them
 

@@ -488,15 +488,24 @@
 # "this pin is not on any tag."
 #
 # AND ANCESTRY IS NOT ADOPTION IS NOT REACHABILITY. Three separate properties:
-#   - ancestry     machine-checkable, above
-#   - adoption     how many callers actually run the offered tag
-#   - reachability whether a caller's automation can OFFER it at all
-# A tag can pass every ancestry check, be widely adopted, and still be invisible to the
-# automation that would move callers onto it. Measured 2026-12-05: two releases of this
-# workflow were cut as LIGHTWEIGHT tags and across four caller repos NO bump PR ever
-# offered either one, while six PRs offered three different older versions. Whether tag
-# type is the cause is UNRESOLVED -- two identically-configured callers were offered
-# different annotated tags on the same day -- but cut tags ANNOTATED regardless.
+#   - ancestry      machine-checkable, above
+#   - adoption      how many callers actually run the offered tag
+#   - reachability  whether a caller's automation can OFFER it at all, YET
+#
+# Reachability has a mundane cause that looks like breakage: Dependabot applies a
+# COOLDOWN to a new version (measured as ~3 days by a caller) and falls back to the
+# newest ELIGIBLE tag meanwhile. Measured 2026-12-05 across four callers: two releases
+# of this workflow had been offered to nobody, and two callers opening PRs 11 hours
+# apart were offered DIFFERENT older tags -- all of it predicted by tag age alone.
+#
+# SO: A BUMP PR NAMING AN OLDER TAG THAN THE NEWEST IS USUALLY CORRECT BEHAVIOUR, NOT
+# A FAULT. Check the offered tag's age before concluding anything is wrong. Do not
+# re-tag a release to "make it visible" -- a fresh tag restarts the cooldown and is
+# strictly LESS reachable than the one it replaces.
+#
+# Cut tags ANNOTATED anyway: `git/refs/tags/<t>` -> `.object.type` tells annotated from
+# lightweight, and `repos/<r>/tags` cannot. That is a resolution concern, not the cause
+# of anything above.
 # (The same section is in MIGRATING-TO-SHARED-RELEASE.md, section 8.)
 #
 # What this workflow deliberately does not do, and where it lives instead:
