@@ -224,20 +224,28 @@ jobs:
           #   MISSING       HTTP 404 or MANIFEST_UNKNOWN: the registry says the reference does not exist.
           #   THROTTLED     HTTP 429, or a body naming toomanyrequests / rate limit: the registry would not answer.
           #   UNAUTHORIZED  HTTP 401 or 403: the registry would not let this probe look. Not absence.
-          #   UNKNOWN       anything else, including a request that failed outright, an unclassifiable
-          #                 registry, and a 200 that contradicts the failed inspect.
+          #   OK            HTTP 200 to the HEAD (full Accept header, valid token): the registry positively states the
+          #                 manifest exists, which is the question this gate asks. `docker manifest inspect` issues a GET,
+          #                 which counts toward the Docker Hub pull limit and fails under throttling; the HEAD does not
+          #                 count and is not throttled, so the two disagree in exactly that case. The positive answer wins.
+          #   UNKNOWN       anything else, including a request that failed outright and an unclassifiable registry.
+          # A second argument `noget` forbids the GET fallback for a status HEAD cannot classify (that status is then
+          # UNKNOWN): used when `docker manifest inspect` was rate limited, so no manifest GET is added to a throttled registry.
           # Absence is only ever REPORTED when the registry says so; it is never inferred from a failure.
           # Docker Hub answers 401, not 404, for a repository that does not exist or is private, so a missing
           # Docker Hub REPOSITORY classifies UNAUTHORIZED (still red, still not-verified); a missing TAG in an
           # existing public repository is a 404 and classifies MISSING.
           classify_ref() {
-            local ref="$1" nm tag host repo cfg code body tokbody tok=""
+            local ref="$1" noget="${2:-}" nm tag host repo cfg code body tokbody tok=""
             local accept="application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json"
             # A digest ref (repo@sha256:...) is addressed BY its digest. Splitting it on the last colon would build
             # /v2/<repo>@sha256/manifests/<hex>, a path no registry has, and the 404 it earns would be read as
             # absence. A tag ref splits on the last colon only AFTER the last slash, so host:5000/repo:tag parses.
             if [[ "$ref" == *@* ]]; then
               nm="${ref%%@*}"; tag="${ref#*@}"
+              # repo:tag@sha256:... : the digest wins, and the tag is dropped with the same /-aware rule that
+              # keeps host:5000/repo whole (only a colon AFTER the last slash is a tag separator).
+              if [[ "${nm##*/}" == *:* ]]; then nm="${nm%:*}"; fi
             elif [[ "${ref##*/}" == *:* ]]; then
               nm="${ref%:*}"; tag="${ref##*:}"
             else
@@ -290,6 +298,7 @@ jobs:
             case "$code" in
               200|401|403|404|429|000) ;;   # a HEAD answers these by status alone
               *) # a status HEAD cannot classify: read the body once, to find MANIFEST_UNKNOWN or a rate-limit message
+                if [ -n "$noget" ]; then echo "UNKNOWN HTTP ${code}"; rm -f "$body" "$tokbody"; return 0; fi
                 code="$(curl -sS -K - -o "$body" -w '%{http_code}' --max-time 20 \
                   "https://${host}/v2/${repo}/manifests/${tag}" <<< "$cfg" 2>/dev/null)" || code=000 ;;
             esac
@@ -300,12 +309,21 @@ jobs:
             elif [ "$code" = 404 ] || { [ "$code" != 200 ] && grep -q 'MANIFEST_UNKNOWN' "$body" 2>/dev/null; }; then
               echo "MISSING HTTP ${code}"
             elif [ "$code" = 200 ]; then
-              echo "UNKNOWN registry lists the manifest although docker manifest inspect failed (HTTP 200)"
+              echo "OK registry HEAD 200"
             else
               echo "UNKNOWN HTTP ${code}"
             fi
             rm -f "$body" "$tokbody"
             return 0
+          }
+          # inspect_throttled TEXT: does the stderr of a failed `docker manifest inspect` name a rate limit?
+          inspect_throttled() { grep -qiE 'toomanyrequests|rate limit|(^|[^0-9])429([^0-9]|$)' <<< "$1"; }
+          # inspect_reason TEXT: a short, single-line reason for the log. Stderr can carry URLs and credentials in
+          # principle, so URLs are replaced, non-printables dropped, and the result cut to 100 characters.
+          inspect_reason() {
+            local r
+            r="$(printf '%s' "$1" | head -n 1 | sed -E 's#[A-Za-z][A-Za-z0-9+.-]*://[^[:space:]]*#<url>#g' | tr -cd '[:print:]' | cut -c1-100)"
+            if [ -n "$r" ]; then printf '%s' "$r"; else printf 'no message'; fi
           }
           declared_total=0; decl_errors=0 # krateo.io/images (see the header); both stay 0 for a chart that declares nothing
 
@@ -685,30 +703,47 @@ jobs:
               # create the repository, reads 401 while its build is still in flight. Stopping on it would turn
               # exactly the case the long budget exists for into a red release minutes in. MISSING and UNKNOWN
               # keep the full budget for the same reason. Whatever remains at the end is classified again.
-              found=0; probe_n=0; res=""; early_stop=0
+              #
+              # Two questions, answered by two sources. "Is waiting worth it?" is answered by the stderr of the
+              # `docker manifest inspect` that failed: if it names a rate limit, no image build finishing will clear
+              # it, so the wait ends (at the EARLY_ATTEMPTS check). "Does the image exist?" is answered by the
+              # registry, with one HEAD (never counted against the pull limit). A HEAD 200 is the registry positively
+              # stating the manifest exists, so it is a verified OK even though inspect (a GET) failed. When the
+              # stderr named a rate limit, no manifest GET is ever added.
+              found=0; probe_n=0; res=""; early_stop=0; ierr=""; ireason=""
               for _ in $(seq 1 "$attempts"); do
                 probe_n=$((probe_n+1))
-                if docker manifest inspect "$img" >/dev/null 2>&1; then found=1; break; fi
+                if ierr="$(docker manifest inspect "$img" 2>&1 >/dev/null)"; then found=1; break; fi
                 if [ "$probe_n" = "$EARLY_ATTEMPTS" ] && [ "$attempts" -gt "$EARLY_ATTEMPTS" ]; then
+                  if inspect_throttled "$ierr"; then
+                    res="$(classify_ref "$img" noget)"; early_stop=1; break
+                  fi
                   res="$(classify_ref "$img")"
-                  case "${res%% *}" in THROTTLED) early_stop=1; break ;; esac
+                  case "${res%% *}" in THROTTLED|OK) early_stop=1; break ;; esac
                 fi
                 sleep "$nap"
               done
-              if [ "$found" = 1 ]; then
+              if [ "$found" = 0 ] && [ "$early_stop" = 0 ]; then
+                # The budget ran out. Ask the registry again, so the verdict comes from the final state.
+                if inspect_throttled "$ierr"; then res="$(classify_ref "$img" noget)"; else res="$(classify_ref "$img")"; fi
+              fi
+              ireason="$(inspect_reason "$ierr")"
+              if [ "$found" = 0 ] && [ "${res%% *}" = OK ]; then
+                echo "  OK      $img   (registry HEAD 200; docker manifest inspect failed: ${ireason})"
+              elif [ "$found" = 1 ]; then
                 echo "  OK      $img"
               else
                 # An early stop did not use the budget up, so it says nothing about a build being in flight.
                 if [ "$early_stop" = 0 ] && [ "$attempts" = "$FULL_ATTEMPTS" ]; then exhausted=1; fi
-                # The inspect failed, which means "absent" and "could not look" alike. Ask the registry (again, if
-                # the budget ran out after an early answer, so the verdict comes from the final state).
-                if [ "$early_stop" = 0 ]; then res="$(classify_ref "$img")"; fi
+                # The inspect failed, which means "absent" and "could not look" alike; `res` is the registry's answer.
                 verdict="${res%% *}"; detail="${res#* }"
-                if [ "$early_stop" = 1 ]; then detail="${detail}; stopped waiting after ${probe_n} attempts, since waiting for an image build cannot clear this"; fi
+                if [ "$early_stop" = 1 ] && [ "$verdict" != MISSING ]; then detail="${detail}; stopped waiting after ${probe_n} attempts, since waiting for an image build cannot clear this"; fi
                 case "$verdict" in
                   MISSING)
                     echo "  MISSING $img   <- referenced by ${name}"
-                    if [ "$attempts" = "$FULL_ATTEMPTS" ]; then
+                    if [ "$early_stop" = 1 ]; then
+                      echo "::error::chart ${name} references an image that does not exist: ${img} (the registry reports it absent; docker manifest inspect was rate limited, so waiting was stopped after ${probe_n} attempts)"
+                    elif [ "$attempts" = "$FULL_ATTEMPTS" ]; then
                       echo "::error::chart ${name} references an image that does not exist: ${img} (waited ~60m; the image-build workflow may have failed, or is still gated behind its test suite)"
                     else
                       echo "::error::chart ${name} references an image that does not exist: ${img} (the registry reports it absent after ${attempts} attempt(s); an earlier reference already waited the full ~60m, so the build is not in flight)"
