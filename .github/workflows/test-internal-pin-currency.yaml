@@ -1,0 +1,33 @@
+# NOT reusable: this repo's own offline test of the pin-currency gate (.github/scripts/internal_pin_currency_test.py:
+# fixed state, stale, newest-wins, uncheckable pins, empty API answer, and the pull-request deadlock arms). It is safe
+# as a PR check: it never calls the API and never asks whether the real pins are current.
+name: test-internal-pin-currency
+
+on:
+  pull_request:
+    paths:
+      - ".github/scripts/internal_pin_currency*.py"
+      - ".github/workflows/internal-pin-currency.yaml"
+      - ".github/workflows/test-internal-pin-currency.yaml"
+      - ".github/workflows/release-oci.yaml"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/scripts/internal_pin_currency*.py"
+      - ".github/workflows/internal-pin-currency.yaml"
+      - ".github/workflows/test-internal-pin-currency.yaml"
+      - ".github/workflows/release-oci.yaml"
+
+permissions:
+  contents: read
+
+jobs:
+  internal-pin-currency-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: pip install pyyaml
+      - run: PYTHONDONTWRITEBYTECODE=1 python3 .github/scripts/internal_pin_currency_test.py .

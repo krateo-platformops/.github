@@ -1,0 +1,32 @@
+# NOT reusable: this repo's own gate that every internal call of a reusable workflow names the newest commit on
+# main that touched it (.github/scripts/internal_pin_currency.py). internal_pins.py proves a pin's form; this proves
+# its currency, which is what tag 3.10.0 got wrong.
+#
+# DELIBERATELY NOT a pull_request trigger. A PR that changes a leaf cannot pin the merge commit that does not exist
+# yet, so a PR check would make every leaf change unmergeable. It is red on push to main (a leaf merged and its
+# bump has not) and on a pushed tag (a release cut with a stale pin). A tag push cannot be prevented from here,
+# only reported at once; the test suite asserts this file has no pull_request trigger.
+name: internal-pin-currency
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  internal-pin-currency:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Every internal reusable-workflow pin is the newest commit on main touching that workflow
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -I .github/scripts/internal_pin_currency.py .
