@@ -114,14 +114,27 @@ jobs:
     # A finite ceiling, so the gate always REPORTS instead of being cancelled by the platform's 360-minute default
     # (which reads as infrastructure flakiness rather than as a finding). A caller cannot set this: `timeout-minutes`
     # is not an allowed key on a job that `uses:` a reusable workflow. The number is sized against the probe budget
-    # below, which was itself sized as a ~20m test suite plus a ~30m worst-case build, with headroom (~60m):
-    #   first reference, full budget   120 attempts x (30s + one probe)        ~ 64m typical, ~80m at 10s per probe
-    #   each later reference           3 attempts x (10s + one probe) + 1 classification request (<= 2 x 20s)
-    #                                  ~ 40s typical, ~100s at 10s per probe
-    #   after 120 minutes elapsed      ONE attempt, no wait, per reference (see DEADLINE_S): ~3s typical, ~50s worst
-    # Setup (checkout, helm, rendering) adds a few minutes. 150 leaves 30 minutes after the 120-minute deadline: at
-    # typical latency that absorbs several hundred more references, at the 10s-per-probe worst case about 35. The
-    # deadline is what makes "always reports" true for a large declared set; the timeout is the backstop behind it.
+    # below, which was itself sized as a ~20m test suite plus a ~30m worst-case build, with headroom (~60m).
+    # p is one `docker manifest inspect`: ~2s typical, 10s as a pessimistic figure.
+    #   first reference that is genuinely absent   120 x (30s + p)  ~ 64m typical, ~80m at p=10s
+    #   each later absent reference                3 x (10s + p) + one classification (<= 2 x 20s)
+    #                                              ~ 40s typical, ~100s at p=10s
+    #   a THROTTLED reference                      stops after 3 attempts: 2 x 30s waits + 3p + classification
+    #                                              ~ 70s typical, ~130s at p=10s, and it does NOT use up the long budget
+    #   an UNAUTHORIZED reference                  keeps the full budget (Docker Hub says 401 for a repository that does
+    #                                              not exist yet), so it costs what an absent one costs
+    #   after 120 minutes elapsed                  ONE attempt, no wait, per reference (DEADLINE_S)
+    # Sized against the measured adopter, the largest declared set known: 16 declarations in 12 charts, 13 of them
+    # non-ghcr and only 9 distinct images on 3 registries, never more than 4 non-ghcr references in one chart.
+    # Taking the generous ceiling of 25 references in one run:
+    #   all 25 absent (a real finding)             64m + 24 x 40s   ~ 80m typical;  80m + 24 x 100s = 120m at p=10s
+    #   all 13 non-ghcr throttled (a bad registry day)   13 x 70s   ~ 15m typical;  13 x 130s       ~ 28m at p=10s
+    #   one absent + 12 throttled (the measured set)   64m + 12 x 70s ~ 78m typical;  80m + 12 x 130s ~ 106m at p=10s
+    #   one absent + 24 throttled                  64m + 24 x 70s   ~ 92m typical;  80m + 24 x 130s = 132m at p=10s,
+    #                                              where the 120-minute deadline shortens the tail
+    # Setup (checkout, helm, rendering) adds a few minutes. So the measured set finishes in roughly 15 to 95 minutes
+    # and stays under the 150-minute ceiling even at p=10s; the 120-minute deadline plus 30 minutes of headroom (150) is what
+    # keeps an UNmeasured, much larger set reporting rather than being killed.
     timeout-minutes: 150
     outputs:
       missing_count: ${{ steps.verify.outputs.missing_count }}
@@ -199,11 +212,15 @@ jobs:
           throttled=0; unauthorized=0; unknown=0
           FULL_ATTEMPTS=120   # x 30s ~= 60 min: the first reference's budget, unchanged
           SHORT_ATTEMPTS=3    # x 10s: every reference after one has exhausted the full budget
+          EARLY_ATTEMPTS=3    # a reference still failing after this many attempts is classified once, early
           DEADLINE_S=7200     # once the step has run this long, one attempt and no wait per reference
           exhausted=0         # becomes 1 the first time a reference uses its whole FULL_ATTEMPTS budget
 
           # classify_ref REF: ONE registry API request (plus the anonymous token request Docker Hub and GHCR
           # need first), run only after `docker manifest inspect` has failed. Prints "<VERDICT> <detail>".
+          # The manifest request is a HEAD: Docker documents that HEAD requests do not count toward the Docker Hub
+          # pull rate limit and GET does. A GET is made only for a status a HEAD cannot classify (it has no body, so
+          # it cannot show MANIFEST_UNKNOWN or a rate-limit message), never on the answers HEAD can give by status.
           #   MISSING       HTTP 404 or MANIFEST_UNKNOWN: the registry says the reference does not exist.
           #   THROTTLED     HTTP 429, or a body naming toomanyrequests / rate limit: the registry would not answer.
           #   UNAUTHORIZED  HTTP 401 or 403: the registry would not let this probe look. Not absence.
@@ -216,7 +233,16 @@ jobs:
           classify_ref() {
             local ref="$1" nm tag host repo cfg code body tokbody tok=""
             local accept="application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json"
-            nm="${ref%:*}"; tag="${ref##*:}"
+            # A digest ref (repo@sha256:...) is addressed BY its digest. Splitting it on the last colon would build
+            # /v2/<repo>@sha256/manifests/<hex>, a path no registry has, and the 404 it earns would be read as
+            # absence. A tag ref splits on the last colon only AFTER the last slash, so host:5000/repo:tag parses.
+            if [[ "$ref" == *@* ]]; then
+              nm="${ref%%@*}"; tag="${ref#*@}"
+            elif [[ "${ref##*/}" == *:* ]]; then
+              nm="${ref%:*}"; tag="${ref##*:}"
+            else
+              nm="$ref"; tag="latest"
+            fi
             case "$nm" in
               */*) host="${nm%%/*}"; repo="${nm#*/}" ;;
               *)   host=""; repo="$nm" ;;
@@ -259,8 +285,14 @@ jobs:
             esac
             cfg="header = \"Accept: ${accept}\""
             if [ -n "$tok" ]; then cfg="${cfg}"$'\n'"header = \"Authorization: Bearer ${tok}\""; fi
-            code="$(curl -sS -K - -o "$body" -w '%{http_code}' --max-time 20 \
+            code="$(curl -sS -I -K - -o /dev/null -w '%{http_code}' --max-time 20 \
               "https://${host}/v2/${repo}/manifests/${tag}" <<< "$cfg" 2>/dev/null)" || code=000
+            case "$code" in
+              200|401|403|404|429|000) ;;   # a HEAD answers these by status alone
+              *) # a status HEAD cannot classify: read the body once, to find MANIFEST_UNKNOWN or a rate-limit message
+                code="$(curl -sS -K - -o "$body" -w '%{http_code}' --max-time 20 \
+                  "https://${host}/v2/${repo}/manifests/${tag}" <<< "$cfg" 2>/dev/null)" || code=000 ;;
+            esac
             if [ "$code" = 429 ] || { [ "$code" != 200 ] && grep -qiE 'toomanyrequests|rate limit' "$body" 2>/dev/null; }; then
               echo "THROTTLED HTTP ${code}"
             elif [ "$code" = 401 ] || [ "$code" = 403 ]; then
@@ -646,18 +678,33 @@ jobs:
               # inside the job's timeout-minutes. (The comment above the job gives the arithmetic.)
               if [ "$exhausted" = 1 ]; then attempts="$SHORT_ATTEMPTS"; nap=10; else attempts="$FULL_ATTEMPTS"; nap=30; fi
               if [ "$SECONDS" -ge "$DEADLINE_S" ]; then attempts=1; nap=0; fi
-              found=0
+              # After EARLY_ATTEMPTS failures the registry is asked once (a HEAD, which costs no pull quota), and
+              # ONLY a THROTTLED answer stops the wait: rate limiting is never cured by an image build finishing.
+              # UNAUTHORIZED must NOT stop it, though it looks as hopeless: Docker Hub answers 401 (not 404) for a
+              # repository that does not exist YET, so a release's first image under a new name, whose push will
+              # create the repository, reads 401 while its build is still in flight. Stopping on it would turn
+              # exactly the case the long budget exists for into a red release minutes in. MISSING and UNKNOWN
+              # keep the full budget for the same reason. Whatever remains at the end is classified again.
+              found=0; probe_n=0; res=""; early_stop=0
               for _ in $(seq 1 "$attempts"); do
+                probe_n=$((probe_n+1))
                 if docker manifest inspect "$img" >/dev/null 2>&1; then found=1; break; fi
+                if [ "$probe_n" = "$EARLY_ATTEMPTS" ] && [ "$attempts" -gt "$EARLY_ATTEMPTS" ]; then
+                  res="$(classify_ref "$img")"
+                  case "${res%% *}" in THROTTLED) early_stop=1; break ;; esac
+                fi
                 sleep "$nap"
               done
               if [ "$found" = 1 ]; then
                 echo "  OK      $img"
               else
-                if [ "$attempts" = "$FULL_ATTEMPTS" ]; then exhausted=1; fi
-                # The inspect failed, which means "absent" and "could not look" alike. Ask the registry once.
-                res="$(classify_ref "$img")"
+                # An early stop did not use the budget up, so it says nothing about a build being in flight.
+                if [ "$early_stop" = 0 ] && [ "$attempts" = "$FULL_ATTEMPTS" ]; then exhausted=1; fi
+                # The inspect failed, which means "absent" and "could not look" alike. Ask the registry (again, if
+                # the budget ran out after an early answer, so the verdict comes from the final state).
+                if [ "$early_stop" = 0 ]; then res="$(classify_ref "$img")"; fi
                 verdict="${res%% *}"; detail="${res#* }"
+                if [ "$early_stop" = 1 ]; then detail="${detail}; stopped waiting after ${probe_n} attempts, since waiting for an image build cannot clear this"; fi
                 case "$verdict" in
                   MISSING)
                     echo "  MISSING $img   <- referenced by ${name}"
@@ -700,7 +747,7 @@ jobs:
               echo "unknown_count=${unknown}"
             } >> "$GITHUB_OUTPUT"
           fi
-          if [ "$unverified" -gt 0 ]; then
+          if [ $((failed+unverified)) -gt 0 ]; then
             summary="${unverified} image(s) not verified: ${throttled} throttled, ${unauthorized} unauthorized, ${unknown} unknown; ${failed} missing"
             echo "$summary"
             if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then echo "$summary" >> "$GITHUB_STEP_SUMMARY"; fi

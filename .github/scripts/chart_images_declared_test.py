@@ -43,7 +43,7 @@ bad = []
 ARMS_RUN = 0
 
 # Declared count; a skipped arm looks exactly like a passed one (see chart_images_vendored_test.py).
-EXPECTED_ARMS = 93
+EXPECTED_ARMS = 120
 
 
 def arms_guard(ran):
@@ -77,22 +77,24 @@ def write_exe(name, text):
 # a ref that never appears costs 120 instant retries (the real budget, minus the waiting). gh fails: APP_VERSION is
 # then resolved only from the input, never from the network.
 write_exe("docker", '#!/bin/bash\n[ "$1 $2" = "manifest inspect" ] || exit 1\n'
-                    'echo "$3" >> "$PROBE_LOG"\ngrep -Fxq -- "$3" "$EXISTS_FILE"\n')
+                    'echo "$3" >> "$PROBE_LOG"\n'
+                    '[ -n "$OK_AFTER" ] && [ "$(grep -Fxc -- "$3" "$PROBE_LOG")" -ge "$OK_AFTER" ] && exit 0\n'
+                    'grep -Fxq -- "$3" "$EXISTS_FILE"\n')
 write_exe("sleep", "#!/bin/bash\nexit 0\n")
 write_exe("gh", "#!/bin/bash\nexit 1\n")
-# `curl` stands in for the registry API. It records `<url> k=<1 if a credential/header config was passed on stdin>` and
+# `curl` stands in for the registry API. It records `<url> k=<1 if a credential/header config was passed on stdin> m=<HEAD|GET>` and
 # answers by rule: CURL_RULES is a space-separated list of `<url substring>=<mode>` (the last matching rule wins),
 # CURL_DEFAULT the mode otherwise. Manifest modes: 404 (MANIFEST_UNKNOWN body), 429, 401, 403, 500, 200, bodyrl (a 400
 # whose body names the rate limit), fail (curl itself fails). Token modes: tok429, tok403, tokfail; any other mode
 # gets a token.
 write_exe("curl", r'''#!/bin/bash
-out=""; url=""; k=0
+out=""; url=""; k=0; m=GET
 while [ $# -gt 0 ]; do
-  case "$1" in -o) out="$2"; shift ;; -K) k=1; shift ;; -w|--max-time) shift ;; -*) ;; *) url="$1" ;; esac
+  case "$1" in -o) out="$2"; shift ;; -K) k=1; shift ;; -I) m=HEAD ;; -w|--max-time) shift ;; -*) ;; *) url="$1" ;; esac
   shift
 done
 if [ "$k" = 1 ]; then cat > /dev/null; fi
-echo "$url k=$k" >> "$CURL_LOG"
+echo "$url k=$k m=$m" >> "$CURL_LOG"
 mode="$CURL_DEFAULT"
 for r in $CURL_RULES; do case "$url" in *"${r%%=*}"*) mode="${r#*=}" ;; esac; done
 body=""
@@ -114,6 +116,7 @@ case "$url" in
       *) code=404; body='{"errors":[{"code":"MANIFEST_UNKNOWN"}]}' ;;
     esac ;;
 esac
+if [ "$m" = HEAD ]; then body=""; fi
 printf '%s' "$body" > "$out"
 printf '%s' "$code"
 ''')
@@ -137,7 +140,7 @@ def make_root(charts):
 LAST = {}  # the side files of the most recent gate() run: curl log, GITHUB_OUTPUT, GITHUB_STEP_SUMMARY
 
 
-def gate(charts, exists=(), step=None, app_version="4.5.6", curl_rules="", curl_default="404"):
+def gate(charts, exists=(), step=None, app_version="4.5.6", curl_rules="", curl_default="404", ok_after=""):
     """Run the step. Returns (rc, output, refs the registry was asked about). The output is normalised only by
     replacing the temp root, so a golden compares byte for byte otherwise."""
     root = make_root(charts)
@@ -153,7 +156,7 @@ def gate(charts, exists=(), step=None, app_version="4.5.6", curl_rules="", curl_
     env = dict(os.environ, PATH=shim + os.pathsep + os.environ["PATH"], CHART_VERSION_IN="1.2.3",
                APP_VERSION_IN=app_version, VENDORED_DEPENDENCIES="false", CHART_ROOT=root, GH_TOKEN="unused",
                GITHUB_REPOSITORY="example/example", GITHUB_REF="refs/heads/test", EXISTS_FILE=ex, PROBE_LOG=log,
-               CURL_LOG=clog, CURL_RULES=curl_rules, CURL_DEFAULT=curl_default, GITHUB_OUTPUT=gout, GITHUB_STEP_SUMMARY=gsum)
+               OK_AFTER=str(ok_after), CURL_LOG=clog, CURL_RULES=curl_rules, CURL_DEFAULT=curl_default, GITHUB_OUTPUT=gout, GITHUB_STEP_SUMMARY=gsum)
     p = subprocess.run(["bash", script], env=env, capture_output=True, text=True)
     out = (p.stdout + p.stderr).replace(root, "<root>")
     LAST.update(curl=open(clog).read().splitlines(), outputs=dict(l.split("=", 1) for l in open(gout).read().split()),
@@ -512,30 +515,138 @@ check("classify: a passing run prints no breakdown line and makes NO registry AP
       and LAST["outputs"] == {"missing_count": "0", "unverified_count": "0", "throttled_count": "0",
                               "unauthorized_count": "0", "unknown_count": "0"}, out)
 
-# one classification request per failed image: the manifest, preceded by the token request the registry needs
-rc, out, probes = gate(multi(A1), [], curl_default="404")
-check("classify: ghcr.io costs one token request and one manifest request, the token request carrying the job's token config",
-      LAST["curl"] == ["https://ghcr.io/token?service=ghcr.io&scope=repository:example/aa:pull k=1",
-                       "https://ghcr.io/v2/example/aa/manifests/1.0.0 k=1"], str(LAST["curl"]))
-HUB = "nginx:1.25.0"
-rc, out, probes = gate(multi(HUB), [], curl_default="404")
-check("classify: Docker Hub gets its anonymous token (no credential config at all) and the library/ repository path",
-      LAST["curl"] == ["https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/nginx:pull k=0",
-                       "https://registry-1.docker.io/v2/library/nginx/manifests/1.25.0 k=1"]
-      and "  MISSING %s" % HUB in out, str(LAST["curl"]))
-rc, out, probes = gate(multi("quay.io/org/tool:2.0"), [], curl_default="404")
-check("classify: another registry is asked once, anonymously, with no token step; a 404 there is MISSING",
-      LAST["curl"] == ["https://quay.io/v2/org/tool/manifests/2.0 k=1"] and "  MISSING quay.io/org/tool:2.0" in out, str(LAST["curl"]))
-rc, out, probes = gate(multi(HUB), [], curl_rules="auth.docker.io=tok429")
-check("classify: Docker Hub throttling its own token endpoint is THROTTLED (the case this change exists for), not MISSING",
-      rc != 0 and "THROTTLED" in out and "MISSING" not in out and LAST["outputs"]["missing_count"] == "0", out)
-
-# the budget
 def attempts(ps):
     c = Counter(ps)
     return [c[r] for r in (A1, A2, A3)]
 
 
+# one classification request per classification: the manifest HEAD, preceded by the token request the registry needs.
+# (429 answers stop the wait at the early classification, so exactly one happens; a 404 is classified early AND at the end.)
+rc, out, probes = gate(multi(A1), [], curl_default="429")
+check("classify: ghcr.io costs one token request and one manifest HEAD, the token request carrying the job's token config",
+      LAST["curl"] == ["https://ghcr.io/token?service=ghcr.io&scope=repository:example/aa:pull k=1 m=GET",
+                       "https://ghcr.io/v2/example/aa/manifests/1.0.0 k=1 m=HEAD"], str(LAST["curl"]))
+HUB = "nginx:1.25.0"
+rc, out, probes = gate(multi(HUB), [], curl_default="429")
+check("classify: Docker Hub gets its anonymous token (no credential config at all), the library/ path, and a manifest HEAD",
+      LAST["curl"] == ["https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/nginx:pull k=0 m=GET",
+                       "https://registry-1.docker.io/v2/library/nginx/manifests/1.25.0 k=1 m=HEAD"]
+      and "THROTTLED    %s" % HUB in out, str(LAST["curl"]))
+rc, out, probes = gate(multi("quay.io/org/tool:2.0"), [], curl_default="404")
+check("classify: another registry is asked anonymously with no token step, by HEAD; a 404 there is MISSING (classified early and at the end)",
+      LAST["curl"] == ["https://quay.io/v2/org/tool/manifests/2.0 k=1 m=HEAD"] * 2 and "  MISSING quay.io/org/tool:2.0" in out, str(LAST["curl"]))
+rc, out, probes = gate(multi(HUB), [], curl_rules="auth.docker.io=tok429")
+check("classify: Docker Hub throttling its own token endpoint is THROTTLED (the case this change exists for), not MISSING",
+      rc != 0 and "THROTTLED" in out and "MISSING" not in out and LAST["outputs"]["missing_count"] == "0", out)
+
+# HEAD, with a GET only for a status HEAD cannot classify
+rc, out, probes = gate(multi("quay.io/org/tool:2.0"), [], curl_default="500")
+check("HEAD: a 500 is a status HEAD cannot classify, so ONE GET follows it (per classification); the answer is UNKNOWN, not MISSING",
+      LAST["curl"][:2] == ["https://quay.io/v2/org/tool/manifests/2.0 k=1 m=HEAD", "https://quay.io/v2/org/tool/manifests/2.0 k=1 m=GET"]
+      and "UNKNOWN      quay.io/org/tool:2.0" in out and "MISSING" not in out, str(LAST["curl"]))
+rc, out, probes = gate(multi("quay.io/org/tool:2.0"), [], curl_default="bodyrl")
+check("HEAD: a status HEAD cannot classify, whose GET body names the rate limit, is THROTTLED (the body is what said so)",
+      "THROTTLED    quay.io/org/tool:2.0" in out and [l.split()[-1] for l in LAST["curl"]][:2] == ["m=HEAD", "m=GET"], str(LAST["curl"]))
+rc, out, probes = gate(multi(A1, HUB), [], curl_default="404")
+check("HEAD: no manifest GET is made when HEAD can answer by status (404 here), so none counts against a pull limit",
+      LAST["curl"] and all(l.endswith("m=HEAD") for l in LAST["curl"] if "/manifests/" in l), str(LAST["curl"]))
+
+# digest, port and bare refs are parsed into the path the registry actually has
+DG = "sha256:" + "a" * 64
+cases = {
+    "repo@sha256 on ghcr": ("ghcr.io/example/aa@" + DG, ["https://ghcr.io/token?service=ghcr.io&scope=repository:example/aa:pull k=1 m=GET",
+                                                          "https://ghcr.io/v2/example/aa/manifests/%s k=1 m=HEAD" % DG]),
+    "docker.io/library/busybox@sha256 (Docker Hub)": ("docker.io/library/busybox@" + DG, ["https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/busybox:pull k=0 m=GET",
+                                                                   "https://registry-1.docker.io/v2/library/busybox/manifests/%s k=1 m=HEAD" % DG]),
+    "host:5000/repo:tag": ("localhost:5000/team/tool:v2", ["https://localhost:5000/v2/team/tool/manifests/v2 k=1 m=HEAD"]),
+    "bare repo:tag": ("busybox:1.36", ["https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/busybox:pull k=0 m=GET",
+                                       "https://registry-1.docker.io/v2/library/busybox/manifests/1.36 k=1 m=HEAD"]),
+}
+# a declared ref is the only way a digest reaches the loop (the gate's grep takes `image: repo:tag` only)
+mut_parse = mutate('if [[ "$ref" == *@* ]]; then', "if false; then")
+for label, (ref, want) in cases.items():
+    ch = multi(ref) if "/" not in ref else chart("d", annotation=ref, tpl=CEL % ref)  # a bare repo:tag reaches the loop by the grep
+    rc, out, probes = gate(ch, [], curl_default="429")
+    got = list(LAST["curl"])
+    check("parse (%s): the request goes to the path the registry has, and a failed inspect is classified by its real answer" % label,
+          got == want and probes[0] == ref and "THROTTLED" in out and "MISSING" not in out, str(got))
+    rc_m, out_m, _ = gate(ch, [], curl_default="429", step=mut_parse)
+    if "@" in ref:
+        check("parse (%s), negative control: the pre-fix parse builds /v2/<repo>@sha256/manifests/<hex>, which the arm above rejects" % label,
+              any("@sha256/manifests/" in l or "%40sha256" in l for l in LAST["curl"]) and list(LAST["curl"]) != want, str(LAST["curl"]))
+    else:
+        check("parse (%s), control: the digest branch removed changes nothing for a ref without a digest" % label,
+              list(LAST["curl"]) == want, str(LAST["curl"]))
+rc, out, probes = gate(chart("d", annotation="ghcr.io/example/aa@" + DG, tpl=CEL % ("ghcr.io/example/aa@" + DG)), [], curl_default="404")
+check("parse: a digest ref the registry really does not have (404 at the RIGHT path) is MISSING",
+      "  MISSING ghcr.io/example/aa@" in out and rc != 0 and LAST["outputs"]["missing_count"] == "1", out)
+
+# early classification: wait only where waiting can help
+rc, out, probes = gate(multi(A1), [], curl_default="429")
+check("early: a THROTTLED reference stops after 3 attempts, not 120, and says why",
+      len(probes) == 3 and "THROTTLED" in out and "stopped waiting after 3 attempts" in out and rc != 0, str(len(probes)))
+rc, out, probes = gate(multi(A1), [], curl_default="401")
+check("early: an UNAUTHORIZED reference does NOT stop (Docker Hub says 401 for a repository that does not exist yet): full 120 attempts",
+      len(probes) == 120 and "UNAUTHORIZED %s" % A1 in out and "stopped waiting" not in out, str(len(probes)))
+# THE regression this rule pins: a 401 at attempt 3 (repository not created yet), the push lands at attempt 10 -> OK
+rc, out, probes = gate(multi(A1), [], curl_default="401", ok_after=10)
+check("early: a reference that classifies 401 at attempt 3 and is published by attempt 10 ends OK, not red",
+      rc == 0 and "  OK      %s" % A1 in out and len(probes) == 10 and "UNAUTHORIZED" not in out, "%d\n%s" % (len(probes), out))
+mut = mutate("THROTTLED) early_stop=1; break ;;", "THROTTLED|UNAUTHORIZED) early_stop=1; break ;;")
+rc_m, out_m, probes_m = gate(multi(A1), [], curl_default="401", ok_after=10, step=mut)
+check("early, negative control: with UNAUTHORIZED wrongly short-circuiting, the same run goes RED after 3 attempts, which the arm above rejects",
+      rc_m != 0 and len(probes_m) == 3 and "UNAUTHORIZED" in out_m, "%d\n%s" % (len(probes_m), out_m))
+rc, out, probes = gate(multi(A1), [], curl_default="404")
+check("early: a 404 at attempt 3 is the build-still-in-flight case and runs the FULL 120-attempt budget (classified early and again at the end)",
+      len(probes) == 120 and "  MISSING %s" % A1 in out and "stopped waiting" not in out
+      and sum(1 for l in LAST["curl"] if "/manifests/" in l) == 2, "%d %s" % (len(probes), LAST["curl"]))
+rc, out, probes = gate(multi(A1), [], curl_default="500")
+check("early: an UNKNOWN at attempt 3 also runs the full budget", len(probes) == 120 and "UNKNOWN      %s" % A1 in out, str(len(probes)))
+mut = mutate("THROTTLED) early_stop=1; break ;;", "THROTTLED|MISSING) early_stop=1; break ;;")
+rc_m, out_m, probes_m = gate(multi(A1), [], curl_default="404", step=mut)
+check("early, negative control: short-circuiting on a 404 stops after 3 attempts and loses the in-flight wait, which the 404 arm above rejects",
+      len(probes_m) == 3, str(len(probes_m)))
+mut = mutate("THROTTLED) early_stop=1; break ;;", "THROTTLED) ;;")
+rc_m, out_m, probes_m = gate(multi(A1), [], curl_default="429", step=mut)
+check("early, negative control: with the early stop removed a throttled reference waits all 120 again, which the arms above reject",
+      len(probes_m) == 120, str(len(probes_m)))
+rc, out, probes = gate(multi(A1, A2, A3), [], curl_rules="aa=429", curl_default="404")
+check("early: a throttled first reference does NOT use up the long budget, so the next absent one still gets the full 120",
+      attempts(probes) == [3, 120, 3], str(attempts(probes)))
+
+# The shim answers the same whatever flag the real curl is given, so no behavioural arm can see the real invocation.
+# `-X HEAD` sends a HEAD but still waits for a body that never comes: every call would hang to --max-time and read as
+# HTTP 000, i.e. every unresolved image would classify UNKNOWN. This static arm reads the workflow text itself.
+def head_invocation_ok(text):
+    flat = text.replace("\\\n", " ")
+    invs = re.findall(r"curl [^\n]*manifests/[^\n]*", flat)
+    return (len(invs) == 2                                    # the HEAD, and the one GET fallback
+            and re.search(r"curl (-\S+ )*-I ", invs[0]) is not None            # the classification request is a real HEAD
+            and "-X" not in invs[0] and "-I" not in invs[1]    # and the fallback is the plain GET
+            and not re.search(r"(-X|--request)\s*HEAD", flat))
+
+
+check("HEAD (static, workflow text): the classification manifest request carries -I and no `-X HEAD`; the fallback is a plain GET",
+      head_invocation_ok(STEP_TEXT), "")
+check("HEAD (static), negative control: the same check on the step with `-I` changed to `-X HEAD` FAILS, so it can see the broken flag",
+      not head_invocation_ok(STEP_TEXT.replace("curl -sS -I -K -", "curl -sS -X HEAD -K -")), "")
+check("HEAD (static), negative control: and on the step with no HEAD flag at all",
+      not head_invocation_ok(STEP_TEXT.replace("curl -sS -I -K -", "curl -sS -K -")), "")
+rc, out, probes = gate(multi(A1), [], curl_default="404")
+check("HEAD (behavioural): a 404 with NO body (a HEAD never has one) is MISSING, decided on the status alone, never UNKNOWN",
+      "  MISSING %s" % A1 in out and "UNKNOWN" not in out and not any(l.endswith("m=GET") and "/manifests/" in l for l in LAST["curl"]), out)
+
+# the breakdown prints whenever anything failed, zeros included
+rc, out, probes = gate(multi(A1), [], curl_default="404")
+BL = "0 image(s) not verified: 0 throttled, 0 unauthorized, 0 unknown; 1 missing"
+check("summary: a MISSING-only run prints the full breakdown with its zeros (log and step summary)",
+      rc != 0 and BL in out and BL in LAST["summary"], out)
+mut = mutate("if [ $((failed+unverified)) -gt 0 ]; then", 'if [ "$unverified" -gt 0 ]; then')
+rc_m, out_m, _ = gate(multi(A1), [], curl_default="404", step=mut)
+check("summary, negative control: gated on unverified alone, a MISSING-only run prints no breakdown, which the arm above rejects",
+      BL not in out_m, out_m)
+
+# the budget
 rc, out, probes = gate(multi(A1, A2, A3), [], curl_default="404")
 check("budget: the first reference exhausts the full 120 attempts; every LATER one gets 3 (not 120 each)",
       attempts(probes) == [120, 3, 3] and rc != 0 and out.count("  MISSING ") == 3, str(attempts(probes)))
@@ -544,9 +655,9 @@ check("budget, negative control: when the first reference RESOLVES nothing has e
       "(the short budget applies only after a first full exhaustion), and only the one after it is shortened",
       attempts(probes) == [1, 120, 3], str(attempts(probes)))
 rc, out, probes = gate(multi(A1, A2, A3), [], curl_default="429")
-check("budget: a throttled first reference has also waited the full budget, so later ones are shortened too",
-      attempts(probes) == [120, 3, 3] and rc != 0, str(attempts(probes)))
-mut = mutate('if [ "$attempts" = "$FULL_ATTEMPTS" ]; then exhausted=1; fi', ":")
+check("budget: a throttled first reference stops after 3 attempts (early classification); none of them uses the long budget",
+      attempts(probes) == [3, 3, 3] and rc != 0, str(attempts(probes)))
+mut = mutate('if [ "$early_stop" = 0 ] && [ "$attempts" = "$FULL_ATTEMPTS" ]; then exhausted=1; fi', ":")
 rc_m, out_m, probes_m = gate(multi(A1, A2, A3), [], curl_default="404", step=mut)
 check("budget, mutation (exhaustion never recorded): every reference pays the full 120 again (the pre-change behaviour), "
       "which the arms above reject", attempts(probes_m) == [120, 120, 120], str(attempts(probes_m)))
