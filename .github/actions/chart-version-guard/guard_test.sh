@@ -35,8 +35,9 @@ package() {
   out="$(helm package "$tmp/$1/chart" -d "$tmp/$1/dist")" || { echo "helm package $1 failed" >&2; exit 1; }
   printf '%s' "${out##*: }"
 }
+# Pushes through the chart-push action's script, as a caller's workflow does (PUBLISHING.md rule 14), not a bare helm push.
 push() { # $1=tgz $2=oci repo
-  helm push "$1" "$2" >"$tmp/push.out" 2>&1 || { echo "helm push failed:"; cat "$tmp/push.out"; exit 1; }
+  bash "$here/../chart-push/push.sh" "$1" "$2" >"$tmp/push.out" 2>&1 || { echo "chart-push push.sh failed:"; cat "$tmp/push.out"; exit 1; }
 }
 # The four annotations release-oci stamps (krateo-platformops/.github#38), as yq writes them.
 stamp_prog() { # $1=revision $2=release tag
