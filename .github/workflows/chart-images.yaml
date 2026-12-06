@@ -316,7 +316,21 @@ jobs:
             rm -f "$body" "$tokbody"
             return 0
           }
-          # inspect_throttled TEXT: does the stderr of a failed `docker manifest inspect` name a rate limit?
+          # stop_waiting VERDICT: the ONE rule for ending the wait early. Short-circuit only on a verdict that
+          # waiting cannot change:
+          #   OK            stop: nothing to wait for, the image exists.
+          #   THROTTLED     stop: a rate limit does not clear because an image build finished.
+          #   MISSING       keep waiting: a build still in flight may yet push it.
+          #   UNAUTHORIZED  keep waiting: on Docker Hub this is a repository that does not exist YET, which a push creates.
+          #   UNKNOWN       keep waiting: possibly cleared by the build.
+          # OK and THROTTLED are grouped because waiting cannot change THEM; MISSING, UNAUTHORIZED and UNKNOWN are
+          # grouped because waiting can. Adding MISSING here turns "build in flight AND runner throttled" into a red
+          # release minutes in, for an image that would have appeared. Do not simplify it in.
+          stop_waiting() { case "$1" in OK|THROTTLED) return 0 ;; *) return 1 ;; esac; }
+          # inspect_throttled TEXT: does the stderr of a failed `docker manifest inspect` name a rate limit? That is a
+          # fact about the probe, not about the image: it only chooses HOW the registry is asked (HEAD, never a manifest
+          # GET), not what the verdict is. (The anonymous token request is a GET too and still happens, because the HEAD
+          # needs a token; a token request is not a manifest pull, so "no manifest GET" is the property to assert.)
           inspect_throttled() { grep -qiE 'toomanyrequests|rate limit|(^|[^0-9])429([^0-9]|$)' <<< "$1"; }
           # inspect_reason TEXT: a short, single-line reason for the log. Stderr can carry URLs and credentials in
           # principle, so URLs are replaced, non-printables dropped, and the result cut to 100 characters.
@@ -696,36 +710,44 @@ jobs:
               # inside the job's timeout-minutes. (The comment above the job gives the arithmetic.)
               if [ "$exhausted" = 1 ]; then attempts="$SHORT_ATTEMPTS"; nap=10; else attempts="$FULL_ATTEMPTS"; nap=30; fi
               if [ "$SECONDS" -ge "$DEADLINE_S" ]; then attempts=1; nap=0; fi
-              # After EARLY_ATTEMPTS failures the registry is asked once (a HEAD, which costs no pull quota), and
-              # ONLY a THROTTLED answer stops the wait: rate limiting is never cured by an image build finishing.
-              # UNAUTHORIZED must NOT stop it, though it looks as hopeless: Docker Hub answers 401 (not 404) for a
-              # repository that does not exist YET, so a release's first image under a new name, whose push will
-              # create the repository, reads 401 while its build is still in flight. Stopping on it would turn
-              # exactly the case the long budget exists for into a red release minutes in. MISSING and UNKNOWN
-              # keep the full budget for the same reason. Whatever remains at the end is classified again.
+              # After EARLY_ATTEMPTS failures the registry is asked once (a HEAD, which costs no pull quota) and the
+              # wait ends ONLY on a verdict waiting cannot change (see stop_waiting above): OK or THROTTLED. MISSING,
+              # UNAUTHORIZED and UNKNOWN keep the full budget, because a build in flight can change them (Docker Hub
+              # answers 401, not 404, for a repository that does not exist YET). Whatever remains at the end is
+              # classified again.
               #
-              # Two questions, answered by two sources. "Is waiting worth it?" is answered by the stderr of the
-              # `docker manifest inspect` that failed: if it names a rate limit, no image build finishing will clear
-              # it, so the wait ends (at the EARLY_ATTEMPTS check). "Does the image exist?" is answered by the
-              # registry, with one HEAD (never counted against the pull limit). A HEAD 200 is the registry positively
-              # stating the manifest exists, so it is a verified OK even though inspect (a GET) failed. When the
-              # stderr named a rate limit, no manifest GET is ever added.
-              found=0; probe_n=0; res=""; early_stop=0; ierr=""; ireason=""
+              # The registry answers "does the image exist?" with one HEAD. A HEAD 200 is the registry positively
+              # stating the manifest exists, so it is a verified OK even though inspect (a GET) failed. When the stderr
+              # of the failed inspect names a rate limit, the HEAD is asked with no GET fallback, so no manifest GET is
+              # ever added to a throttled registry; the verdict is then handled by the same rule as any other.
+              #
+              # Once a failed inspect has shown a throttle (`thr=1`), every LATER attempt probes with the HEAD instead
+              # of `docker manifest inspect`. Inspect is a GET, the throttled method: it would keep failing whatever the
+              # registry holds, so it could not see the image appear, and every further call would press the limit we
+              # are waiting out. The HEAD is free, so the loop degrades into it: HEAD 200 ends the wait at the attempt
+              # where the image appears. Without a throttle the probe stays `docker manifest inspect`, as before.
+              found=0; probe_n=0; res=""; early_stop=0; ierr=""; ireason=""; thr=0
               for _ in $(seq 1 "$attempts"); do
                 probe_n=$((probe_n+1))
+                if [ "$thr" = 1 ]; then
+                  res="$(classify_ref "$img" noget)"
+                  if stop_waiting "${res%% *}"; then early_stop=1; break; fi
+                  sleep "$nap"; continue
+                fi
                 if ierr="$(docker manifest inspect "$img" 2>&1 >/dev/null)"; then found=1; break; fi
+                if inspect_throttled "$ierr"; then thr=1; res=""; sleep "$nap"; continue; fi
                 if [ "$probe_n" = "$EARLY_ATTEMPTS" ] && [ "$attempts" -gt "$EARLY_ATTEMPTS" ]; then
-                  if inspect_throttled "$ierr"; then
-                    res="$(classify_ref "$img" noget)"; early_stop=1; break
-                  fi
                   res="$(classify_ref "$img")"
-                  case "${res%% *}" in THROTTLED|OK) early_stop=1; break ;; esac
+                  if stop_waiting "${res%% *}"; then early_stop=1; break; fi
                 fi
                 sleep "$nap"
               done
               if [ "$found" = 0 ] && [ "$early_stop" = 0 ]; then
-                # The budget ran out. Ask the registry again, so the verdict comes from the final state.
-                if inspect_throttled "$ierr"; then res="$(classify_ref "$img" noget)"; else res="$(classify_ref "$img")"; fi
+                # The budget ran out. Ask the registry again, so the verdict comes from the final state (a throttle
+                # seen only on the last attempt has not been classified yet, and the loop above did not ask again).
+                if [ "$thr" = 1 ]; then
+                  if [ -z "$res" ]; then res="$(classify_ref "$img" noget)"; fi
+                else res="$(classify_ref "$img")"; fi
               fi
               ireason="$(inspect_reason "$ierr")"
               if [ "$found" = 0 ] && [ "${res%% *}" = OK ]; then
@@ -737,13 +759,11 @@ jobs:
                 if [ "$early_stop" = 0 ] && [ "$attempts" = "$FULL_ATTEMPTS" ]; then exhausted=1; fi
                 # The inspect failed, which means "absent" and "could not look" alike; `res` is the registry's answer.
                 verdict="${res%% *}"; detail="${res#* }"
-                if [ "$early_stop" = 1 ] && [ "$verdict" != MISSING ]; then detail="${detail}; stopped waiting after ${probe_n} attempts, since waiting for an image build cannot clear this"; fi
+                if [ "$early_stop" = 1 ]; then detail="${detail}; stopped waiting after ${probe_n} attempts, since waiting for an image build cannot clear this"; fi
                 case "$verdict" in
                   MISSING)
                     echo "  MISSING $img   <- referenced by ${name}"
-                    if [ "$early_stop" = 1 ]; then
-                      echo "::error::chart ${name} references an image that does not exist: ${img} (the registry reports it absent; docker manifest inspect was rate limited, so waiting was stopped after ${probe_n} attempts)"
-                    elif [ "$attempts" = "$FULL_ATTEMPTS" ]; then
+                    if [ "$attempts" = "$FULL_ATTEMPTS" ]; then
                       echo "::error::chart ${name} references an image that does not exist: ${img} (waited ~60m; the image-build workflow may have failed, or is still gated behind its test suite)"
                     else
                       echo "::error::chart ${name} references an image that does not exist: ${img} (the registry reports it absent after ${attempts} attempt(s); an earlier reference already waited the full ~60m, so the build is not in flight)"
