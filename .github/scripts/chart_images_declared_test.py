@@ -20,6 +20,11 @@ the gate PROBED is observable with no registry and no 60-minute wait.
   step 3       render: the declared ref is published but the chart no longer renders it -> fails by name (step 2
                satisfied), including the 1.2.3-in-1.2.30 and 1.2.3-in-1.2.3-rc1 prefix traps.
   stamping     `...:CHART_VERSION` in the annotation is read from the STAMPED copy; unresolved APP_VERSION is an error.
+  classify     (probe budget and verdicts) after `docker manifest inspect` fails the gate asks the registry ONCE, with a
+               `curl` shim standing in for it, and sorts the answer: THROTTLED (429), UNAUTHORIZED (401/403) and UNKNOWN
+               (anything else, a failed request, a contradicting 200) are "not verified" and never counted as missing;
+               only a 404/MANIFEST_UNKNOWN is MISSING. Any non-zero of either fails the job; there is no soft mode. The
+               long wait is paid by the first reference that exhausts it, later ones get a short budget.
   mutation     each of the above is repeated against the step with ONE mechanism removed, and must then behave
                differently: a fixture that cannot express the defect would pass both ways and license nothing.
 
@@ -38,7 +43,7 @@ bad = []
 ARMS_RUN = 0
 
 # Declared count; a skipped arm looks exactly like a passed one (see chart_images_vendored_test.py).
-EXPECTED_ARMS = 63
+EXPECTED_ARMS = 93
 
 
 def arms_guard(ran):
@@ -75,6 +80,43 @@ write_exe("docker", '#!/bin/bash\n[ "$1 $2" = "manifest inspect" ] || exit 1\n'
                     'echo "$3" >> "$PROBE_LOG"\ngrep -Fxq -- "$3" "$EXISTS_FILE"\n')
 write_exe("sleep", "#!/bin/bash\nexit 0\n")
 write_exe("gh", "#!/bin/bash\nexit 1\n")
+# `curl` stands in for the registry API. It records `<url> k=<1 if a credential/header config was passed on stdin>` and
+# answers by rule: CURL_RULES is a space-separated list of `<url substring>=<mode>` (the last matching rule wins),
+# CURL_DEFAULT the mode otherwise. Manifest modes: 404 (MANIFEST_UNKNOWN body), 429, 401, 403, 500, 200, bodyrl (a 400
+# whose body names the rate limit), fail (curl itself fails). Token modes: tok429, tok403, tokfail; any other mode
+# gets a token.
+write_exe("curl", r'''#!/bin/bash
+out=""; url=""; k=0
+while [ $# -gt 0 ]; do
+  case "$1" in -o) out="$2"; shift ;; -K) k=1; shift ;; -w|--max-time) shift ;; -*) ;; *) url="$1" ;; esac
+  shift
+done
+if [ "$k" = 1 ]; then cat > /dev/null; fi
+echo "$url k=$k" >> "$CURL_LOG"
+mode="$CURL_DEFAULT"
+for r in $CURL_RULES; do case "$url" in *"${r%%=*}"*) mode="${r#*=}" ;; esac; done
+body=""
+case "$url" in
+  */token*)
+    case "$mode" in
+      tok429) code=429; body='{"errors":[{"code":"TOOMANYREQUESTS"}]}' ;;
+      tok403) code=403 ;;
+      tokfail) exit 6 ;;
+      *) code=200; body='{"token":"t","access_token":"t"}' ;;
+    esac ;;
+  *)
+    case "$mode" in
+      404) code=404; body='{"errors":[{"code":"MANIFEST_UNKNOWN"}]}' ;;
+      429) code=429; body='{"errors":[{"code":"TOOMANYREQUESTS"}]}' ;;
+      bodyrl) code=400; body='{"message":"You have reached your pull rate limit"}' ;;
+      401|403|500|200) code="$mode" ;;
+      fail) exit 6 ;;
+      *) code=404; body='{"errors":[{"code":"MANIFEST_UNKNOWN"}]}' ;;
+    esac ;;
+esac
+printf '%s' "$body" > "$out"
+printf '%s' "$code"
+''')
 
 COUNTER = [0]
 
@@ -92,7 +134,10 @@ def make_root(charts):
     return root
 
 
-def gate(charts, exists=(), step=None, app_version="4.5.6"):
+LAST = {}  # the side files of the most recent gate() run: curl log, GITHUB_OUTPUT, GITHUB_STEP_SUMMARY
+
+
+def gate(charts, exists=(), step=None, app_version="4.5.6", curl_rules="", curl_default="404"):
     """Run the step. Returns (rc, output, refs the registry was asked about). The output is normalised only by
     replacing the temp root, so a golden compares byte for byte otherwise."""
     root = make_root(charts)
@@ -102,11 +147,17 @@ def gate(charts, exists=(), step=None, app_version="4.5.6"):
     open(ex, "w").write("".join(r + "\n" for r in exists))
     log = os.path.join(tmp, "probes%d" % COUNTER[0])
     open(log, "w").close()
+    clog, gout, gsum = (os.path.join(tmp, "%s%d" % (n, COUNTER[0])) for n in ("curl", "ghout", "ghsum"))
+    for f in (clog, gout, gsum):
+        open(f, "w").close()
     env = dict(os.environ, PATH=shim + os.pathsep + os.environ["PATH"], CHART_VERSION_IN="1.2.3",
                APP_VERSION_IN=app_version, VENDORED_DEPENDENCIES="false", CHART_ROOT=root, GH_TOKEN="unused",
-               GITHUB_REPOSITORY="example/example", GITHUB_REF="refs/heads/test", EXISTS_FILE=ex, PROBE_LOG=log)
+               GITHUB_REPOSITORY="example/example", GITHUB_REF="refs/heads/test", EXISTS_FILE=ex, PROBE_LOG=log,
+               CURL_LOG=clog, CURL_RULES=curl_rules, CURL_DEFAULT=curl_default, GITHUB_OUTPUT=gout, GITHUB_STEP_SUMMARY=gsum)
     p = subprocess.run(["bash", script], env=env, capture_output=True, text=True)
     out = (p.stdout + p.stderr).replace(root, "<root>")
+    LAST.update(curl=open(clog).read().splitlines(), outputs=dict(l.split("=", 1) for l in open(gout).read().split()),
+                summary=open(gsum).read())
     return p.returncode, out, open(log).read().split()
 
 
@@ -362,6 +413,165 @@ mut = mutate("if grep -Fq 'krateo.io/images'", "if true")
 rc1, out1, p1 = gate(noop["plain"][0], noop["plain"][1], step=mut)
 check("mutation, no-op guard removed: a chart with no annotation then prints a contract line, so the golden arm WOULD catch it",
       "krateo.io/images: 0 declared image(s)" in out1 and ("rc=%d\nprobes=%s\n%s" % (rc1, " ".join(p1), out1)) != open(os.path.join(GOLD, "golden-plain.txt")).read(), out1)
+
+
+# ---- CLASSIFY: probe budget, and "cannot tell" is not "absent" ---------------------------------------------------
+from collections import Counter
+
+A1, A2, A3 = "ghcr.io/example/aa:1.0.0", "ghcr.io/example/bb:1.0.0", "ghcr.io/example/cc:1.0.0"
+
+
+def multi(*refs):
+    """One chart whose Deployment references every ref in `refs` (the gate's own grep finds them)."""
+    t = ('apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: app\nspec:\n  selector:\n    matchLabels: {a: b}\n'
+         '  template:\n    metadata:\n      labels: {a: b}\n    spec:\n      containers:\n')
+    for i, r in enumerate(refs):
+        t += '      - name: c%d\n        image: %s\n' % (i, r)
+    return chart("m", tpl=t)
+
+
+def verdict_arm(label, mode, word, rules=""):
+    """A single unpublished ref answered `mode`: the verdict word appears, and the missing/unverified split is right."""
+    rc, out, probes = gate(multi(A1), [], curl_rules=rules, curl_default=mode)
+    return rc, out, LAST["outputs"], LAST["summary"]
+
+
+# THROTTLED: not a finding, not a pass
+rc, out, o, sm = verdict_arm("429", "429", "THROTTLED")
+check("classify THROTTLED (HTTP 429): reported as THROTTLED, never MISSING, and does NOT increment `failed`",
+      rc != 0 and ("THROTTLED    %s" % A1) in out and "MISSING" not in out and "do not exist" not in out
+      and o.get("missing_count") == "0" and o.get("throttled_count") == "1" and o.get("unverified_count") == "1", out)
+rc_c, out_c, o_c, _ = verdict_arm("404", "404", "MISSING")
+check("classify THROTTLED, negative control: the same chart answered 404 IS a MISSING finding and DOES increment `failed`",
+      rc_c != 0 and "  MISSING %s" % A1 in out_c and "THROTTLED" not in out_c and "do not exist" in out_c
+      and o_c.get("missing_count") == "1" and o_c.get("unverified_count") == "0", out_c)
+mut = mutate('if [ "$verdict" = THROTTLED ]; then throttled=$((throttled+1));', 'if [ "$verdict" = THROTTLED ]; then failed=$((failed+1));')
+rc_m, out_m, probes_m = gate(multi(A1), [], curl_default="429", step=mut)
+check("classify THROTTLED, mutation (a throttled image counted into `failed`): the gate then says the image does not exist, "
+      "which the arm above rejects", "do not exist" in out_m and LAST["outputs"].get("missing_count") == "1", out_m)
+
+rc, out, o, sm = verdict_arm("bodyrl", "bodyrl", "THROTTLED")
+check("classify THROTTLED (a 400 whose BODY names the rate limit): THROTTLED, not UNKNOWN and not MISSING",
+      rc != 0 and ("THROTTLED    %s" % A1) in out and "MISSING" not in out and o.get("throttled_count") == "1", out)
+rc, out, o, sm = verdict_arm("tok429", "tok429", "THROTTLED", rules="ghcr.io/token=tok429")
+check("classify THROTTLED (the TOKEN endpoint is what refused): THROTTLED, not MISSING",
+      rc != 0 and ("THROTTLED    %s" % A1) in out and "token endpoint" in out and "MISSING" not in out, out)
+
+# UNAUTHORIZED
+for code in ("401", "403"):
+    rc, out, o, sm = verdict_arm(code, code, "UNAUTHORIZED")
+    check("classify UNAUTHORIZED (HTTP %s): reported as UNAUTHORIZED, never MISSING, not counted in `failed`" % code,
+          rc != 0 and ("UNAUTHORIZED %s" % A1) in out and "MISSING" not in out and "do not exist" not in out
+          and o.get("missing_count") == "0" and o.get("unauthorized_count") == "1", out)
+mut = mutate('echo "UNAUTHORIZED HTTP ${code}"', 'echo "MISSING HTTP ${code}"')
+rc_m, out_m, _ = gate(multi(A1), [], curl_default="401", step=mut)
+check("classify UNAUTHORIZED, mutation (401 read as absent): the gate then reports MISSING, which the arms above reject",
+      "  MISSING %s" % A1 in out_m and LAST["outputs"].get("missing_count") == "1", out_m)
+
+# UNKNOWN: anything else, and a failed classification request
+for label, mode in (("HTTP 500", "500"), ("the classification request itself failing", "fail"),
+                    ("a 200 that contradicts the failed inspect", "200")):
+    rc, out, o, sm = verdict_arm(label, mode, "UNKNOWN")
+    check("classify UNKNOWN (%s): reported as UNKNOWN, NOT as MISSING, and not counted in `failed`" % label,
+          rc != 0 and ("UNKNOWN      %s" % A1) in out and "MISSING" not in out and "do not exist" not in out
+          and o.get("missing_count") == "0" and o.get("unknown_count") == "1", out)
+mut = mutate('echo "UNKNOWN HTTP ${code}"', 'echo "MISSING HTTP ${code}"')
+rc_m, out_m, _ = gate(multi(A1), [], curl_default="500", step=mut)
+check("classify UNKNOWN, mutation (an unclassifiable answer read as absent): the gate then reports MISSING, which the arm above rejects",
+      "  MISSING %s" % A1 in out_m and LAST["outputs"].get("missing_count") == "1", out_m)
+
+# the verdicts keep their own columns of the breakdown
+rc, out, probes = gate(multi(A1, A2, A3), [], curl_rules="aa=429 bb=401 cc=500", curl_default="404")
+check("classify: the summary line names every class, zeros included (one throttled, one unauthorized, one unknown; 0 missing)",
+      rc != 0 and "3 image(s) not verified: 1 throttled, 1 unauthorized, 1 unknown; 0 missing" in out
+      and "3 image(s) not verified: 1 throttled, 1 unauthorized, 1 unknown; 0 missing" in LAST["summary"], out)
+rc, out, probes = gate(multi(A1, A2), [], curl_rules="aa=429", curl_default="404")
+check("classify: a missing image beside a throttled one fails and counts each apart (1 throttled, 1 missing)",
+      rc != 0 and "2 image(s) not verified" not in out and "1 image(s) not verified: 1 throttled, 0 unauthorized, 0 unknown; 1 missing" in out
+      and LAST["outputs"] == {"missing_count": "1", "unverified_count": "1", "throttled_count": "1",
+                              "unauthorized_count": "0", "unknown_count": "0"}, out)
+
+# all-unverified, none missing: the job is RED
+rc, out, probes = gate(multi(A1, A2), [], curl_default="429")
+UNV = 'if [ "$unverified" -gt 0 ]; then\n  echo "::error::${unverified} chart-referenced image(s) could NOT be verified'
+check("classify: every image unverified and NONE missing FAILS the job, naming that nothing was reported absent",
+      rc != 0 and "could NOT be verified" in out and "MISSING" not in out
+      and "2 image(s) not verified: 2 throttled, 0 unauthorized, 0 unknown; 0 missing" in out, out)
+mut = mutate(UNV, UNV.replace('if [ "$unverified" -gt 0 ]; then', 'if false; then', 1))
+rc_m, out_m, _ = gate(multi(A1, A2), [], curl_default="429", step=mut)
+check("classify, negative control: with the unverified exit removed the same run is GREEN (rc 0), so the arm above would catch a green result",
+      rc_m == 0 and "OK: every chart-referenced image exists" in out_m, out_m)
+check("classify: no input lets a caller publish past it (the workflow still takes exactly its five inputs, none an opt-out)",
+      set(yaml.safe_load(open(WF))[True]["workflow_call"]["inputs"])
+      == {"chart_version", "app_version", "chart_root", "ref", "vendored_dependencies"}, "")
+
+# a clean run is still silent about all of this
+rc, out, probes = gate(multi(A1, A2), [A1, A2])
+check("classify: a passing run prints no breakdown line and makes NO registry API request (the fast path is the only path)",
+      rc == 0 and "not verified" not in out and LAST["curl"] == [] and LAST["summary"] == ""
+      and LAST["outputs"] == {"missing_count": "0", "unverified_count": "0", "throttled_count": "0",
+                              "unauthorized_count": "0", "unknown_count": "0"}, out)
+
+# one classification request per failed image: the manifest, preceded by the token request the registry needs
+rc, out, probes = gate(multi(A1), [], curl_default="404")
+check("classify: ghcr.io costs one token request and one manifest request, the token request carrying the job's token config",
+      LAST["curl"] == ["https://ghcr.io/token?service=ghcr.io&scope=repository:example/aa:pull k=1",
+                       "https://ghcr.io/v2/example/aa/manifests/1.0.0 k=1"], str(LAST["curl"]))
+HUB = "nginx:1.25.0"
+rc, out, probes = gate(multi(HUB), [], curl_default="404")
+check("classify: Docker Hub gets its anonymous token (no credential config at all) and the library/ repository path",
+      LAST["curl"] == ["https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/nginx:pull k=0",
+                       "https://registry-1.docker.io/v2/library/nginx/manifests/1.25.0 k=1"]
+      and "  MISSING %s" % HUB in out, str(LAST["curl"]))
+rc, out, probes = gate(multi("quay.io/org/tool:2.0"), [], curl_default="404")
+check("classify: another registry is asked once, anonymously, with no token step; a 404 there is MISSING",
+      LAST["curl"] == ["https://quay.io/v2/org/tool/manifests/2.0 k=1"] and "  MISSING quay.io/org/tool:2.0" in out, str(LAST["curl"]))
+rc, out, probes = gate(multi(HUB), [], curl_rules="auth.docker.io=tok429")
+check("classify: Docker Hub throttling its own token endpoint is THROTTLED (the case this change exists for), not MISSING",
+      rc != 0 and "THROTTLED" in out and "MISSING" not in out and LAST["outputs"]["missing_count"] == "0", out)
+
+# the budget
+def attempts(ps):
+    c = Counter(ps)
+    return [c[r] for r in (A1, A2, A3)]
+
+
+rc, out, probes = gate(multi(A1, A2, A3), [], curl_default="404")
+check("budget: the first reference exhausts the full 120 attempts; every LATER one gets 3 (not 120 each)",
+      attempts(probes) == [120, 3, 3] and rc != 0 and out.count("  MISSING ") == 3, str(attempts(probes)))
+rc, out, probes = gate(multi(A1, A2, A3), [A1], curl_default="404")
+check("budget, negative control: when the first reference RESOLVES nothing has exhausted, so the next missing one still gets the full 120 "
+      "(the short budget applies only after a first full exhaustion), and only the one after it is shortened",
+      attempts(probes) == [1, 120, 3], str(attempts(probes)))
+rc, out, probes = gate(multi(A1, A2, A3), [], curl_default="429")
+check("budget: a throttled first reference has also waited the full budget, so later ones are shortened too",
+      attempts(probes) == [120, 3, 3] and rc != 0, str(attempts(probes)))
+mut = mutate('if [ "$attempts" = "$FULL_ATTEMPTS" ]; then exhausted=1; fi', ":")
+rc_m, out_m, probes_m = gate(multi(A1, A2, A3), [], curl_default="404", step=mut)
+check("budget, mutation (exhaustion never recorded): every reference pays the full 120 again (the pre-change behaviour), "
+      "which the arms above reject", attempts(probes_m) == [120, 120, 120], str(attempts(probes_m)))
+mut = mutate("DEADLINE_S=7200", "DEADLINE_S=0")
+rc_m, out_m, probes_m = gate(multi(A1, A2, A3), [], curl_default="404", step=mut)
+check("budget: past the deadline each reference gets ONE attempt (the first included); before it, 120 (the arm above)",
+      attempts(probes_m) == [1, 1, 1] and out_m.count("  MISSING ") == 3, str(attempts(probes_m)))
+
+# the job's ceiling
+def ceiling(doc):
+    t = doc["jobs"]["chart-images"].get("timeout-minutes")
+    return isinstance(t, int) and 0 < t < 360
+
+
+_wfdoc = yaml.safe_load(open(WF))
+_nodoc = yaml.safe_load(open(WF))
+del _nodoc["jobs"]["chart-images"]["timeout-minutes"]
+check("timeout: the job sets an explicit, finite timeout-minutes below GitHub's 360 default (runs-on appears once: the grep control)",
+      ceiling(_wfdoc) and open(WF).read().count("runs-on:") == 1 and open(WF).read().count("timeout-minutes: 150") == 1, "")
+check("timeout, negative control: the same check on the workflow with the key removed fails", not ceiling(_nodoc), "")
+_o = _wfdoc[True]["workflow_call"]["outputs"]
+check("outputs: missing_count and unverified_count (and the three classes) are declared and wired to the verify step",
+      {"missing_count", "unverified_count", "throttled_count", "unauthorized_count", "unknown_count"} <= set(_o)
+      and all(_wfdoc["jobs"]["chart-images"]["outputs"][k] == "${{ steps.verify.outputs.%s }}" % k for k in _o)
+      and [s_.get("id") for s_ in _wfdoc["jobs"]["chart-images"]["steps"] if s_.get("name") == STEP] == ["verify"], "")
 
 # ---- the goldens themselves must be able to differ ---------------------------------------------------------------
 # json-only-undeclared and no-image are IDENTICAL on purpose: that equality is the gap the contract exists to close.
