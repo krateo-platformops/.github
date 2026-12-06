@@ -35,7 +35,7 @@ package() {
   out="$(helm package "$tmp/$1/chart" -d "$tmp/$1/dist")" || { echo "helm package $1 failed" >&2; exit 1; }
   printf '%s' "${out##*: }"
 }
-# Pushes through the chart-push action's script, as a caller's workflow does (PUBLISHING.md rule 14), not a bare helm push.
+# Chart pushes go through the chart-push action's script, as a caller's workflow does (PUBLISHING.md rule 14).
 push() { # $1=tgz $2=oci repo
   bash "$here/../chart-push/push.sh" "$1" "$2" >"$tmp/push.out" 2>&1 || { echo "chart-push push.sh failed:"; cat "$tmp/push.out"; exit 1; }
 }
