@@ -87,6 +87,22 @@ on:
         description: "true: the repository vendors its Helm subcharts (charts/<name>-<version>.tgz next to a Chart.lock). The gate then runs NO `helm dependency build/update`, and FAILS naming the chart and the archive if any Chart.lock dependency has no archive, or a chart declares dependencies but has no Chart.lock. false (default): unchanged, every chart is built with `helm dependency build || update` as before. See `vendored_dependencies` in the header."
         type: boolean
         default: false
+    outputs:
+      missing_count:
+        description: "Images the registry positively reported absent (HTTP 404 / MANIFEST_UNKNOWN). Any non-zero value fails the job. Observation only: there is no input that lets a caller publish past it."
+        value: ${{ jobs.chart-images.outputs.missing_count }}
+      unverified_count:
+        description: "Images the gate could not verify (throttled + unauthorized + unknown). Any non-zero value fails the job: an unverified image is not a verified one. Observation only."
+        value: ${{ jobs.chart-images.outputs.unverified_count }}
+      throttled_count:
+        description: "Unverified because the registry rate-limited the check (HTTP 429, or a body naming toomanyrequests)."
+        value: ${{ jobs.chart-images.outputs.throttled_count }}
+      unauthorized_count:
+        description: "Unverified because the registry refused the check (HTTP 401 or 403). Not the same as absent."
+        value: ${{ jobs.chart-images.outputs.unauthorized_count }}
+      unknown_count:
+        description: "Unverified because the registry's answer could not be classified, or the classification request itself failed."
+        value: ${{ jobs.chart-images.outputs.unknown_count }}
 
 permissions:
   contents: read
@@ -95,6 +111,37 @@ permissions:
 jobs:
   chart-images:
     runs-on: ubuntu-latest
+    # A finite ceiling, so the gate always REPORTS instead of being cancelled by the platform's 360-minute default
+    # (which reads as infrastructure flakiness rather than as a finding). A caller cannot set this: `timeout-minutes`
+    # is not an allowed key on a job that `uses:` a reusable workflow. The number is sized against the probe budget
+    # below, which was itself sized as a ~20m test suite plus a ~30m worst-case build, with headroom (~60m).
+    # p is one `docker manifest inspect`: ~2s typical, 10s as a pessimistic figure.
+    #   first reference that is genuinely absent   120 x (30s + p)  ~ 64m typical, ~80m at p=10s
+    #   each later absent reference                3 x (10s + p) + one classification (<= 2 x 20s)
+    #                                              ~ 40s typical, ~100s at p=10s
+    #   a THROTTLED reference                      stops after 3 attempts: 2 x 30s waits + 3p + classification
+    #                                              ~ 70s typical, ~130s at p=10s, and it does NOT use up the long budget
+    #   an UNAUTHORIZED reference                  keeps the full budget (Docker Hub says 401 for a repository that does
+    #                                              not exist yet), so it costs what an absent one costs
+    #   after 120 minutes elapsed                  ONE attempt, no wait, per reference (DEADLINE_S)
+    # Sized against the measured adopter, the largest declared set known: 16 declarations in 12 charts, 13 of them
+    # non-ghcr and only 9 distinct images on 3 registries, never more than 4 non-ghcr references in one chart.
+    # Taking the generous ceiling of 25 references in one run:
+    #   all 25 absent (a real finding)             64m + 24 x 40s   ~ 80m typical;  80m + 24 x 100s = 120m at p=10s
+    #   all 13 non-ghcr throttled (a bad registry day)   13 x 70s   ~ 15m typical;  13 x 130s       ~ 28m at p=10s
+    #   one absent + 12 throttled (the measured set)   64m + 12 x 70s ~ 78m typical;  80m + 12 x 130s ~ 106m at p=10s
+    #   one absent + 24 throttled                  64m + 24 x 70s   ~ 92m typical;  80m + 24 x 130s = 132m at p=10s,
+    #                                              where the 120-minute deadline shortens the tail
+    # Setup (checkout, helm, rendering) adds a few minutes. So the measured set finishes in roughly 15 to 95 minutes
+    # and stays under the 150-minute ceiling even at p=10s; the 120-minute deadline plus 30 minutes of headroom (150) is what
+    # keeps an UNmeasured, much larger set reporting rather than being killed.
+    timeout-minutes: 150
+    outputs:
+      missing_count: ${{ steps.verify.outputs.missing_count }}
+      unverified_count: ${{ steps.verify.outputs.unverified_count }}
+      throttled_count: ${{ steps.verify.outputs.throttled_count }}
+      unauthorized_count: ${{ steps.verify.outputs.unauthorized_count }}
+      unknown_count: ${{ steps.verify.outputs.unknown_count }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -117,6 +164,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Verify chart-referenced images exist
+        id: verify
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CHART_VERSION_IN: ${{ inputs.chart_version }}
@@ -159,6 +207,138 @@ jobs:
           fi
 
           work="$(mktemp -d)"; failed=0; checked=0; charts=0; skipped=(); libraries=()
+          # `failed` counts ONLY images the registry positively reported absent. An image the probe could not
+          # look at is a different outcome, counted apart, and is never folded into `failed`.
+          throttled=0; unauthorized=0; unknown=0
+          FULL_ATTEMPTS=120   # x 30s ~= 60 min: the first reference's budget, unchanged
+          SHORT_ATTEMPTS=3    # x 10s: every reference after one has exhausted the full budget
+          EARLY_ATTEMPTS=3    # a reference still failing after this many attempts is classified once, early
+          DEADLINE_S=7200     # once the step has run this long, one attempt and no wait per reference
+          exhausted=0         # becomes 1 the first time a reference uses its whole FULL_ATTEMPTS budget
+
+          # classify_ref REF: ONE registry API request (plus the anonymous token request Docker Hub and GHCR
+          # need first), run only after `docker manifest inspect` has failed. Prints "<VERDICT> <detail>".
+          # The manifest request is a HEAD: Docker documents that HEAD requests do not count toward the Docker Hub
+          # pull rate limit and GET does. A GET is made only for a status a HEAD cannot classify (it has no body, so
+          # it cannot show MANIFEST_UNKNOWN or a rate-limit message), never on the answers HEAD can give by status.
+          #   MISSING       HTTP 404 or MANIFEST_UNKNOWN: the registry says the reference does not exist.
+          #   THROTTLED     HTTP 429, or a body naming toomanyrequests / rate limit: the registry would not answer.
+          #   UNAUTHORIZED  HTTP 401 or 403: the registry would not let this probe look. Not absence.
+          #   OK            HTTP 200 to the HEAD (full Accept header, valid token): the registry positively states the
+          #                 manifest exists, which is the question this gate asks. `docker manifest inspect` issues a GET,
+          #                 which counts toward the Docker Hub pull limit and fails under throttling; the HEAD does not
+          #                 count and is not throttled, so the two disagree in exactly that case. The positive answer wins.
+          #   UNKNOWN       anything else, including a request that failed outright and an unclassifiable registry.
+          # A second argument `noget` forbids the GET fallback for a status HEAD cannot classify (that status is then
+          # UNKNOWN): used when `docker manifest inspect` was rate limited, so no manifest GET is added to a throttled registry.
+          # Absence is only ever REPORTED when the registry says so; it is never inferred from a failure.
+          # Docker Hub answers 401, not 404, for a repository that does not exist or is private, so a missing
+          # Docker Hub REPOSITORY classifies UNAUTHORIZED (still red, still not-verified); a missing TAG in an
+          # existing public repository is a 404 and classifies MISSING.
+          classify_ref() {
+            local ref="$1" noget="${2:-}" nm tag host repo cfg code body tokbody tok=""
+            local accept="application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json"
+            # A digest ref (repo@sha256:...) is addressed BY its digest. Splitting it on the last colon would build
+            # /v2/<repo>@sha256/manifests/<hex>, a path no registry has, and the 404 it earns would be read as
+            # absence. A tag ref splits on the last colon only AFTER the last slash, so host:5000/repo:tag parses.
+            if [[ "$ref" == *@* ]]; then
+              nm="${ref%%@*}"; tag="${ref#*@}"
+              # repo:tag@sha256:... : the digest wins, and the tag is dropped with the same /-aware rule that
+              # keeps host:5000/repo whole (only a colon AFTER the last slash is a tag separator).
+              if [[ "${nm##*/}" == *:* ]]; then nm="${nm%:*}"; fi
+            elif [[ "${ref##*/}" == *:* ]]; then
+              nm="${ref%:*}"; tag="${ref##*:}"
+            else
+              nm="$ref"; tag="latest"
+            fi
+            case "$nm" in
+              */*) host="${nm%%/*}"; repo="${nm#*/}" ;;
+              *)   host=""; repo="$nm" ;;
+            esac
+            case "$host" in
+              *.*|*:*|localhost) ;;
+              *) host="docker.io"; repo="$nm" ;;   # no registry component: Docker Hub
+            esac
+            case "$host" in
+              docker.io|index.docker.io|registry-1.docker.io)
+                host="registry-1.docker.io"
+                case "$repo" in */*) ;; *) repo="library/$repo" ;; esac ;;
+            esac
+            body="$(mktemp)"; tokbody="$(mktemp)"
+            case "$host" in
+              registry-1.docker.io)
+                # Anonymous: Docker Hub hands out a pull token without credentials. No docker.io secret is used.
+                code="$(curl -sS -o "$tokbody" -w '%{http_code}' --max-time 20 \
+                  "https://auth.docker.io/token?service=registry.docker.io&scope=repository:${repo}:pull" 2>/dev/null)" || code=000
+                ;;
+              ghcr.io)
+                cfg=""
+                if [ -n "${GH_TOKEN:-}" ]; then cfg="user = \"${GITHUB_ACTOR:-x}:${GH_TOKEN}\""; fi
+                code="$(curl -sS -K - -o "$tokbody" -w '%{http_code}' --max-time 20 \
+                  "https://ghcr.io/token?service=ghcr.io&scope=repository:${repo}:pull" <<< "$cfg" 2>/dev/null)" || code=000
+                ;;
+              *) code=200 ;;   # no token step: asked anonymously below
+            esac
+            if [ "$code" != 200 ]; then
+              # A token endpoint that refuses is not a registry that says the image is absent.
+              if [ "$code" = 429 ] || grep -qiE 'toomanyrequests|rate limit' "$tokbody" 2>/dev/null; then echo "THROTTLED token endpoint HTTP ${code}"
+              elif [ "$code" = 401 ] || [ "$code" = 403 ]; then echo "UNAUTHORIZED token endpoint HTTP ${code}"
+              else echo "UNKNOWN token endpoint HTTP ${code}"; fi
+              rm -f "$body" "$tokbody"; return 0
+            fi
+            case "$host" in
+              registry-1.docker.io|ghcr.io)
+                tok="$(sed -n 's/.*"token" *: *"\([^"]*\)".*/\1/p' "$tokbody" | head -n 1)"
+                if [ -z "$tok" ]; then echo "UNKNOWN token endpoint answered without a token"; rm -f "$body" "$tokbody"; return 0; fi ;;
+            esac
+            cfg="header = \"Accept: ${accept}\""
+            if [ -n "$tok" ]; then cfg="${cfg}"$'\n'"header = \"Authorization: Bearer ${tok}\""; fi
+            code="$(curl -sS -I -K - -o /dev/null -w '%{http_code}' --max-time 20 \
+              "https://${host}/v2/${repo}/manifests/${tag}" <<< "$cfg" 2>/dev/null)" || code=000
+            case "$code" in
+              200|401|403|404|429|000) ;;   # a HEAD answers these by status alone
+              *) # a status HEAD cannot classify: read the body once, to find MANIFEST_UNKNOWN or a rate-limit message
+                if [ -n "$noget" ]; then echo "UNKNOWN HTTP ${code}"; rm -f "$body" "$tokbody"; return 0; fi
+                code="$(curl -sS -K - -o "$body" -w '%{http_code}' --max-time 20 \
+                  "https://${host}/v2/${repo}/manifests/${tag}" <<< "$cfg" 2>/dev/null)" || code=000 ;;
+            esac
+            if [ "$code" = 429 ] || { [ "$code" != 200 ] && grep -qiE 'toomanyrequests|rate limit' "$body" 2>/dev/null; }; then
+              echo "THROTTLED HTTP ${code}"
+            elif [ "$code" = 401 ] || [ "$code" = 403 ]; then
+              echo "UNAUTHORIZED HTTP ${code}"
+            elif [ "$code" = 404 ] || { [ "$code" != 200 ] && grep -q 'MANIFEST_UNKNOWN' "$body" 2>/dev/null; }; then
+              echo "MISSING HTTP ${code}"
+            elif [ "$code" = 200 ]; then
+              echo "OK registry HEAD 200"
+            else
+              echo "UNKNOWN HTTP ${code}"
+            fi
+            rm -f "$body" "$tokbody"
+            return 0
+          }
+          # stop_waiting VERDICT: the ONE rule for ending the wait early. Short-circuit only on a verdict that
+          # waiting cannot change:
+          #   OK            stop: nothing to wait for, the image exists.
+          #   THROTTLED     stop: a rate limit does not clear because an image build finished.
+          #   MISSING       keep waiting: a build still in flight may yet push it.
+          #   UNAUTHORIZED  keep waiting: on Docker Hub this is a repository that does not exist YET, which a push creates.
+          #   UNKNOWN       keep waiting: possibly cleared by the build.
+          # OK and THROTTLED are grouped because waiting cannot change THEM; MISSING, UNAUTHORIZED and UNKNOWN are
+          # grouped because waiting can. Adding MISSING here turns "build in flight AND runner throttled" into a red
+          # release minutes in, for an image that would have appeared. Do not simplify it in.
+          stop_waiting() { case "$1" in OK|THROTTLED) return 0 ;; *) return 1 ;; esac; }
+          # inspect_throttled TEXT: does the stderr of a failed `docker manifest inspect` name a rate limit? That is a
+          # fact about the probe, not about the image: it only chooses HOW the registry is asked (HEAD, never a manifest
+          # GET), not what the verdict is. (The anonymous token request is a GET too and still happens, because the HEAD
+          # needs a token; a token request is not a manifest pull, so "no manifest GET" is the property to assert.)
+          inspect_throttled() { grep -qiE 'toomanyrequests|rate limit|(^|[^0-9])429([^0-9]|$)' <<< "$1"; }
+          # inspect_reason TEXT: a short, single-line reason for the log. Stderr can carry URLs and credentials in
+          # principle, so URLs are replaced, non-printables dropped, and the result cut to 100 characters.
+          inspect_reason() {
+            local r
+            r="$(printf '%s' "$1" | head -n 1 | sed -E 's#[A-Za-z][A-Za-z0-9+.-]*://[^[:space:]]*#<url>#g' | tr -cd '[:print:]' | cut -c1-100)"
+            if [ -n "$r" ]; then printf '%s' "$r"; else printf 'no message'; fi
+          }
           declared_total=0; decl_errors=0 # krateo.io/images (see the header); both stay 0 for a chart that declares nothing
 
           while IFS= read -r chart; do
@@ -522,19 +702,82 @@ jobs:
               # minutes early, failing a release whose images were fine. ~60m covers a 20m suite (the
               # -timeout most repos set) plus a 30m worst-case build, with headroom.
               #
-              # Only the FIRST missing reference pays this, so the cost of the larger budget is bounded
-              # and only incurred on a genuine stall.
-              found=0
-              for _ in $(seq 1 120); do
-                if docker manifest inspect "$img" >/dev/null 2>&1; then found=1; break; fi
-                sleep 30
+              # The long wait exists to absorb a build still in flight, so it is paid by the FIRST reference
+              # only. Once any reference has used its whole budget (`exhausted`), the build is demonstrably not
+              # in flight, and every later reference gets SHORT_ATTEMPTS attempts. Worst case, N unresolvable
+              # references cost ~60m + (N-1) x ~40s, not N hours. After DEADLINE_S of elapsed step time each
+              # reference gets a single attempt and no wait, so a very large set still reaches its verdict
+              # inside the job's timeout-minutes. (The comment above the job gives the arithmetic.)
+              if [ "$exhausted" = 1 ]; then attempts="$SHORT_ATTEMPTS"; nap=10; else attempts="$FULL_ATTEMPTS"; nap=30; fi
+              if [ "$SECONDS" -ge "$DEADLINE_S" ]; then attempts=1; nap=0; fi
+              # After EARLY_ATTEMPTS failures the registry is asked once (a HEAD, which costs no pull quota) and the
+              # wait ends ONLY on a verdict waiting cannot change (see stop_waiting above): OK or THROTTLED. MISSING,
+              # UNAUTHORIZED and UNKNOWN keep the full budget, because a build in flight can change them (Docker Hub
+              # answers 401, not 404, for a repository that does not exist YET). Whatever remains at the end is
+              # classified again.
+              #
+              # The registry answers "does the image exist?" with one HEAD. A HEAD 200 is the registry positively
+              # stating the manifest exists, so it is a verified OK even though inspect (a GET) failed. When the stderr
+              # of the failed inspect names a rate limit, the HEAD is asked with no GET fallback, so no manifest GET is
+              # ever added to a throttled registry; the verdict is then handled by the same rule as any other.
+              #
+              # Once a failed inspect has shown a throttle (`thr=1`), every LATER attempt probes with the HEAD instead
+              # of `docker manifest inspect`. Inspect is a GET, the throttled method: it would keep failing whatever the
+              # registry holds, so it could not see the image appear, and every further call would press the limit we
+              # are waiting out. The HEAD is free, so the loop degrades into it: HEAD 200 ends the wait at the attempt
+              # where the image appears. Without a throttle the probe stays `docker manifest inspect`, as before.
+              found=0; probe_n=0; res=""; early_stop=0; ierr=""; ireason=""; thr=0
+              for _ in $(seq 1 "$attempts"); do
+                probe_n=$((probe_n+1))
+                if [ "$thr" = 1 ]; then
+                  res="$(classify_ref "$img" noget)"
+                  if stop_waiting "${res%% *}"; then early_stop=1; break; fi
+                  sleep "$nap"; continue
+                fi
+                if ierr="$(docker manifest inspect "$img" 2>&1 >/dev/null)"; then found=1; break; fi
+                if inspect_throttled "$ierr"; then thr=1; res=""; sleep "$nap"; continue; fi
+                if [ "$probe_n" = "$EARLY_ATTEMPTS" ] && [ "$attempts" -gt "$EARLY_ATTEMPTS" ]; then
+                  res="$(classify_ref "$img")"
+                  if stop_waiting "${res%% *}"; then early_stop=1; break; fi
+                fi
+                sleep "$nap"
               done
-              if [ "$found" = 1 ]; then
+              if [ "$found" = 0 ] && [ "$early_stop" = 0 ]; then
+                # The budget ran out. Ask the registry again, so the verdict comes from the final state (a throttle
+                # seen only on the last attempt has not been classified yet, and the loop above did not ask again).
+                if [ "$thr" = 1 ]; then
+                  if [ -z "$res" ]; then res="$(classify_ref "$img" noget)"; fi
+                else res="$(classify_ref "$img")"; fi
+              fi
+              ireason="$(inspect_reason "$ierr")"
+              if [ "$found" = 0 ] && [ "${res%% *}" = OK ]; then
+                echo "  OK      $img   (registry HEAD 200; docker manifest inspect failed: ${ireason})"
+              elif [ "$found" = 1 ]; then
                 echo "  OK      $img"
               else
-                echo "  MISSING $img   <- referenced by ${name}"
-                echo "::error::chart ${name} references an image that does not exist: ${img} (waited ~60m; the image-build workflow may have failed, or is still gated behind its test suite)"
-                failed=$((failed+1))
+                # An early stop did not use the budget up, so it says nothing about a build being in flight.
+                if [ "$early_stop" = 0 ] && [ "$attempts" = "$FULL_ATTEMPTS" ]; then exhausted=1; fi
+                # The inspect failed, which means "absent" and "could not look" alike; `res` is the registry's answer.
+                verdict="${res%% *}"; detail="${res#* }"
+                if [ "$early_stop" = 1 ]; then detail="${detail}; stopped waiting after ${probe_n} attempts, since waiting for an image build cannot clear this"; fi
+                case "$verdict" in
+                  MISSING)
+                    echo "  MISSING $img   <- referenced by ${name}"
+                    if [ "$attempts" = "$FULL_ATTEMPTS" ]; then
+                      echo "::error::chart ${name} references an image that does not exist: ${img} (waited ~60m; the image-build workflow may have failed, or is still gated behind its test suite)"
+                    else
+                      echo "::error::chart ${name} references an image that does not exist: ${img} (the registry reports it absent after ${attempts} attempt(s); an earlier reference already waited the full ~60m, so the build is not in flight)"
+                    fi
+                    failed=$((failed+1)) ;;
+                  THROTTLED|UNAUTHORIZED)
+                    if [ "$verdict" = THROTTLED ]; then throttled=$((throttled+1)); else unauthorized=$((unauthorized+1)); fi
+                    echo "  $(printf '%-12s' "$verdict") $img   <- referenced by ${name} (NOT verified: ${detail})"
+                    echo "::error::chart ${name}: could not verify image ${img}: the registry answered ${detail}. This is NOT a finding that the image is missing; rerun, or investigate registry access." ;;
+                  *)
+                    unknown=$((unknown+1))
+                    echo "  UNKNOWN      $img   <- referenced by ${name} (NOT verified: ${detail})"
+                    echo "::error::chart ${name}: could not verify image ${img}: ${detail}. This is NOT a finding that the image is missing." ;;
+                esac
               fi
             done < <({ grep -oE 'image: *"?[A-Za-z0-9._/-]+:[A-Za-z0-9._-]+"?' "$rendered" \
                         | sed -E 's/^image: *"?//; s/"?$//' || true
@@ -549,8 +792,29 @@ jobs:
           if [ "${#libraries[@]}" -gt 0 ]; then
             echo "not inspected: ${#libraries[@]} library chart(s), skipped (not installable by design, ship no images): ${libraries[*]}"
           fi
+          unverified=$((throttled+unauthorized+unknown))
+          if [ -n "${GITHUB_OUTPUT:-}" ]; then
+            {
+              echo "missing_count=${failed}"
+              echo "unverified_count=${unverified}"
+              echo "throttled_count=${throttled}"
+              echo "unauthorized_count=${unauthorized}"
+              echo "unknown_count=${unknown}"
+            } >> "$GITHUB_OUTPUT"
+          fi
+          if [ $((failed+unverified)) -gt 0 ]; then
+            summary="${unverified} image(s) not verified: ${throttled} throttled, ${unauthorized} unauthorized, ${unknown} unknown; ${failed} missing"
+            echo "$summary"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then echo "$summary" >> "$GITHUB_STEP_SUMMARY"; fi
+          fi
           if [ "$failed" -gt 0 ]; then
             echo "::error::${failed} chart-referenced image(s) do not exist. A release with these values would ImagePullBackOff on every install." >&2
+            exit 1
+          fi
+          # Red, not green: an image that was not verified is not a verified image, and this gate exists to stop
+          # a release whose images would ImagePullBackOff. There is deliberately no input that downgrades this.
+          if [ "$unverified" -gt 0 ]; then
+            echo "::error::${unverified} chart-referenced image(s) could NOT be verified (${throttled} throttled, ${unauthorized} unauthorized, ${unknown} unknown), named above. None was reported absent, so this is not a finding about the chart; the gate cannot vouch for an image it could not look at. Rerun, or investigate registry access." >&2
             exit 1
           fi
 
