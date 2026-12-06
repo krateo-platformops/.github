@@ -29,6 +29,7 @@ SCOPE: the checker enforces more than the ref contract (bare chart push, cross-o
 agreement). All of it is reported, grouped by rule; the header names the counts per rule, never one rule's name.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -278,7 +279,14 @@ def run_audit(client, orgs, checker_src, work):
     return rep
 
 
-def summary(rep, calls=None):
+def checker_identity(ref, checker_src):
+    """Which checker produced the verdict: the charts commit fetched, and the sha256 of the exact bytes handed to the
+    interpreter (checker_src encoded as UTF-8, which is what subprocess.run(text=True) writes to its stdin)."""
+    return "checker: %s@%s %s heredoc sha256:%s" % (CHECKER_REPO, ref, os.path.basename(CHECKER_PATH),
+                                                    hashlib.sha256(checker_src.encode("utf-8")).hexdigest())
+
+
+def summary(rep, calls=None, identity=None):
     rc = rep.rc()
     head = {0: "PASS", 1: "FINDINGS", 2: "MEASUREMENT FAILURE (exit 2: the audit itself is broken)"}[rc]
     t = rep.totals
@@ -286,6 +294,7 @@ def summary(rep, calls=None):
          "Evidence the audit ran: %d repos scanned (%d archived and skipped, %d with no workflow files), %d workflow files read, %d reusable-workflow `uses:` lines examined, "
          "%d recorded float(s), %d finding(s), %d measurement failure(s)%s." % (t["repos"], t["archived"], t["no workflows"], t["files"], t["uses"], t["floating"],
                                                                                  len(rep.findings), len(rep.failures), "" if calls is None else "; %d REST call(s)" % calls), "",
+         ] + ([identity, ""] if identity else []) + [
          "Per form (informational tally; the verdict is the checker's): " + ", ".join("%s %d" % (f, rep.forms[f]) for f in FORMS), "",
          "| org | repos | uses | findings |", "|---|---|---|---|"]
     for o, c in rep.orgs.items():
@@ -315,11 +324,13 @@ def main(argv=None, client=None, checker_src=None):
     try:
         if client is None:
             client = Client({o: os.environ.get(token_env(o), "") for o in orgs}, os.environ.get("GITHUB_API_URL", "https://api.github.com"))
+        identity = None
         if checker_src is None:
             ref = os.environ.get("PINNED_USES_REF", "").strip()
             if not re.fullmatch(r"[0-9a-f]{40}", ref):
                 raise Broken("PINNED_USES_REF is %r, not a 40-hex commit of %s" % (ref, CHECKER_REPO))
             checker_src = extract_checker(client.fetch_checker(ref))
+            identity = checker_identity(ref, checker_src)
         if not orgs:
             raise Broken("no organisations to audit")
         with tempfile.TemporaryDirectory() as work:
@@ -330,7 +341,7 @@ def main(argv=None, client=None, checker_src=None):
     if args.out_uses and rep.uses:
         with open(args.out_uses, "w") as f:
             json.dump(rep.uses, f, indent=1)
-    text = summary(rep, getattr(client, "calls", None))
+    text = summary(rep, getattr(client, "calls", None), identity)
     print(text)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:

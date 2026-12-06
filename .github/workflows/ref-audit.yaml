@@ -73,8 +73,13 @@ jobs:
       # org, named AUTH in the summary. Nothing here is allowed to read as "nothing to report".
       - name: Run krateo-blueprints/charts' pinned-uses checker over every repository
         env:
-          # The checker's commit: the same charts commit release-oci.yaml pins. Move it with a reviewed bump; the
-          # suite (test-ref-audit.yaml) runs its arms against whatever this points at.
+          # The checker's commit. This pin is independent of the krateo-blueprints/charts pins in release-oci.yaml: it
+          # is moved only by a reviewed bump, and nothing keeps the two in step. They have diverged: release-oci.yaml
+          # pins 60ad20d184ad464db0049606cd3430a9db9310ff (main 2026-12-05), this pin is the older commit below, 17
+          # charts commits earlier, and pinned-uses.yaml is byte-identical at both (measured 2026-12-06, no
+          # pinned-uses file in the compare). The suite (test-ref-audit.yaml) runs its arms against whatever this
+          # points at. The log line `checker: ...` printed by ref_audit.py names the commit and the hash of the
+          # extracted checker that produced each run's verdict.
           PINNED_USES_REF: cf6280d1bd70b0bce31eea55cfb7d2aebd5102fc # main 2026-12-01
           REF_AUDIT_TOKEN_KRATEO_PLATFORMOPS: ${{ steps.app-token-platformops.outputs.token }}
           REF_AUDIT_TOKEN_KRATEO_BLUEPRINTS: ${{ steps.app-token-blueprints.outputs.token }}
