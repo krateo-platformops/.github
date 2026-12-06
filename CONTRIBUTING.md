@@ -84,7 +84,7 @@ the tag's tree, and check the tag on the **remote** — a stale local tag will l
 
 ## Changing a shared workflow
 
-This repository's reusable workflows are called by every repository in the organisation, and two
+This repository's reusable workflows are called by every repository in the organisation, and three
 things about that are invisible from here:
 
 - **A caller on a branch ref (`@main`) receives every merge to `main` immediately.** A major version
@@ -100,6 +100,16 @@ things about that are invisible from here:
   release-oci 2.0.0 did, on a dangling symlink in krateo-blueprints/charts. **Before announcing such a
   change as safe to pin, prove it with a caller run**: a `dry_run` dispatch from a branch of a real
   caller pinned to the candidate commit (alert-provider run 45083740900 is the template).
+- **A commit subject here is published into every caller's bump PR.** Dependabot quotes the callee's
+  commit subjects verbatim in the PR it opens, so a subject written here is read by people with no
+  context for this repository. Measured 2026-12-06: one subject appeared in **66 public pull
+  requests**, with callers in both organisations. This repository squash-merges with
+  `COMMIT_OR_PR_TITLE`, so a pull request title can become that published subject too. **Write the
+  subject self-contained** and do not rely on the reader resolving a shorthand: a public-text check in
+  a caller flagged `R5` here as an internal code, and while it is in fact rule R5 of the public charts
+  `REPOSITORY.md` -- so the defect was legibility, not disclosure -- the same route carries whatever
+  else the message says. Operational detail in the body (a credential being retired, a migration
+  window) travels identically and deserves more care than a documented rule identifier.
 
 A caller pins `@<commit> # X.Y.Z`; the forms pinned-uses accepts, including the dated form and the
 recorded float, are listed under "CI is shared, not copied". Put the tag on the commit callers tested,
