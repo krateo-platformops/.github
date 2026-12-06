@@ -80,7 +80,7 @@ jobs:
           # pinned-uses file in the compare). The suite (test-ref-audit.yaml) runs its arms against whatever this
           # points at. The log line `checker: ...` printed by ref_audit.py names the commit and the hash of the
           # extracted checker that produced each run's verdict.
-          PINNED_USES_REF: cf6280d1bd70b0bce31eea55cfb7d2aebd5102fc # main 2026-12-01
+          PINNED_USES_REF: 41bc430fc89682e7a9188c0c5e8954d480f14f08 # 1.15.1
           REF_AUDIT_TOKEN_KRATEO_PLATFORMOPS: ${{ steps.app-token-platformops.outputs.token }}
           REF_AUDIT_TOKEN_KRATEO_BLUEPRINTS: ${{ steps.app-token-blueprints.outputs.token }}
           REF_AUDIT_TOKEN_KRATEO_AGENTIKO: ${{ steps.app-token-agentiko.outputs.token }}
