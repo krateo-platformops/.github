@@ -47,7 +47,7 @@ bad = []
 ARMS_RUN = 0
 
 # Declared count; a skipped arm looks exactly like a passed one (see chart_images_vendored_test.py).
-EXPECTED_ARMS = 150
+EXPECTED_ARMS = 155
 
 
 def arms_guard(ran):
@@ -213,6 +213,11 @@ noop = {
     # the grep matches something and there is a SECOND chart: counts and per-chart lines are unchanged
     "two-charts": ({**chart("a", tpl=PLAIN), **chart("b", tpl=NOIMG)}, ["ghcr.io/example/app:1.0.0"], ["ghcr.io/example/app:1.0.0"]),
 }
+GREEN_BL = "0 image(s) not verified: 0 throttled, 0 unauthorized, 0 unknown; 0 missing"
+# the pre-change gate, restored: breakdown and step-summary write only when failed + unverified > 0
+OLD_GATE_STEP = STEP_TEXT.replace('summary="${unverified} image(s) not verified', 'if [ $((failed+unverified)) -gt 0 ]; then summary="${unverified} image(s) not verified', 1)
+OLD_GATE_STEP = OLD_GATE_STEP.replace('echo "$summary" >> "$GITHUB_STEP_SUMMARY"; fi', 'echo "$summary" >> "$GITHUB_STEP_SUMMARY"; fi; fi', 1)
+assert OLD_GATE_STEP != STEP_TEXT and OLD_GATE_STEP.count("failed+unverified") == 1, "VOID: old-gate mutation did not apply"
 rc_noop = {}
 for label, (charts, exists, want_probes) in noop.items():
     rc, out, probes = gate(charts, exists)
@@ -220,10 +225,13 @@ for label, (charts, exists, want_probes) in noop.items():
     gf = os.path.join(GOLD, "golden-%s.txt" % label)
     if WRITE_GOLDEN:
         os.makedirs(GOLD, exist_ok=True)
-        open(gf, "w").write("rc=%d\nprobes=%s\n%s" % (rc, " ".join(probes), out))
+        open(gf, "w").write("rc=%d\nprobes=%s\n%s" % (rc, " ".join(probes), out.replace(GREEN_BL + "\n", "", 1)))
         print("wrote " + gf)
     gold = open(gf).read() if os.path.exists(gf) else "<missing golden>"
     now = "rc=%d\nprobes=%s\n%s" % (rc, " ".join(probes), out)
+    # The all-zero breakdown line is now printed on every run (see the green-run arms). It is the ONLY difference
+    # from the pre-contract output, so it is removed here, exactly once, and the goldens stay byte-identical.
+    now = now.replace(GREEN_BL + "\n", "", 1) if now.count(GREEN_BL + "\n") == 1 else now
     check("no-op %s: passes, probes exactly %r, and rc, probes and output are byte-identical to the pre-contract gate" % (label, want_probes),
           rc == 0 and probes == want_probes and now == gold, "want:\n%s\ngot:\n%s" % (gold, now))
     check("no-op %s: no line of the output mentions the contract" % label,
@@ -519,8 +527,8 @@ check("classify: no input lets a caller publish past it (the workflow still take
 
 # a clean run is still silent about all of this
 rc, out, probes = gate(multi(A1, A2), [A1, A2])
-check("classify: a passing run prints no breakdown line and makes NO registry API request (the fast path is the only path)",
-      rc == 0 and "not verified" not in out and LAST["curl"] == [] and LAST["summary"] == ""
+check("classify: a passing run makes NO registry API request (the fast path is the only path) and states its all-zero breakdown",
+      rc == 0 and GREEN_BL in out and LAST["curl"] == [] and LAST["summary"] == GREEN_BL + "\n"
       and LAST["outputs"] == {"missing_count": "0", "unverified_count": "0", "throttled_count": "0",
                               "unauthorized_count": "0", "unknown_count": "0"}, out)
 
@@ -796,10 +804,34 @@ rc, out, probes = gate(multi(A1), [], curl_default="404")
 BL = "0 image(s) not verified: 0 throttled, 0 unauthorized, 0 unknown; 1 missing"
 check("summary: a MISSING-only run prints the full breakdown with its zeros (log and step summary)",
       rc != 0 and BL in out and BL in LAST["summary"], out)
-mut = mutate("if [ $((failed+unverified)) -gt 0 ]; then", 'if [ "$unverified" -gt 0 ]; then')
+mut = OLD_GATE_STEP.replace("if [ $((failed+unverified)) -gt 0 ]; then", 'if [ "$unverified" -gt 0 ]; then', 1)
+assert mut != OLD_GATE_STEP, "VOID: unverified-only mutation did not apply"
 rc_m, out_m, _ = gate(multi(A1), [], curl_default="404", step=mut)
 check("summary, negative control: gated on unverified alone, a MISSING-only run prints no breakdown, which the arm above rejects",
       BL not in out_m, out_m)
+
+# a GREEN run states its verdict counts too: the line is the only way a pass can be read back from its own log
+rc, out, probes = gate(multi(A1, A2), [A1, A2])
+check("green: a fully passing run prints the all-zero breakdown line in the log AND the step summary, and exits 0",
+      rc == 0 and out.count(GREEN_BL) == 1 and LAST["summary"] == GREEN_BL + "\n", out)
+mut = OLD_GATE_STEP
+rc_m, out_m, _ = gate(multi(A1, A2), [A1, A2], step=mut)
+check("green, mutation control: with the old `failed + unverified > 0` gate restored the same green run prints no breakdown, "
+      "which the arm above rejects (and the mutated step is still a valid, passing run)",
+      rc_m == 0 and "not verified" not in out_m and LAST["summary"] == "" and mut != STEP_TEXT, out_m)
+rc3, out3, _ = gate(multi(A1, A2, A3), [A1, A2, A3])
+rc0, out0, _ = gate(chart("noimg", tpl=NOIMG), [])
+check("green, non-vacuous: three verified references read 'checked 3' beside the breakdown, none found reads 'checked 0' beside it, "
+      "so the two greens differ in their own log",
+      rc3 == 0 and rc0 == 0 and "checked 3 image reference(s)" in out3 and "checked 0 image reference(s)" in out0
+      and GREEN_BL in out3 and GREEN_BL in out0 and out3 != out0
+      and out3.count("  OK      ") == 3 and out0.count("  OK      ") == 0, out3 + "\n---\n" + out0)
+rc, out, probes = gate(multi(A1, A2), [A1])
+check("green, failure wording unchanged: a run that fails still prints its breakdown with the counts (1 missing), never the all-zero line",
+      rc != 0 and "0 image(s) not verified: 0 throttled, 0 unauthorized, 0 unknown; 1 missing" in out and GREEN_BL not in out, out)
+rc, out, probes = gate(chart("p", annotation=A1, tpl=CEL % A1), [A1])
+check("green, declared path: a passing run that verified a declared image states 'verified 1' and the all-zero breakdown",
+      rc == 0 and GREEN_BL in out and "verified 1 image(s) declared in krateo.io/images" in out and LAST["summary"] == GREEN_BL + "\n", out)
 
 # the budget
 rc, out, probes = gate(multi(A1, A2, A3), [], curl_default="404")

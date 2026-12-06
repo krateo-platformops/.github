@@ -802,11 +802,11 @@ jobs:
               echo "unknown_count=${unknown}"
             } >> "$GITHUB_OUTPUT"
           fi
-          if [ $((failed+unverified)) -gt 0 ]; then
-            summary="${unverified} image(s) not verified: ${throttled} throttled, ${unauthorized} unauthorized, ${unknown} unknown; ${failed} missing"
-            echo "$summary"
-            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then echo "$summary" >> "$GITHUB_STEP_SUMMARY"; fi
-          fi
+          # Printed on EVERY run, the passing one included: a green run that verified 16 images and one that
+          # verified none must not read the same, and the outputs above are not visible in the log.
+          summary="${unverified} image(s) not verified: ${throttled} throttled, ${unauthorized} unauthorized, ${unknown} unknown; ${failed} missing"
+          echo "$summary"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then echo "$summary" >> "$GITHUB_STEP_SUMMARY"; fi
           if [ "$failed" -gt 0 ]; then
             echo "::error::${failed} chart-referenced image(s) do not exist. A release with these values would ImagePullBackOff on every install." >&2
             exit 1
