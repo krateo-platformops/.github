@@ -99,7 +99,7 @@ CUR = {"ns": _ns}  # the namespace under test: each load() makes its own excepti
 # A suite that silently stops running an arm looks exactly like a suite that passed, so the count is declared here
 # and compared with the number actually executed (arms_guard, at the end). Adding or removing an arm means changing
 # this number in the same commit, on purpose. Idea: oasgen-provider.
-EXPECTED_ARMS = 20
+EXPECTED_ARMS = 21
 
 
 def arms_guard(ran):
@@ -261,6 +261,27 @@ def _(ns, ck):
     finally:
         os.environ.pop("PINNED_USES_REF")
     return rc == 2
+
+
+@arm("the output names the checker commit and the sha256 of the exact bytes run")
+def _(ns, ck):
+    import hashlib
+    wrapped = "jobs:\n  a:\n    steps:\n      - run: |\n          python3 -I - <<'PY'\n" + "".join(("          " + l if l else l) + "\n" for l in ck.rstrip("\n").split("\n")) + "          PY\n"
+
+    class Serving(Fake):
+        def fetch_checker(self, sha):
+            return wrapped
+    os.environ["PINNED_USES_REF"] = SHA
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            rc = ns["main"](["--orgs", "o"], client=Serving({"o": {"repos": R("a"), "files": {"a": {".github/workflows/w.yaml": wf("%s@%s" % (CALL, SHA), "1.0.0")}}}}))
+    finally:
+        os.environ.pop("PINNED_USES_REF")
+    want = "checker: krateo-blueprints/charts@%s pinned-uses.yaml heredoc sha256:%s" % (SHA, hashlib.sha256(ck.encode("utf-8")).hexdigest())
+    other = want.replace(want[-1], "0" if want[-1] != "0" else "1")
+    out = buf.getvalue().split("\n")
+    return rc == 0 and want in out and other not in out
 
 
 def arms(src, ck, report=False):
