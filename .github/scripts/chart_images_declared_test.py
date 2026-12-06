@@ -47,7 +47,7 @@ bad = []
 ARMS_RUN = 0
 
 # Declared count; a skipped arm looks exactly like a passed one (see chart_images_vendored_test.py).
-EXPECTED_ARMS = 155
+EXPECTED_ARMS = 159
 
 
 def arms_guard(ran):
@@ -225,15 +225,18 @@ for label, (charts, exists, want_probes) in noop.items():
     gf = os.path.join(GOLD, "golden-%s.txt" % label)
     if WRITE_GOLDEN:
         os.makedirs(GOLD, exist_ok=True)
-        open(gf, "w").write("rc=%d\nprobes=%s\n%s" % (rc, " ".join(probes), out.replace(GREEN_BL + "\n", "", 1)))
+        open(gf, "w").write("rc=%d\nprobes=%s\n%s" % (rc, " ".join(probes), out))
         print("wrote " + gf)
     gold = open(gf).read() if os.path.exists(gf) else "<missing golden>"
     now = "rc=%d\nprobes=%s\n%s" % (rc, " ".join(probes), out)
-    # The all-zero breakdown line is now printed on every run (see the green-run arms). It is the ONLY difference
-    # from the pre-contract output, so it is removed here, exactly once, and the goldens stay byte-identical.
-    now = now.replace(GREEN_BL + "\n", "", 1) if now.count(GREEN_BL + "\n") == 1 else now
     check("no-op %s: passes, probes exactly %r, and rc, probes and output are byte-identical to the pre-contract gate" % (label, want_probes),
           rc == 0 and probes == want_probes and now == gold, "want:\n%s\ngot:\n%s" % (gold, now))
+    # The golden is the real output. Against the pre-contract goldens the only difference is the all-zero breakdown
+    # line every run now prints; what must NOT move for a chart that passed before is checked directly here.
+    ok_lines = [l for l in out.splitlines() if l.startswith("  OK      ")]
+    check("no-op %s: exit status 0 and per-image verdicts unchanged (one OK line per probed ref, no MISSING/THROTTLED/UNAUTHORIZED/UNKNOWN)" % label,
+          rc == 0 and sorted(l.split()[1] for l in ok_lines) == sorted(want_probes)
+          and not re.search(r"(?m)^  (MISSING|THROTTLED|UNAUTHORIZED|UNKNOWN) ", out), out)
     check("no-op %s: no line of the output mentions the contract" % label,
           "krateo.io/images" not in out and "declared" not in out, out)
 

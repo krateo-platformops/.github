@@ -3,4 +3,5 @@ probes=ghcr.io/example/app:1.0.0
 resolved: CHART_VERSION=1.2.3  APP_VERSION=4.5.6
   OK      ghcr.io/example/app:1.0.0
 checked 1 image reference(s) across 2 chart(s)
+0 image(s) not verified: 0 throttled, 0 unauthorized, 0 unknown; 0 missing
 OK: every chart-referenced image exists
