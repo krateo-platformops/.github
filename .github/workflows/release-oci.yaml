@@ -816,7 +816,7 @@ jobs:
   # The repository's own preflight, strictly before anything is pushed (see the header).
   release-preflight:
     needs: [mode]
-    uses: krateo-blueprints/charts/.github/workflows/release-preflight.yaml@60ad20d184ad464db0049606cd3430a9db9310ff # main 2026-12-05
+    uses: krateo-blueprints/charts/.github/workflows/release-preflight.yaml@0b56eaea58ab925c2955cd613805a51ff6721dc9 # main 2026-12-07
     permissions:
       contents: read
     with:
@@ -1011,7 +1011,7 @@ jobs:
       # the step below after packaging and before anything is pushed, for any index_channel but none.
       - name: Index gate
         id: index-gate
-        uses: krateo-blueprints/charts/.github/actions/index-gate@60ad20d184ad464db0049606cd3430a9db9310ff # main 2026-12-05
+        uses: krateo-blueprints/charts/.github/actions/index-gate@0b56eaea58ab925c2955cd613805a51ff6721dc9 # main 2026-12-07
 
       # values_schema_strip.py, located (a reusable workflow's steps run in the CALLER's checkout, so a path in this
       # repository cannot be used). Pinned by commit like the two actions above; the script is the algorithm the
@@ -2092,7 +2092,7 @@ jobs:
   publish-index:
     needs: [collect]
     if: ${{ needs.collect.result == 'success' && inputs.index_channel != 'auto' }}
-    uses: krateo-blueprints/charts/.github/workflows/publish-chart.yaml@60ad20d184ad464db0049606cd3430a9db9310ff # main 2026-12-05
+    uses: krateo-blueprints/charts/.github/workflows/publish-chart.yaml@0b56eaea58ab925c2955cd613805a51ff6721dc9 # main 2026-12-07
     with:
       source_repo: ${{ github.repository }}
       git_tag: ${{ inputs.chart_version || github.ref_name }}
@@ -2109,7 +2109,7 @@ jobs:
   publish-index-blueprints:
     needs: [collect]
     if: ${{ needs.collect.result == 'success' && inputs.index_channel == 'auto' && contains(fromJSON(needs.collect.outputs.channels || '[]'), 'blueprints') }}
-    uses: krateo-blueprints/charts/.github/workflows/publish-chart.yaml@60ad20d184ad464db0049606cd3430a9db9310ff # main 2026-12-05
+    uses: krateo-blueprints/charts/.github/workflows/publish-chart.yaml@0b56eaea58ab925c2955cd613805a51ff6721dc9 # main 2026-12-07
     with:
       source_repo: ${{ github.repository }}
       git_tag: ${{ inputs.chart_version || github.ref_name }}
@@ -2121,7 +2121,7 @@ jobs:
   publish-index-pages:
     needs: [collect, publish-index-blueprints]
     if: ${{ !cancelled() && needs.collect.result == 'success' && inputs.index_channel == 'auto' && contains(fromJSON(needs.collect.outputs.channels || '[]'), 'pages') && (needs.publish-index-blueprints.result == 'success' || needs.publish-index-blueprints.result == 'skipped') }}
-    uses: krateo-blueprints/charts/.github/workflows/publish-chart.yaml@60ad20d184ad464db0049606cd3430a9db9310ff # main 2026-12-05
+    uses: krateo-blueprints/charts/.github/workflows/publish-chart.yaml@0b56eaea58ab925c2955cd613805a51ff6721dc9 # main 2026-12-07
     with:
       source_repo: ${{ github.repository }}
       git_tag: ${{ inputs.chart_version || github.ref_name }}
@@ -2133,7 +2133,7 @@ jobs:
   publish-index-operators:
     needs: [collect, publish-index-blueprints, publish-index-pages]
     if: ${{ !cancelled() && needs.collect.result == 'success' && inputs.index_channel == 'auto' && contains(fromJSON(needs.collect.outputs.channels || '[]'), 'operators') && (needs.publish-index-blueprints.result == 'success' || needs.publish-index-blueprints.result == 'skipped') && (needs.publish-index-pages.result == 'success' || needs.publish-index-pages.result == 'skipped') }}
-    uses: krateo-blueprints/charts/.github/workflows/publish-chart.yaml@60ad20d184ad464db0049606cd3430a9db9310ff # main 2026-12-05
+    uses: krateo-blueprints/charts/.github/workflows/publish-chart.yaml@0b56eaea58ab925c2955cd613805a51ff6721dc9 # main 2026-12-07
     with:
       source_repo: ${{ github.repository }}
       git_tag: ${{ inputs.chart_version || github.ref_name }}
