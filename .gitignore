@@ -1,0 +1,10 @@
+# Python bytecode caches. These are build output, never input: every script here is run
+# as `python3 -I <script>.py` in CI, and an imported module's cache is validated against
+# the source's size and mtime, which a fresh checkout invalidates. They were committed by
+# accident -- three of them, by two different commits -- because this repository had no
+# .gitignore and `git add -A` after a local test run picks them up.
+__pycache__/
+*.py[cod]
+
+# Local test scratch
+.pytest_cache/
