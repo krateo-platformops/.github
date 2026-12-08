@@ -384,19 +384,26 @@ jobs:
             # Defence in depth: these sinks render Markdown, so strip anything that could act or
             # call out. The prompt should prevent it; this makes it structural.
             sed -i -E 's#<(script|iframe|img|object|embed)[^>]*>##gI; s#</(script|iframe|object|embed)>##gI' .release-notes/notes.md
-            # Advisory only (#194): a commit sha the model transcribed wrongly is a dead link, and
-            # one character is enough. Warn on any backticked 7-40 hex value that is not a commit in
-            # THIS checkout (fetch-depth: 0). Read-only: notes.md is never changed, and the subshell
+            # Advisory only (#194): a sha the model transcribed wrongly is a dead link, and one
+            # character is enough. Warn on any backticked 12-40 hex value that is not an object in
+            # THIS checkout (fetch-depth: 0). A corrupted sha resolves to nothing at all, so object
+            # existence is the test (a tree or blob sha, e.g. an icon's, is correct and stays quiet).
+            # The floor is 12 because the measured corruption was length-dependent: of the shas the
+            # generator reproduced in the defective release, the one 40-hex was wrong and all twelve
+            # 7-12 hex ones were right. A wrong SHORT sha is deliberately out of scope (a reader can
+            # check it by eye), not an oversight; lowering the floor to 7 also makes 7-11 digit
+            # decimals in prose look like shas. Lowercase only, as git and the generator write them.
+            # Read-only: notes.md is never changed, and the subshell
             # with errexit off plus `|| true` means no command in here can fail the step or change
             # the path to `ok=true` (an empty grep exits 1 under pipefail).
             (
               set +e
               BAD=""
-              for tok in $(grep -oE '`[0-9a-f.]+`' .release-notes/notes.md | tr -d '`' | tr '.' ' ' | tr ' ' '\n' | grep -E '^[0-9a-f]{7,40}$' | sort -u); do
-                git cat-file -e "${tok}^{commit}" 2>/dev/null || BAD="${BAD:+$BAD }$tok"
+              for tok in $(grep -oE '`[0-9a-f.]+`' .release-notes/notes.md | tr -d '`' | tr '.' ' ' | tr ' ' '\n' | grep -E '^[0-9a-f]{12,40}$' | sort -u); do
+                git cat-file -e "$tok" 2>/dev/null || BAD="${BAD:+$BAD }$tok"
               done
               if [ -n "$BAD" ]; then
-                echo "::warning title=Release notes cite a sha that is not a commit here::$TAG: these backticked values do not resolve as a commit in this repository: $BAD. A reference to another repository (an action pin, a dependency) is expected to appear here, but a sha the model mistranscribed looks the same, so check each before relying on its link. The notes were published unchanged."
+                echo "::warning title=Release notes cite a sha that does not resolve here::$TAG: these backticked values do not resolve as an object in this repository: $BAD. A reference to another repository (an action pin, a dependency) is expected to appear here, but a sha the model mistranscribed looks the same, so check each before relying on its link. The notes were published unchanged."
               fi
             ) || true
             echo "ok=true" >> "$GITHUB_OUTPUT"; exit 0
