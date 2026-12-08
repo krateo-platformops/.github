@@ -393,13 +393,18 @@ jobs:
             # 7-12 hex ones were right. A wrong SHORT sha is deliberately out of scope (a reader can
             # check it by eye), not an oversight; lowering the floor to 7 also makes 7-11 digit
             # decimals in prose look like shas. Lowercase only, as git and the generator write them.
+            # A token with no a-f letter is skipped: an N-hex sha is all digits with probability
+            # (10/16)^N, ~3.6% at 7 (a bad trade, so the floor must not be 7), ~0.36% at 12, ~7e-9 at
+            # 40 (the only length observed corrupted). At 12 it costs next to nothing and removes
+            # backticked decimals such as a 13-digit millisecond timestamp, where "may be another
+            # repository" would read as nonsense.
             # Read-only: notes.md is never changed, and the subshell
             # with errexit off plus `|| true` means no command in here can fail the step or change
             # the path to `ok=true` (an empty grep exits 1 under pipefail).
             (
               set +e
               BAD=""
-              for tok in $(grep -oE '`[0-9a-f.]+`' .release-notes/notes.md | tr -d '`' | tr '.' ' ' | tr ' ' '\n' | grep -E '^[0-9a-f]{12,40}$' | sort -u); do
+              for tok in $(grep -oE '`[0-9a-f.]+`' .release-notes/notes.md | tr -d '`' | tr '.' ' ' | tr ' ' '\n' | grep -E '^[0-9a-f]{12,40}$' | grep '[a-f]' | sort -u); do
                 git cat-file -e "$tok" 2>/dev/null || BAD="${BAD:+$BAD }$tok"
               done
               if [ -n "$BAD" ]; then
