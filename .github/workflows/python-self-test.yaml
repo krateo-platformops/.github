@@ -1,0 +1,98 @@
+# Reusable: run a Python script's `--self-test` and fail on a non-zero exit. Added 2026-12-08.
+#
+# Why it exists: krateo-platformops/installer has 23 hack/*.py; 13 are run by no workflow, and 8 of those 13 already
+# carry a `--self-test` that nobody has ever run. All 8 were measured (Python 3.14.6, no kubeconfig or token in the
+# environment) and every one exits 0, both with and without `python3 -I`, leaves the tree clean, and touches no
+# cluster at import time. This workflow is how they get run. It is inert until a repo calls it.
+#
+# `pip-packages` defaults to pyyaml because 6 of those 8 import yaml; pass an empty string for none.
+#
+# `python-version` defaults to 3.x and the packages are installed with `python -m pip install` into THAT interpreter,
+# never `--user`. Two reasons, and the second is the load-bearing one. (1) The runner's system Python is externally
+# managed (PEP 668) and refuses `pip install`. (2) setup-python binds the interpreter to its packages by construction,
+# so "which python runs" and "where pyyaml lives" cannot diverge. That divergence gave a consumer
+# `ModuleNotFoundError: No module named 'yaml'` on 2 of 8 scripts purely because PATH resolved /usr/bin/python3 instead
+# of the interpreter holding pyyaml. Relying on a preinstalled interpreter reintroduces that class. Do not "simplify" it.
+# `3.x` floats deliberately (a consumer measuring on 3.14.6 may be served 3.15.2); a consumer who needs determinism
+# pins `python-version` on its own side rather than this workflow pinning it for everyone.
+#
+# Hazard, so the next reader does not rediscover it: `-I` ignores PYTHONPATH and the USER site directory but keeps
+# the prefix site-packages. A `pip install --user` would therefore make `import yaml` fail under `-I` with an
+# ImportError that looks nothing like a self-test finding. So packages are installed with `python -m pip install`
+# into the setup-python interpreter's prefix, never with --user. test-python-self-test.yaml proves both modes.
+name: python-self-test
+
+on:
+  workflow_call:
+    inputs:
+      script:
+        description: Path to the Python script, relative to the calling repo root.
+        type: string
+        required: true
+      args:
+        description: Arguments passed to the script (whitespace-separated).
+        type: string
+        default: "--self-test"
+      isolated:
+        description: Run the script with `python -I`. Needs the packages in the interpreter prefix, which this installs.
+        type: boolean
+        default: false
+      python-version:
+        description: Version for actions/setup-python.
+        type: string
+        default: "3.x"
+      pip-packages:
+        description: Space-separated packages to pip install first. Empty string skips the install.
+        type: string
+        default: "pyyaml"
+
+permissions:
+  contents: read
+
+jobs:
+  self-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ inputs.python-version }}
+
+      - name: Install packages
+        env:
+          PIP_PACKAGES: ${{ inputs.pip-packages }}
+        run: |
+          set -euo pipefail
+          read -r -a pkgs <<< "$PIP_PACKAGES"
+          if [ "${#pkgs[@]}" -eq 0 ]; then
+            echo "pip-packages is empty: skipping install"
+            exit 0
+          fi
+          for p in "${pkgs[@]}"; do
+            case "$p" in -*) echo "::error::pip-packages entry '$p' looks like an option"; exit 2;; esac
+          done
+          python -m pip install "${pkgs[@]}"
+
+      - name: Run self-test
+        env:
+          SCRIPT: ${{ inputs.script }}
+          ARGS: ${{ inputs.args }}
+          ISOLATED: ${{ inputs.isolated }}
+        run: |
+          set -euo pipefail
+          case "$SCRIPT" in /*|*..*) echo "::error::script must be a path inside the repo: $SCRIPT"; exit 2;; esac
+          if [ ! -f "$SCRIPT" ]; then echo "::error::script not found: $SCRIPT"; exit 2; fi
+          flags=()
+          if [ "$ISOLATED" = "true" ]; then flags+=(-I); fi
+          # ARGS is split on whitespace on purpose.
+          rc=0
+          # shellcheck disable=SC2086
+          python "${flags[@]}" "$SCRIPT" $ARGS || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::$SCRIPT $ARGS exited $rc (isolated=$ISOLATED)"
+            exit "$rc"
+          fi

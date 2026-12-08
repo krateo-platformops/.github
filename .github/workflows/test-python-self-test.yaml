@@ -1,0 +1,84 @@
+# NOT reusable: this repo's own exercise of python-self-test.yaml against committed fixtures
+# (.github/testdata/python-self-test-fixture/). Arms: a passing self-test succeeds under isolated false AND true (the
+# true arm imports yaml, so it catches a `pip install --user` regression); an empty pip-packages skips the install;
+# a failing self-test must make the called workflow fail, asserted through needs.<job>.result.
+#
+# The `negative (MUST be red)` job is red on every run BY DESIGN (GitHub refuses continue-on-error on a job that
+# calls a reusable workflow, so the job-level outcome is read from `needs` instead). The verdict is `assert-negative`.#
+# The `paths:` filter below is load-bearing, not tidiness: without it the deliberate red would appear on EVERY PR to
+# this repo and be "fixed" within a month. Do not widen it. Consequence: on a PR touching none of those paths this
+# workflow produces NO checks at all (absent, which is not passing), so `all-arms` must NEVER be made a required check.
+name: test-python-self-test
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/python-self-test.yaml"
+      - ".github/workflows/test-python-self-test.yaml"
+      - ".github/testdata/python-self-test-fixture/**"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/python-self-test.yaml"
+      - ".github/workflows/test-python-self-test.yaml"
+      - ".github/testdata/python-self-test-fixture/**"
+
+permissions:
+  contents: read
+
+jobs:
+  pass-not-isolated:
+    uses: ./.github/workflows/python-self-test.yaml
+    with:
+      script: .github/testdata/python-self-test-fixture/selftest_ok.py
+      isolated: false
+
+  pass-isolated:
+    uses: ./.github/workflows/python-self-test.yaml
+    with:
+      script: .github/testdata/python-self-test-fixture/selftest_ok.py
+      isolated: true
+
+  pass-no-packages:
+    uses: ./.github/workflows/python-self-test.yaml
+    with:
+      script: .github/testdata/python-self-test-fixture/selftest_stdlib.py
+      isolated: true
+      pip-packages: ""
+
+  # The red on this job IS the assertion: the failing fixture must make the reusable workflow fail. Do not "fix" it.
+  # `assert-negative` below is the real verdict, and `all-arms` depends on that, never on this job.
+  negative:
+    name: negative (MUST be red)
+    uses: ./.github/workflows/python-self-test.yaml
+    with:
+      script: .github/testdata/python-self-test-fixture/selftest_fail.py
+
+  assert-negative:
+    needs: [negative]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: the negative arm MUST have failed
+        env:
+          RESULT: ${{ needs.negative.result }}
+        run: |
+          set -euo pipefail
+          echo "negative job result: $RESULT"
+          [ "$RESULT" = "failure" ] || { echo "::error::expected failure, got '$RESULT': the workflow can no longer say NO"; exit 1; }
+
+  all-arms:
+    needs: [pass-not-isolated, pass-isolated, pass-no-packages, assert-negative]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "results: $RESULTS"
+          for r in $RESULTS; do
+            [ "$r" = "success" ] || { echo "::error::an arm did not succeed: $r"; exit 1; }
+          done
