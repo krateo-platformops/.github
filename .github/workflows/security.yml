@@ -34,6 +34,8 @@ jobs:
       go: ${{ steps.d.outputs.go }}
       gomods: ${{ steps.d.outputs.gomods }}
       node: ${{ steps.d.outputs.node }}
+      python: ${{ steps.d.outputs.python }}
+      codeql_langs: ${{ steps.d.outputs.codeql_langs }}
       chart: ${{ steps.d.outputs.chart }}
     steps:
       - uses: actions/checkout@v4
@@ -45,6 +47,21 @@ jobs:
           [ "$mods" = "[]" ] && echo "go=false" >> "$GITHUB_OUTPUT" || echo "go=true" >> "$GITHUB_OUTPUT"
           echo "gomods=$mods" >> "$GITHUB_OUTPUT"
           echo "node=$([ -f package.json ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          # Python = a TRACKED *.py outside vendored/dependency trees. Captured into a variable (not
+          # `grep -q` on a pipe) so an early-exiting reader cannot SIGPIPE the producer under pipefail.
+          pyfiles=$(git ls-files '*.py' | grep -Ev '(^|/)(vendor|node_modules|third_party|site-packages|\.venv|venv)/' || true)
+          py=false; [ -n "$pyfiles" ] && py=true
+          echo "python=$py" >> "$GITHUB_OUTPUT"
+          # The CodeQL language matrix, built by jq so it is always a valid JSON array for any
+          # combination of the three flags ([] when none). It replaces a hand-assembled format()
+          # string with conditional commas, which does not scale past two languages.
+          gohas=false; [ "$mods" != "[]" ] && gohas=true
+          nodehas=false; [ -f package.json ] && nodehas=true
+          langs=$(jq -nc --arg go "$gohas" --arg node "$nodehas" --arg py "$py" \
+            '[ (if $go == "true" then "go" else empty end),
+               (if $node == "true" then "javascript-typescript" else empty end),
+               (if $py == "true" then "python" else empty end) ]')
+          echo "codeql_langs=$langs" >> "$GITHUB_OUTPUT"
           if [ -n "$(git ls-files 'Chart.yaml' '**/Chart.yaml')" ]; then
             echo "chart=true" >> "$GITHUB_OUTPUT"; else echo "chart=false" >> "$GITHUB_OUTPUT"; fi
 
@@ -274,18 +291,23 @@ jobs:
             exit "$rc"
           fi
 
-  # --- SAST via CodeQL (Go and/or JS/TS) ---
+  # --- SAST via CodeQL (Go, JS/TS and/or Python) ---
+  # PYTHON IS IN THE ADVISORY PHASE (Diego 2026-12-08: "Advisory, then dated flip -- add python
+  # non-blocking, publish the day-one findings per repo, then announce the date it becomes
+  # blocking"). Until then the python leg is `continue-on-error`, so it can report to code scanning
+  # but cannot redden a repo's checks. The day-one per-repo findings MUST be published before the
+  # flip, and the flip is a separate, announced change: delete the `continue-on-error` line below.
+  # Before this, Python was never analysed and nothing said so: a Python-only repo showed
+  # `codeql: skipping`, and a job skipped by its own `if:` reports success.
   codeql:
     needs: detect
-    if: needs.detect.outputs.go == 'true' || needs.detect.outputs.node == 'true'
+    if: needs.detect.outputs.codeql_langs != '[]'
     runs-on: ubuntu-latest
+    continue-on-error: ${{ matrix.language == 'python' }}
     strategy:
       fail-fast: false
       matrix:
-        language: ${{ fromJSON( format('[{0}{1}{2}]',
-          needs.detect.outputs.go == 'true' && '"go"' || '',
-          (needs.detect.outputs.go == 'true' && needs.detect.outputs.node == 'true') && ',' || '',
-          needs.detect.outputs.node == 'true' && '"javascript-typescript"' || '' ) ) }}
+        language: ${{ fromJSON(needs.detect.outputs.codeql_langs) }}
     steps:
       - uses: actions/checkout@v4
       - uses: github/codeql-action/init@v3
