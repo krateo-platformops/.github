@@ -1,0 +1,100 @@
+# NOT reusable: this repo's own exercise of python-self-test.yaml against committed fixtures
+# (.github/testdata/python-self-test-fixture/). Arms: a passing self-test succeeds under isolated false AND true (the
+# true arm imports yaml, so it catches a `pip install --user` regression); an empty pip-packages skips the install;
+# a failing self-test must make the job fail.
+#
+# GitHub does not allow continue-on-error on a job that calls a reusable workflow, so the negative arm cannot be a
+# `uses:` job without reddening the run. It instead executes the `Run self-test` step body taken from the real
+# workflow file, with the failing fixture, and asserts a non-zero exit.
+name: test-python-self-test
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/python-self-test.yaml"
+      - ".github/workflows/test-python-self-test.yaml"
+      - ".github/testdata/python-self-test-fixture/**"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/python-self-test.yaml"
+      - ".github/workflows/test-python-self-test.yaml"
+      - ".github/testdata/python-self-test-fixture/**"
+
+permissions:
+  contents: read
+
+jobs:
+  pass-not-isolated:
+    uses: ./.github/workflows/python-self-test.yaml
+    with:
+      script: .github/testdata/python-self-test-fixture/selftest_ok.py
+      isolated: false
+
+  pass-isolated:
+    uses: ./.github/workflows/python-self-test.yaml
+    with:
+      script: .github/testdata/python-self-test-fixture/selftest_ok.py
+      isolated: true
+
+  pass-no-packages:
+    uses: ./.github/workflows/python-self-test.yaml
+    with:
+      script: .github/testdata/python-self-test-fixture/selftest_stdlib.py
+      isolated: true
+      pip-packages: ""
+
+  fail-must-fail:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.x"
+      - name: Extract the real run step
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import yaml
+          wf = yaml.safe_load(open(".github/workflows/python-self-test.yaml", encoding="utf-8"))
+          steps = wf["jobs"]["self-test"]["steps"]
+          body = [s["run"] for s in steps if s.get("name") == "Run self-test"]
+          assert len(body) == 1, "expected exactly one 'Run self-test' step, found %d" % len(body)
+          open("/tmp/run-self-test.sh", "w", encoding="utf-8").write(body[0])
+          PY
+          python -m pip install pyyaml >/dev/null 2>&1 || true
+      - name: Run it against the failing fixture
+        id: negative
+        continue-on-error: true
+        env:
+          SCRIPT: .github/testdata/python-self-test-fixture/selftest_fail.py
+          ARGS: --self-test
+          ISOLATED: "false"
+        run: bash /tmp/run-self-test.sh
+      - name: Assert it failed
+        env:
+          OUTCOME: ${{ steps.negative.outcome }}
+        run: |
+          if [ "$OUTCOME" != "failure" ]; then
+            echo "::error::the failing fixture produced outcome '$OUTCOME', expected 'failure': the check cannot say no"
+            exit 1
+          fi
+          echo "negative arm correctly failed"
+
+  all-arms:
+    needs: [pass-not-isolated, pass-isolated, pass-no-packages, fail-must-fail]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "results: $RESULTS"
+          for r in $RESULTS; do
+            [ "$r" = "success" ] || { echo "::error::an arm did not succeed: $r"; exit 1; }
+          done
