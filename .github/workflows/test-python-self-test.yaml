@@ -4,7 +4,10 @@
 # a failing self-test must make the called workflow fail, asserted through needs.<job>.result.
 #
 # The `negative (MUST be red)` job is red on every run BY DESIGN (GitHub refuses continue-on-error on a job that
-# calls a reusable workflow, so the job-level outcome is read from `needs` instead). The verdict is `assert-negative`.
+# calls a reusable workflow, so the job-level outcome is read from `needs` instead). The verdict is `assert-negative`.#
+# The `paths:` filter below is load-bearing, not tidiness: without it the deliberate red would appear on EVERY PR to
+# this repo and be "fixed" within a month. Do not widen it. Consequence: on a PR touching none of those paths this
+# workflow produces NO checks at all (absent, which is not passing), so `all-arms` must NEVER be made a required check.
 name: test-python-self-test
 
 on:
