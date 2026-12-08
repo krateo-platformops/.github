@@ -7,8 +7,14 @@
 #
 # `pip-packages` defaults to pyyaml because 6 of those 8 import yaml; pass an empty string for none.
 #
-# `python-version` defaults to 3.x, not empty: with no version setup-python leaves the runner's system Python, which
-# is externally managed (PEP 668) and refuses `pip install`, so the pyyaml default would fail. Do not "simplify" it.
+# `python-version` defaults to 3.x and the packages are installed with `python -m pip install` into THAT interpreter,
+# never `--user`. Two reasons, and the second is the load-bearing one. (1) The runner's system Python is externally
+# managed (PEP 668) and refuses `pip install`. (2) setup-python binds the interpreter to its packages by construction,
+# so "which python runs" and "where pyyaml lives" cannot diverge. That divergence gave a consumer
+# `ModuleNotFoundError: No module named 'yaml'` on 2 of 8 scripts purely because PATH resolved /usr/bin/python3 instead
+# of the interpreter holding pyyaml. Relying on a preinstalled interpreter reintroduces that class. Do not "simplify" it.
+# `3.x` floats deliberately (a consumer measuring on 3.14.6 may be served 3.15.2); a consumer who needs determinism
+# pins `python-version` on its own side rather than this workflow pinning it for everyone.
 #
 # Hazard, so the next reader does not rediscover it: `-I` ignores PYTHONPATH and the USER site directory but keeps
 # the prefix site-packages. A `pip install --user` would therefore make `import yaml` fail under `-I` with an
