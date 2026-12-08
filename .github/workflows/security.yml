@@ -375,7 +375,11 @@ jobs:
           echo "runner MemTotal ${mem_kib} KiB, nproc $(nproc); GOMEMLIMIT=${GOMEMLIMIT}"
           govulncheck ./... || true   # report first; drop `|| true` to gate
       - name: gosec (SARIF)
-        uses: securego/gosec@master
+        # v2.30.0's PEELED commit. The tag is ANNOTATED, so `refs/tags/v2.30.0` resolves to a
+        # tag object (2385f2cc...) that is not a commit and that Actions refuses; `v2.30.0^{}`
+        # is the commit below. Was `@master` -- a branch ref re-resolves on every run, so this
+        # step executed whatever that branch held that day.
+        uses: securego/gosec@5eb1d104ef85ff2c905c877eb600e8c1dee33a22 # v2.30.0
         with: { args: "-no-fail -fmt sarif -out gosec.sarif ${{ matrix.mod }}/..." }
 
       - name: otel-audit (OTel adherence + semconv + audit-signal + deps)
