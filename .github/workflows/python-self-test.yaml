@@ -7,6 +7,9 @@
 #
 # `pip-packages` defaults to pyyaml because 6 of those 8 import yaml; pass an empty string for none.
 #
+# `python-version` defaults to 3.x, not empty: with no version setup-python leaves the runner's system Python, which
+# is externally managed (PEP 668) and refuses `pip install`, so the pyyaml default would fail. Do not "simplify" it.
+#
 # Hazard, so the next reader does not rediscover it: `-I` ignores PYTHONPATH and the USER site directory but keeps
 # the prefix site-packages. A `pip install --user` would therefore make `import yaml` fail under `-I` with an
 # ImportError that looks nothing like a self-test finding. So packages are installed with `python -m pip install`
