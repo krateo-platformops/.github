@@ -1,0 +1,32 @@
+{{- /*
+PROSE THAT USED TO BREAK THE SCAN, and the reason this fixture exists.
+
+The sentence below writes `.Capabilities.APIVersions.Has` inside markdown backticks, the way a
+comment explaining a guard naturally would, and then goes on to say something containing a
+"double quote" before mentioning `example.invalid/prose`.
+
+lit_re accepts a backtick-delimited argument, because a Go raw string is a legal way to write one.
+So the CLOSING backtick of that inline-code span was read as the OPENING delimiter of a raw string,
+and the capture ran from there to the next backtick -- swallowing the quote. `--api-versions` is a
+pflag CSV list: a comma is silently split and accepted, but a double quote is a parse error, so
+helm refused the flag and the chart "did not render". The gate then went red having checked nothing,
+which is how frontend's builder-gate was blocked at 1.8.203.
+
+The shape test fixes it: a capture is kept only if it looks like an API version name. The real
+guard below still has its name declared and its image checked, which is what the scan is for.
+*/ -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: always
+data:
+  note: unguarded, so the zero-document warning cannot fire and hide the defect
+---
+{{- if .Capabilities.APIVersions.Has "example.invalid/prose" }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: behind-the-real-guard
+data:
+  image: registry.invalid/prose-seen:1.0.0
+{{- end }}

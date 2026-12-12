@@ -35,7 +35,7 @@ ARMS_RUN = 0
 # The number of arms this suite runs. A suite that silently stops running an arm looks exactly like a suite that
 # passed, so the count is declared here and compared with the number actually executed (arms_guard, at the end).
 # Adding or removing an arm means changing this number in the same commit, on purpose. Idea: oasgen-provider.
-EXPECTED_ARMS = 34
+EXPECTED_ARMS = 38
 
 
 def arms_guard(ran):
@@ -276,6 +276,37 @@ rc, out = gate_in(one("caps-piped"))
 expect("api-versions: a name PIPED into the call is declared and its image checked",
        rc == 0 and "declaring 1 API version(s)" in out and "example.invalid/piped" in out
        and "  OK      registry.invalid/piped-seen:1.0.0" in out and "::warning::" not in out, out)
+
+# PROSE must not reach helm as an API version. `.Capabilities.APIVersions.Has` written inside markdown
+# backticks -- the way a comment explaining a guard naturally writes it -- ends with the CLOSING backtick,
+# which lit_re's backtick alternative reads as the OPENING delimiter of a Go raw string. The capture then runs
+# to the next backtick, swallowing whatever lies between. `--api-versions` is a pflag CSV list, so a comma in
+# that span is silently split and ACCEPTED while a double quote is a parse error: helm refuses the flag, the
+# chart "did not render", and the gate goes red having checked nothing. That is how frontend's builder-gate was
+# blocked at 1.8.203 (release-oci 3.10.2). The fix is a shape test on the capture, not a narrower scan: the
+# backtick alternative is legal Go and caps-guarded covers it, one of frontend's two spans was in templates/
+# so restricting the scan there fixes nothing, and a near-miss comment stripper fails toward UNDER-declaring,
+# which is the silent bug this block exists to prevent.
+prw, _, _prr = helm_images(os.path.join(FIX, "caps-prose"))
+prd, _, _ = helm_images(os.path.join(FIX, "caps-prose"), "--api-versions", "example.invalid/prose")
+expect("api-versions: control, the prose fixture hides its guarded image until the name is declared",
+       prw == [] and prd == ["registry.invalid/prose-seen:1.0.0"] and _prr == 0, f"{prw} {prd} rc={_prr}")
+# The old capture was not merely wrong, it was FATAL. Asserting that keeps the fixture honest: if helm ever
+# started accepting such a value, this fixture would no longer be testing what it says it tests.
+_, bad_err, bad_rc = helm_images(os.path.join(FIX, "caps-prose"),
+                                 "--api-versions", "example.invalid/prose",
+                                 "--api-versions", ' a "quoted" span, as the old scan captured it')
+expect("api-versions: control, helm REFUSES a captured span holding a double quote",
+       bad_rc != 0 and "invalid argument" in bad_err, f"rc={bad_rc} {bad_err[:160]}")
+rc, out = gate_in(one("caps-prose"))
+expect("api-versions: a prose mention is rejected by shape and the real guard is still declared and checked",
+       rc == 0 and "declaring 1 API version(s)" in out and "example.invalid/prose" in out
+       and "  OK      registry.invalid/prose-seen:1.0.0" in out, out)
+# The reject is REPORTED, and it is not miscounted as a non-literal use: the fixture has no non-literal use at
+# all, so the warning must be silent while the notice carries the count.
+expect("api-versions: the reject is a notice, and the non-literal warning does not absorb it",
+       "::notice::caps-prose: 1 match(es) of .Capabilities.APIVersions.Has were followed by text that is not"
+       in out and "have no literal argument after them" not in out, out)
 
 shutil.rmtree(tmp)
 arms_guard(ARMS_RUN)
