@@ -20,6 +20,10 @@ on:
         description: "Optional built image to scan/sign (e.g. ghcr.io/krateo-platformops/foo:tag). Empty = skip image scan."
         type: string
         default: ""
+      codeql-advisory-languages:
+        description: "CodeQL languages whose findings are REPORTED BUT NOT BLOCKING, comma-separated (spaces and case ignored). A language that is analysed and not named here fails the check on a finding. Empty = every analysed language is blocking."
+        type: string
+        default: "python"
 
 permissions:
   contents: read
@@ -36,11 +40,16 @@ jobs:
       node: ${{ steps.d.outputs.node }}
       python: ${{ steps.d.outputs.python }}
       codeql_langs: ${{ steps.d.outputs.codeql_langs }}
+      codeql_advisory: ${{ steps.d.outputs.codeql_advisory }}
       chart: ${{ steps.d.outputs.chart }}
     steps:
       - uses: actions/checkout@v4
       - id: d
         shell: bash
+        env:
+          # Through env, never interpolated into the script body: a `${{ }}` inside `run:` is pasted as
+          # source before bash sees it, so a caller's value would be executed rather than read.
+          CODEQL_ADVISORY_LANGUAGES: ${{ inputs.codeql-advisory-languages }}
         run: |
           mods=$(find . -maxdepth 3 -name go.mod -not -path "*/vendor/*" -not -path "*/.git/*" | xargs -r -n1 dirname | sed "s#^\./##" | sort -u | jq -R . | jq -sc .)
           [ -z "$mods" ] && mods="[]"
@@ -62,6 +71,14 @@ jobs:
                (if $node == "true" then "javascript-typescript" else empty end),
                (if $py == "true" then "python" else empty end) ]')
           echo "codeql_langs=$langs" >> "$GITHUB_OUTPUT"
+          # Which of those languages are ADVISORY. Normalised to a JSON ARRAY here, in shell, instead of
+          # being matched as a CSV in the job expression: `contains()` on a string is a SUBSTRING test, so
+          # "typescript" would match "javascript-typescript" and silently stop blocking on it. On an array
+          # it is an exact element test. Spaces trimmed and case folded so "Python, go" is not a typo trap;
+          # an empty input yields [], which blocks on every analysed language.
+          adv=$(jq -Rc 'split(",") | map(ascii_downcase | gsub("^[[:space:]]+|[[:space:]]+$"; ""))
+                        | map(select(length > 0))' <<<"$CODEQL_ADVISORY_LANGUAGES")
+          echo "codeql_advisory=$adv" >> "$GITHUB_OUTPUT"
           if [ -n "$(git ls-files 'Chart.yaml' '**/Chart.yaml')" ]; then
             echo "chart=true" >> "$GITHUB_OUTPUT"; else echo "chart=false" >> "$GITHUB_OUTPUT"; fi
 
@@ -292,18 +309,22 @@ jobs:
           fi
 
   # --- SAST via CodeQL (Go, JS/TS and/or Python) ---
-  # PYTHON IS IN THE ADVISORY PHASE (Diego 2026-12-08: "Advisory, then dated flip -- add python
-  # non-blocking, publish the day-one findings per repo, then announce the date it becomes
-  # blocking"). Until then the python leg is `continue-on-error`, so it can report to code scanning
-  # but cannot redden a repo's checks. The day-one per-repo findings MUST be published before the
-  # flip, and the flip is a separate, announced change: delete the `continue-on-error` line below.
+  # Which languages are analysed is DETECTED; which of them are advisory is a CALLER INPUT
+  # (`codeql-advisory-languages`). Neither is a branch on a repo, a language or a rollout date written
+  # into this file, so a repo that is already clean can block on Python today by passing "", and the
+  # org-wide flip is a change to this workflow's default rather than an edit to the job below.
+  # PYTHON IS ADVISORY BY DEFAULT TODAY (Diego 2026-12-08: "Advisory, then dated flip -- add python
+  # non-blocking, publish the day-one findings per repo, then announce the date it becomes blocking").
+  # An advisory leg still reports to code scanning; it just cannot redden a repo's checks. The day-one
+  # per-repo findings MUST be published before the flip, and the flip is a separate, announced change:
+  # set `default: ""` on the input above.
   # Before this, Python was never analysed and nothing said so: a Python-only repo showed
   # `codeql: skipping`, and a job skipped by its own `if:` reports success.
   codeql:
     needs: detect
     if: needs.detect.outputs.codeql_langs != '[]'
     runs-on: ubuntu-latest
-    continue-on-error: ${{ matrix.language == 'python' }}
+    continue-on-error: ${{ contains(fromJSON(needs.detect.outputs.codeql_advisory), matrix.language) }}
     strategy:
       fail-fast: false
       matrix:
