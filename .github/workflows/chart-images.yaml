@@ -216,6 +216,22 @@ jobs:
           DEADLINE_S=7200     # once the step has run this long, one attempt and no wait per reference
           exhausted=0         # becomes 1 the first time a reference uses its whole FULL_ATTEMPTS budget
 
+          # Budget for the render, the helm call that BLOCKS ON SOMETHING OUTSIDE THIS FILE. It was
+          # unbounded, and the job's 150-minute ceiling is sized for the probe budget, not for this one:
+          # a stall there spends the whole 150 minutes AND the probe budget ahead of it, then dies with
+          # a generic job timeout carrying no diagnostic at all.
+          RENDER_TIMEOUT_S="${CHART_IMAGES_RENDER_TIMEOUT_S:-600}"   # the suite lowers this to force the branch
+          # `timeout` is coreutils and is on ubuntu-latest, but a self-hosted runner may not have it. A
+          # MISSING BOUND MUST NOT TURN EVERY CHART RED, which is exactly what a bare `timeout` would do:
+          # exit 127, indistinguishable from a chart that failed to render. So detect it once, fall back to
+          # `env` (a no-op prefix, never an empty array under `set -u`), and say the bound is not in force.
+          if command -v timeout >/dev/null 2>&1; then
+            BOUND_RENDER=(timeout -k 10 "$RENDER_TIMEOUT_S")
+          else
+            BOUND_RENDER=(env)
+            echo "::warning::timeout is not on PATH, so the chart render runs UNBOUNDED on this runner. A chart that stalls will consume the job's whole timeout-minutes instead of failing in minutes."
+          fi
+
           # classify_ref REF: ONE registry API request (plus the anonymous token request Docker Hub and GHCR
           # need first), run only after `docker manifest inspect` has failed. Prints "<VERDICT> <detail>".
           # The manifest request is a HEAD: Docker documents that HEAD requests do not count toward the Docker Hub
@@ -603,7 +619,7 @@ jobs:
               echo "::notice::${name}: ${cap_rejected} match(es) of .Capabilities.APIVersions.Has were followed by text that is not an API version name (prose mentioning the call, most likely: a markdown backtick around it reads as a Go raw string), so they were ignored. No guard is affected."
             fi
             if [ "$cap_nonlit" -gt 0 ]; then
-              echo "::warning::${name}: ${cap_nonlit} use(s) of .Capabilities.APIVersions.Has have no literal argument after them (a computed name, a variable, or a piped one), which cannot be read without rendering, so what they guard may not have been rendered and its images not checked. Pass a literal, or give the chart a ci/*-values.yaml that does not depend on the capability."
+              echo "::warning::${name}: ${cap_nonlit} use(s) of .Capabilities.APIVersions.Has have no literal argument after them (a computed name, a variable, or a piped one), which cannot be read without rendering, so what they guard may not have been rendered and its images not checked. Pass a literal, or give the chart a ci/*-values.yaml that does not depend on the capability. Note that passing a literal renders what the guard protects -- that is the point of this check -- so it can switch on templates CI has never reached before, and surface a latent failure in them."
             fi
 
             # A chart whose DEFAULTS are not a valid configuration supplies the smallest one that
@@ -634,7 +650,35 @@ jobs:
 
             decl_file="$work/$name.declared"; rm -f "$decl_file" # filled by the declared-images block below, read by the image loop
             rendered="$work/$name.rendered.yaml"
-            if ! helm template verify "$work/$name" "${kvargs[@]}" "${apiargs[@]}" "${vals[@]}" > "$rendered" 2> "$work/$name.err"; then
+            # BOUND THE RENDER. An unbounded `helm template` consumed the job's whole timeout-minutes
+            # (150) AND the probe budget ahead of it -- the budget exists to wait for an image a sibling
+            # build is still pushing, so a stall here spends it on nothing -- and then died with a generic
+            # job timeout carrying no diagnostic. Measured 2026-12-13 on krateo-platformops/frontend:
+            # runs 49096132445 and 49097509804 share one head sha (5dafddf1) and one leaf, and the same
+            # chart rendered in 4s in the first and stalled 40 minutes in the second with no output after
+            # "rendering with N ci values file(s)". The cause is inside helm, is not known, and is not
+            # this file's to fix; the bound is still correct on its own terms, because a gate that can
+            # stall without end cannot be relied on to report at all. 600s is ~150x the measured healthy
+            # render, so it turns a stall into a named failure in 10 minutes rather than 150.
+            # `|| rc=$?`, NOT `if ! cmd; then`: inside `if ! cmd`, $? is the NEGATION's status (always 0),
+            # so the real exit code is unreadable there and a stall could not be told from a bad chart.
+            # timeout exits 124 when its TERM hit the deadline, 137 when -k's KILL was needed after it.
+            rc=0
+            # KUBECONFIG=/dev/null: the render is template-only and must never depend on ambient cluster
+            # config. A caller or a self-hosted runner can have a kubeconfig in the environment, and an
+            # endpoint that accepts TCP and never answers is one of the few things that could stall a render
+            # this way. Measured by a peer at the stalling commit: 10 renders with and without
+            # --api-versions, KUBECONFIG=/dev/null and no cluster, all rc=0 in 0.10-0.33s -- so this is not a
+            # known cure, it removes a variable. If a stall recurs with this pinned, cluster config is out.
+            KUBECONFIG=/dev/null "${BOUND_RENDER[@]}" helm template verify "$work/$name" "${kvargs[@]}" "${apiargs[@]}" "${vals[@]}" > "$rendered" 2> "$work/$name.err" || rc=$?
+            if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+              # Deliberately NOT the "did not render" wording below, and deliberately WITHOUT the
+              # ci/*-values.yaml remedy: a stall is not a chart that needs values, and offering that
+              # remedy would send the reader to fix something that is not broken. The two outcomes have
+              # to fail differently or the message makes the rarer one invisible.
+              echo "::error::${name}: rendering did not finish within ${RENDER_TIMEOUT_S}s and was killed, so its images could NOT be checked. That is a stall, not a chart that needs values. Re-run once; if it repeats, time helm template on this chart locally."
+              skipped+=("${name}")
+            elif [ "$rc" -ne 0 ]; then
               echo "::error::${name} did not render, so its images could NOT be checked. A release gate that cannot inspect a chart has not verified it. $(head -c 300 "$work/$name.err")"
               # Say how to fix it, not only that it is broken: the usual cause is a chart whose defaults
               # are not a valid configuration, and the fix is a file the chart can carry itself.
