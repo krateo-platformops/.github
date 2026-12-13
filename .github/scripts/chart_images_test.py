@@ -35,7 +35,7 @@ ARMS_RUN = 0
 # The number of arms this suite runs. A suite that silently stops running an arm looks exactly like a suite that
 # passed, so the count is declared here and compared with the number actually executed (arms_guard, at the end).
 # Adding or removing an arm means changing this number in the same commit, on purpose. Idea: oasgen-provider.
-EXPECTED_ARMS = 38
+EXPECTED_ARMS = 40
 
 
 def arms_guard(ran):
@@ -69,12 +69,16 @@ script = os.path.join(tmp, "step.sh")
 open(script, "w").write(run[0])
 
 
-def gate(name):
-    """Run the workflow's step over one fixture; return (exit code, output)."""
-    root = os.path.join(tmp, "root-" + name)
+def gate(name, slot="", **extra):
+    """Run the workflow's step over one fixture; return (exit code, output). `extra` overrides step env.
+
+    `slot` suffixes the throwaway chart_root, so the same fixture can be run twice in one suite (a
+    control/subject pair over one chart) without copytree colliding on a directory that already exists.
+    """
+    root = os.path.join(tmp, "root-" + name + slot)
     shutil.copytree(os.path.join(FIX, name), os.path.join(root, name))
     env = dict(os.environ, CHART_VERSION_IN="1.2.3", APP_VERSION_IN="4.5.6", VENDORED_DEPENDENCIES="false", CHART_ROOT=root,
-               GH_TOKEN="unused", GITHUB_REPOSITORY="example/example", GITHUB_REF="refs/heads/test")
+               GH_TOKEN="unused", GITHUB_REPOSITORY="example/example", GITHUB_REF="refs/heads/test", **extra)
     p = subprocess.run(["bash", script], env=env, capture_output=True, text=True)
     return p.returncode, p.stdout + p.stderr
 
@@ -110,6 +114,18 @@ def has(out, *needles):
     return all(n in out for n in needles)
 
 
+def chart_msgs(out):
+    """The annotations that are ABOUT A CHART: drop the one job-level line about the runner's tooling.
+
+    `::warning::timeout is not on PATH` is emitted once per run, before any chart is looked at, and says only
+    that the render bound is not in force on this machine. It is not a statement about any chart, so an arm
+    asserting that a healthy chart produced no annotation must be neither satisfied nor broken by it. Without
+    this the two "no error, notice or warning" arms below pass or fail according to whether coreutils is
+    complete on the machine, which is not what they are measuring.
+    """
+    return "\n".join(l for l in out.splitlines() if not l.startswith("::warning::timeout is not on PATH"))
+
+
 rc, out = gate("required-refuses")
 rc_app, out_app = rc, out  # kept: the library arms below compare against this very run
 expect("required-refuses: gate fails", rc != 0, out)
@@ -125,7 +141,7 @@ n = objects("required-with-ci")
 expect("required-with-ci: gate passes", rc == 0, out)
 expect("required-with-ci: used the ci values file", "rendering with 1 ci values file(s)" in out, out)
 expect("required-with-ci: no error, notice or warning",
-       not any(m in out for m in ("::error::", "::notice::", "::warning::")), out)
+       not any(m in chart_msgs(out) for m in ("::error::", "::notice::", "::warning::")), out)
 expect("required-with-ci: renders at least one object (helm + yq)", n is not None and n >= 1, f"objects={n}\n{out}")
 
 rc, out = gate("zero-documents")
@@ -143,7 +159,7 @@ n = objects("one-object")
 expect("one-object: gate passes", rc == 0, out)
 expect("one-object: control, helm renders exactly one object", n == 1, f"objects={n}")
 expect("one-object: no warning, error or notice (boundary is zero, not one)",
-       not any(m in out for m in ("::error::", "::notice::", "::warning::")), out)
+       not any(m in chart_msgs(out) for m in ("::error::", "::notice::", "::warning::")), out)
 
 # Library charts: the mutation pair. required-refuses (application, cannot render) is refused above; the same
 # chart plus `type: library` is skipped, visibly. A suite with only the second arm would pass a gate that skips
@@ -307,6 +323,33 @@ expect("api-versions: a prose mention is rejected by shape and the real guard is
 expect("api-versions: the reject is a notice, and the non-literal warning does not absorb it",
        "::notice::caps-prose: 1 match(es) of .Capabilities.APIVersions.Has were followed by text that is not"
        in out and "have no literal argument after them" not in out, out)
+
+# --- the render is BOUNDED -------------------------------------------------------------------------------
+# An unbounded `helm template` consumed the job's whole timeout-minutes and the probe budget ahead of it, then
+# died with a generic job timeout and no diagnostic (measured 2026-12-13 on krateo-platformops/frontend: one
+# head sha, 4s in one run and a 40-minute stall in the next). These two arms are the control/subject pair for
+# the bound: the SAME healthy fixture must pass with the real budget and be killed with a tiny one, so a pass
+# here cannot come from the fixture being broken.
+rc_ok, out_ok = gate("one-object", slot="-bound-control")
+expect("render bound: control, a healthy chart passes with the real budget and reports no stall",
+       rc_ok == 0 and "rendering did not finish within" not in out_ok, f"rc={rc_ok}\n{out_ok}")
+# `timeout` is coreutils: present on ubuntu-latest, absent on a stock macOS. Rather than skip an arm there --
+# a skipped arm makes the suite unreadable, which is what arms_guard exists to prevent -- assert the branch
+# this machine actually takes. Both branches are real promises of the workflow, so either way something is
+# proved: on CI the kill, locally the documented degrade-and-say-so.
+rc_to, out_to = gate("one-object", slot="-bound-subject", CHART_IMAGES_RENDER_TIMEOUT_S="0.001")
+if shutil.which("timeout"):
+    # The stall message must NOT reuse the "did not render" wording, and must NOT offer the ci/*-values.yaml
+    # remedy: a stall is not a chart that needs values, and that advice would send the reader to fix a chart
+    # that is fine. Setup and subject have to fail differently or the rarer outcome becomes invisible.
+    expect("render bound: a render over budget is killed, named as a stall, and not confused with a bad chart",
+           rc_to != 0 and "rendering did not finish within 0.001s and was killed" in out_to
+           and "one-object did not render" not in out_to and "ci/*-values.yaml" not in out_to,
+           f"rc={rc_to}\n{out_to}")
+else:
+    expect("render bound: without `timeout` the run degrades to UNBOUNDED and says so (not a red chart)",
+           "::warning::timeout is not on PATH" in out_to and "UNBOUNDED" in out_to
+           and "one-object did not render" not in out_to, f"rc={rc_to}\n{out_to}")
 
 shutil.rmtree(tmp)
 arms_guard(ARMS_RUN)
