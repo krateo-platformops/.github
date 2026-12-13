@@ -548,19 +548,59 @@ jobs:
             pipe_re='("[^"]+"|'"'"'[^'"'"']+'"'"'|`[^`]+`)[[:space:]]*\|[[:space:]]*'"${cap_re}"
             cap_lits="$( { { grep -aoE "${lit_re}" "$flat" || true; } | sed -E 's/^.*\.Has[[:space:](]*//; s/^.//; s/.$//'
                            { grep -aoE "${pipe_re}" "$flat" || true; } | sed -E 's/[[:space:]]*\|.*$//; s/^.//; s/.$//'; } )"
+            # A capture is a capability NAME only if it has the shape of one. Without this test, PROSE
+            # defeats the scan. A comment that writes `.Capabilities.APIVersions.Has` inside markdown
+            # backticks ends with the CLOSING backtick, and lit_re's backtick alternative reads that as the
+            # OPENING delimiter of a Go raw string: the capture then runs from there to the next backtick
+            # ANYWHERE in the flattened text, across file boundaries, because newlines are already spaces.
+            #
+            # Measured on frontend's builder-gate at 1.8.203 (release-oci 3.10.2, chart-images ca8a1d6b): two
+            # such spans were captured, from a `#` comment in ci/render-values.yaml and from a {{/* */}}
+            # comment in templates/gate.yaml, and the second ran on into values.schema.json. `--api-versions`
+            # is a pflag CSV list, so a comma in a span is silently split and ACCEPTED while a double quote is
+            # a parse error -- which is why that chart failed on the Linux runner and passed on a laptop,
+            # where `find` concatenated the files in an order that kept the quotes out of the span. helm
+            # refused the flag, the chart "did not render", and the gate went red having checked nothing.
+            #
+            # The backtick alternative STAYS: a Go raw string is a legal way to write the argument, and the
+            # caps-guarded fixture covers that spelling. Nor is restricting the scan to templates/ a fix (one
+            # of the two spans is in templates/), nor stripping comments (a {{/* */}} body spanning lines is
+            # easy to strip ALMOST right, and every near-miss fails toward under-declaring, which is the
+            # silent bug this whole block exists to prevent).
+            #
+            # helm accepts `v1`, `group/version` and `group/version/Kind`. None of those carries whitespace, a
+            # comma or a quote, so no legitimate name is ever filtered out and this cannot under-declare.
+            cap_shape='^[A-Za-z0-9][A-Za-z0-9.-]*(/[A-Za-z0-9][A-Za-z0-9.-]*){0,2}$'
+            cap_keptf="$work/$name.capkept"; : > "$cap_keptf"; cap_rejected=0
+            while IFS= read -r cap; do
+              [ -n "$cap" ] || continue
+              if [ "${#cap}" -le 253 ] && printf '%s' "$cap" | grep -qE "$cap_shape"; then
+                printf '%s\n' "$cap" >> "$cap_keptf"
+              else
+                cap_rejected=$(( cap_rejected + 1 ))
+              fi
+            done < <(printf '%s\n' "$cap_lits" | sort -u)
+            cap_lits="$(cat "$cap_keptf")"
             apiargs=(); apinames=""
             while IFS= read -r cap; do
               [ -n "$cap" ] || continue
               apiargs+=(--api-versions "$cap"); apinames="${apinames:+${apinames}, }${cap}"
             done < <(printf '%s\n' "$cap_lits" | sort -u)
             # The accounting that makes this self-checking: every occurrence of the call is either a name read
-            # as a literal or counted here, so a spelling nobody anticipated (the piped form, `"x" | ...Has`,
-            # was one) shows up as an unaccounted occurrence and is announced, instead of being a guard whose
-            # block never rendered with nothing printed. Widening the regex would close one spelling and leave
-            # the class open; this closes the class.
-            cap_nonlit=$(( cap_calls - $(printf '%s\n' "$cap_lits" | grep -c . || true) ))
+            # as a literal, a span rejected by the shape test, or counted here, so a spelling nobody
+            # anticipated (the piped form, `"x" | ...Has`, was one) shows up as an unaccounted occurrence and
+            # is announced, instead of being a guard whose block never rendered with nothing printed. Widening
+            # the regex would close one spelling and leave the class open; this closes the class. Rejects are
+            # subtracted so this count stays what it says it is -- USES with a non-literal argument -- rather
+            # than absorbing every documented mention of the call.
+            cap_nonlit=$(( cap_calls - $(printf '%s\n' "$cap_lits" | grep -c . || true) - cap_rejected ))
             if [ "${#apiargs[@]}" -gt 0 ]; then
               echo "${name}: declaring $(( ${#apiargs[@]} / 2 )) API version(s) its templates ask about: ${apinames}"
+            fi
+            # Ignoring prose is CORRECT, so a reject is a notice, not a warning -- but its count stays
+            # visible, because an invisible reject is an unaccounted occurrence.
+            if [ "$cap_rejected" -gt 0 ]; then
+              echo "::notice::${name}: ${cap_rejected} match(es) of .Capabilities.APIVersions.Has were followed by text that is not an API version name (prose mentioning the call, most likely: a markdown backtick around it reads as a Go raw string), so they were ignored. No guard is affected."
             fi
             if [ "$cap_nonlit" -gt 0 ]; then
               echo "::warning::${name}: ${cap_nonlit} use(s) of .Capabilities.APIVersions.Has have no literal argument after them (a computed name, a variable, or a piped one), which cannot be read without rendering, so what they guard may not have been rendered and its images not checked. Pass a literal, or give the chart a ci/*-values.yaml that does not depend on the capability."
