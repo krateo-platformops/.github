@@ -131,6 +131,20 @@ jobs:
         run: |
           set -uo pipefail
           export LC_ALL=C
+          # THE AUDIT BEING BLINDED IS NOT THIS JOB'S FINDING. The audit uploads a map only when its
+          # MEASUREMENT completed (exit 0 or 1); on exit 2 there is no map, `download-artifact` above
+          # reports "Artifact not found for name: visibility-map", and this step would then exit 2
+          # with a code whose own legend reads "NO BASELINE or broken". A reader following that goes
+          # to the state branch looking for a baseline that is present and fine, while the actual
+          # cause sits in another job -- measured on run 49147327385, where the audit exited 2 because
+          # `GET /orgs/<org>/packages` refused its App installation token with HTTP 400 for all three
+          # orgs, and this job then added a second red with a message pointing nowhere near it.
+          # Setup and subject have to fail differently or the rarer cause becomes invisible behind the
+          # commoner one's advice.
+          if [ ! -f visibility-map.json ]; then
+            echo "::error::no visibility map was produced, so NO change comparison was made. This is not a missing baseline and not a finding about any package: the audit job reported a measurement failure and uploaded nothing. Read the audit job's own 'Measurement failures (exit 2)' section -- it names the endpoint that refused and the status it returned -- and fix that first. This job cannot tell you anything until the audit can measure."
+            exit 2
+          fi
           python3 -I .github/scripts/visibility_audit.py changes \
             --baseline /tmp/state/baseline.json --current visibility-map.json
           rc=$?
