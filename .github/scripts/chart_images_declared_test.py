@@ -169,7 +169,14 @@ def gate(charts, exists=(), step=None, app_version="4.5.6", curl_rules="", curl_
                OK_AFTER=str(ok_after), INSPECT_ERR=inspect_err, CURL_HEAD=curl_head, CURL_HEAD_OK_AFTER=str(head_ok_after), CURL_LOG=clog, CURL_RULES=curl_rules, CURL_DEFAULT=curl_default, GITHUB_OUTPUT=gout, GITHUB_STEP_SUMMARY=gsum)
     p = subprocess.run(["bash", script], env=env, capture_output=True, text=True)
     out = (p.stdout + p.stderr).replace(root, "<root>")
-    LAST.update(curl=open(clog).read().splitlines(), outputs=dict(l.split("=", 1) for l in open(gout).read().split()),
+    # GITHUB_OUTPUT is parsed by LINE, not by whitespace. `key=value` permits spaces in the value --
+    # `creates` carries `1 apps/Deployment` and the like -- and a whitespace split tears one output
+    # into several tokens, most of them without an `=`, so dict() raised "dictionary update sequence
+    # element #6 has length 1". That surfaced as the SUBJECT failing when it was this harness that
+    # broke, which is the failure mode worth avoiding here: the step under test had written a
+    # perfectly valid file.
+    LAST.update(curl=open(clog).read().splitlines(),
+                outputs=dict(l.split("=", 1) for l in open(gout).read().splitlines() if "=" in l),
                 summary=open(gsum).read())
     return p.returncode, out, open(log).read().split()
 
