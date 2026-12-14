@@ -47,7 +47,7 @@ ARMS_RUN = 0
 # The number of arms this suite runs. A suite that silently stops running an arm looks exactly like a suite that
 # passed, so the count is declared here and compared with the number actually executed (arms_guard, at the end).
 # Adding or removing an arm means changing this number in the same commit, on purpose. Idea: oasgen-provider.
-EXPECTED_ARMS = 46
+EXPECTED_ARMS = 49
 
 
 def arms_guard(ran):
@@ -490,6 +490,50 @@ expect("worlds: a chart's declared kubeVersion floor still governs the render wh
        and "did not render" not in out_fl
        and "incompatible with Kubernetes" not in out_fl,
        f"rc={rc_fl}\n{out_fl}")
+# --- the WAIT ANNOUNCES ITSELF -----------------------------------------------------------------------
+# The probe prints nothing until it reaches a verdict, so a legitimate wait for an image a sibling build
+# has not pushed yet was indistinguishable in the log from a hung step: three runs were reported as
+# 40-minute `helm template` stalls and were really this wait (builder-gate:1.8.206 and 1.8.207 were both
+# built hours after the runs that waited for them). The pair below is a control and a subject over the
+# SAME fixture, differing only in whether the image is present, so a pass cannot come from the fixture.
+shim_absent = os.path.join(tmp, "shim-absent")
+os.makedirs(shim_absent)
+# The mirror image of `shim`: `manifest inspect` FAILS, which is what a not-yet-pushed image looks like.
+open(os.path.join(shim_absent, "docker"), "w").write('#!/bin/bash\nexit 1\n')
+os.chmod(os.path.join(shim_absent, "docker"), 0o755)
+
+
+def gate_absent(name, slot, **extra):
+    """Run the step over a fixture with the image ABSENT and a budget small enough to finish in ms."""
+    root = os.path.join(tmp, "root-" + name + slot)
+    shutil.copytree(os.path.join(FIX, name), os.path.join(root, name))
+    env = dict(os.environ, CHART_VERSION_IN="1.2.3", APP_VERSION_IN="4.5.6", VENDORED_DEPENDENCIES="false",
+               CHART_ROOT=root, GH_TOKEN="unused", GITHUB_REPOSITORY="example/example",
+               GITHUB_REF="refs/heads/test", PATH=shim_absent + os.pathsep + os.environ["PATH"],
+               CHART_IMAGES_FULL_ATTEMPTS="4", CHART_IMAGES_FULL_NAP_S="0",
+               CHART_IMAGES_HEARTBEAT_EVERY="2", **extra)
+    p = subprocess.run(["bash", script], env=env, capture_output=True, text=True)
+    return p.returncode, p.stdout + p.stderr
+
+
+# `caps-none`, NOT `one-object`: one-object renders no image at all, so the gate printed
+# "checked 0 image reference(s)", never reached the probe, and both arms below passed over a run that
+# could not have produced a waiting line either way. CI caught that; the missing assertion was the
+# precondition, so each arm now pins "checked 1" -- the probe must have HAPPENED before its output
+# means anything.
+rc_present, out_present = gate_in(one("caps-none"))
+expect("wait output: control, a present image is probed, reaches the end, and prints NO waiting line",
+       "WAITING" not in out_present and "checked 1 image reference(s)" in out_present
+       and "OK: every chart-referenced image exists" in out_present and rc_present == 0,
+       f"rc={rc_present}\n{out_present}")
+rc_wait, out_wait = gate_absent("caps-none", "-waiting")
+expect("wait output: an absent image announces the wait, names the ref, and says it is not hung",
+       "checked 1 image reference(s)" in out_wait and "WAITING" in out_wait
+       and "registry.invalid/plain:1.0.0" in out_wait and "NOT hung" in out_wait
+       and "Waiting up to 4 attempt(s)" in out_wait, f"rc={rc_wait}\n{out_wait}")
+expect("wait output: the wait heartbeats while it waits, and still reaches a verdict (never silence)",
+       out_wait.count("WAITING") >= 2 and "attempt 2 of 4" in out_wait and rc_wait != 0,
+       f"rc={rc_wait}\n{out_wait}")
 
 shutil.rmtree(tmp)
 arms_guard(ARMS_RUN)
