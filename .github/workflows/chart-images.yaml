@@ -210,11 +210,37 @@ jobs:
           # `failed` counts ONLY images the registry positively reported absent. An image the probe could not
           # look at is a different outcome, counted apart, and is never folded into `failed`.
           throttled=0; unauthorized=0; unknown=0
-          FULL_ATTEMPTS=120   # x 30s ~= 60 min: the first reference's budget, unchanged
-          SHORT_ATTEMPTS=3    # x 10s: every reference after one has exhausted the full budget
+          # The probe budgets. Overridable ONLY so the suite can force the waiting branch and reach a
+          # verdict in milliseconds instead of an hour: a branch no test can run is a branch nothing
+          # checks, and this is the branch that read as a hung step for two days.
+          FULL_ATTEMPTS="${CHART_IMAGES_FULL_ATTEMPTS:-120}"      # x FULL_NAP_S ~= 60 min: the first reference's budget
+          FULL_NAP_S="${CHART_IMAGES_FULL_NAP_S:-30}"
+          SHORT_ATTEMPTS="${CHART_IMAGES_SHORT_ATTEMPTS:-3}"      # every reference after one has exhausted the full budget
+          SHORT_NAP_S="${CHART_IMAGES_SHORT_NAP_S:-10}"
+          HEARTBEAT_EVERY="${CHART_IMAGES_HEARTBEAT_EVERY:-10}"   # while waiting, say so every Nth attempt
           EARLY_ATTEMPTS=3    # a reference still failing after this many attempts is classified once, early
           DEADLINE_S=7200     # once the step has run this long, one attempt and no wait per reference
           exhausted=0         # becomes 1 the first time a reference uses its whole FULL_ATTEMPTS budget
+
+          # SAY WHAT THE WAIT IS. The probe prints NOTHING until it reaches a verdict, so a budget spent
+          # waiting for an image a sibling build has not pushed yet looked exactly like a hung step. That
+          # is not hypothetical: three runs reported as 40-minute `helm template` stalls were this wait,
+          # for images built hours later (builder-gate:1.8.206 at 2026-12-13T16:41Z, 1.8.207 at
+          # 2026-12-14T05:55Z), and two sessions spent two days diagnosing helm. Re-measured at the
+          # caller's exact head with the same helm this job installs, the render takes 0.03s. The WAIT
+          # was always correct; its SILENCE was the defect, and silence is what this fixes.
+          wait_tick() {   # wait_tick <img> <probe_n> <attempts> <nap>
+            if [ "$2" = 1 ] && [ "$3" -gt 1 ]; then
+              echo "  WAITING $1   not in the registry yet. Waiting up to $3 attempt(s) x $4s (~$(( $3 * $4 / 60 ))m) in case a build is still pushing it. This step is NOT hung."
+            elif [ "$HEARTBEAT_EVERY" -gt 0 ] && [ "$2" -gt 1 ] && [ $(( $2 % HEARTBEAT_EVERY )) -eq 0 ]; then
+              echo "  WAITING $1   attempt $2 of $3, ~$(( $2 * $4 / 60 ))m on this reference so far"
+            fi
+            # `if`, not `[ "$4" -gt 0 ] && sleep "$4"`: a top-level && list whose test is false returns 1,
+            # and under `set -euo pipefail` that kills the step the first time nap is 0 (the post-DEADLINE_S
+            # path). `return 0` for the same reason -- the last command here must not decide the status.
+            if [ "$4" -gt 0 ]; then sleep "$4"; fi
+            return 0
+          }
 
           # Budget for the render, the helm call that BLOCKS ON SOMETHING OUTSIDE THIS FILE. It was
           # unbounded, and the job's 150-minute ceiling is sized for the probe budget, not for this one:
@@ -792,7 +818,7 @@ jobs:
               # references cost ~60m + (N-1) x ~40s, not N hours. After DEADLINE_S of elapsed step time each
               # reference gets a single attempt and no wait, so a very large set still reaches its verdict
               # inside the job's timeout-minutes. (The comment above the job gives the arithmetic.)
-              if [ "$exhausted" = 1 ]; then attempts="$SHORT_ATTEMPTS"; nap=10; else attempts="$FULL_ATTEMPTS"; nap=30; fi
+              if [ "$exhausted" = 1 ]; then attempts="$SHORT_ATTEMPTS"; nap="$SHORT_NAP_S"; else attempts="$FULL_ATTEMPTS"; nap="$FULL_NAP_S"; fi
               if [ "$SECONDS" -ge "$DEADLINE_S" ]; then attempts=1; nap=0; fi
               # After EARLY_ATTEMPTS failures the registry is asked once (a HEAD, which costs no pull quota) and the
               # wait ends ONLY on a verdict waiting cannot change (see stop_waiting above): OK or THROTTLED. MISSING,
@@ -816,15 +842,15 @@ jobs:
                 if [ "$thr" = 1 ]; then
                   res="$(classify_ref "$img" noget)"
                   if stop_waiting "${res%% *}"; then early_stop=1; break; fi
-                  sleep "$nap"; continue
+                  wait_tick "$img" "$probe_n" "$attempts" "$nap"; continue
                 fi
                 if ierr="$(docker manifest inspect "$img" 2>&1 >/dev/null)"; then found=1; break; fi
-                if inspect_throttled "$ierr"; then thr=1; res=""; sleep "$nap"; continue; fi
+                if inspect_throttled "$ierr"; then thr=1; res=""; wait_tick "$img" "$probe_n" "$attempts" "$nap"; continue; fi
                 if [ "$probe_n" = "$EARLY_ATTEMPTS" ] && [ "$attempts" -gt "$EARLY_ATTEMPTS" ]; then
                   res="$(classify_ref "$img")"
                   if stop_waiting "${res%% *}"; then early_stop=1; break; fi
                 fi
-                sleep "$nap"
+                wait_tick "$img" "$probe_n" "$attempts" "$nap"
               done
               if [ "$found" = 0 ] && [ "$early_stop" = 0 ]; then
                 # The budget ran out. Ask the registry again, so the verdict comes from the final state (a throttle

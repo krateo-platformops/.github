@@ -652,7 +652,12 @@ rc_m, out_m, probes_m = gate(multi(A1), [], inspect_err=THR, curl_head="404", he
 check("throttle+HEAD404, negative control (MISSING stops the wait, the previous commit's behaviour): RED on attempt 2, which the arm above rejects",
       rc_m != 0 and att(probes_m, LAST["curl"]) == 2 and "  MISSING %s" % A1 in out_m, "%d\n%s" % (len(probes_m), out_m))
 # the inspect-only loop cannot see the image appear
-mut = mutate('if inspect_throttled "$ierr"; then thr=1; res=""; sleep "$nap"; continue; fi', ":")
+# Anchor updated with the line itself: the probe's sleeps now go through wait_tick, which says what the
+# wait IS. The mutation is unchanged in meaning -- neutralise the throttle-continue path -- and the arm
+# below still asserts the same property. The anchor is NOT loosened to a substring: a VOID that names a
+# missing anchor is how this suite refuses to report on code it could not set up, and that is worth more
+# than an anchor that keeps matching after the line it describes has moved.
+mut = mutate('if inspect_throttled "$ierr"; then thr=1; res=""; wait_tick "$img" "$probe_n" "$attempts" "$nap"; continue; fi', ":")
 rc, out, probes = gate(multi(A1), [], inspect_err=THR, curl_head="404", head_ok_after=2)
 rc_m, out_m, probes_m = gate(multi(A1), [], inspect_err=THR, curl_head="404", head_ok_after=2, step=mut)
 check("throttle, control (the loop keeps `docker manifest inspect` as its probe): the same image published early is reached only at attempt 120, "
