@@ -258,6 +258,168 @@ jobs:
             echo "::warning::timeout is not on PATH, so the chart render runs UNBOUNDED on this runner. A chart that stalls will consume the job's whole timeout-minutes instead of failing in minutes."
           fi
 
+          # ---- WORLDS: the cluster states a chart may have to be rendered against ----
+          #
+          # A chart can read platform-wide settings from a cluster object with `lookup` and refuse to
+          # render when it is absent -- deliberately, because those settings must not sit in a
+          # blueprint's values. Rendered offline `lookup` returns empty, so such a chart "did not
+          # render", and NO ci/*-values.yaml can fix that: the whole point is that they are not values.
+          # The chart answers by shipping the state it needs, extending Helm's own ci/ convention by
+          # one file name:
+          #
+          #   ci/crds/*.yaml            CRDs, applied first and waited for condition=Established
+          #   ci/<world>-objects.yaml   ONE cluster state (a "world"); a chart may ship several
+          #
+          # The separate crds/ directory is FORCED, not a preference: a CR applied in the same
+          # `kubectl apply` as its own CRD fails "no matches for kind", because establishment is
+          # asynchronous. Helm's own top-level crds/ directory exists for exactly this reason.
+          #
+          # Several worlds, because one object cannot express every configuration: switches that turn
+          # image-bearing components on and off can be MUTUALLY EXCLUSIVE (two exposure modes, say), so
+          # a chart's full image set is not reachable from any single object.
+          #
+          # EACH WORLD GETS ITS OWN CLUSTER, and that is correctness, not hygiene. If one world's
+          # objects are still present while the next renders, a guard in the chart can take a different
+          # branch, that world's own images never render, and they are therefore never probed -- the
+          # gate then reports a pass having never looked at them, which is the one failure this whole
+          # file exists to prevent. `kubectl delete -f <previous world>` is NOT equivalent: a partial
+          # delete contaminates silently, where a fresh cluster cannot partially fail.
+          #
+          # WHY kind AND NOT envtest. An envtest apiserver starts in about a second against kind's tens
+          # of seconds, and the cost is paid per world per chart, so it multiplies. It still loses here:
+          # `setup-envtest` only DOWNLOADS kube-apiserver and etcd -- starting them is the Go library's
+          # job -- so driving it from bash means hand-written etcd and apiserver bootstrap, certificates
+          # and ports included, inside a gate that every repo in three orgs executes and that cannot be
+          # exercised on the machine it is written on. kind is one command. The provider's CODE lives in
+          # kind_provision/world_up/world_down and nowhere else, but swapping it is NOT transparent and an
+          # earlier version of this comment was wrong to imply it: a world is "the provider's default
+          # cluster PLUS the chart's objects", never an empty API server. kind seeds a default
+          # StorageClass, CoreDNS and more; an envtest apiserver seeds almost nothing. A chart whose
+          # render reads any of that -- picking a default StorageClass, say (measured on
+          # krateo-selfservice-blueprint, which selects the LAST default class by name) -- renders
+          # DIFFERENTLY under a different provider. So the provider and the node image are pinned, and
+          # changing either is a change to what every world-bearing chart sees, not an implementation
+          # detail. Measured cost to weigh against that: ~50s per world on this runner, node-image pull
+          # included (test-chart-images: 21-35s before these arms, 136s with two clusters).
+          # (An earlier draft of this comment justified envtest by self-hosted runners having no
+          # container runtime. That was FALSE -- this job is `runs-on: ubuntu-latest`, which always has
+          # Docker -- and the reasoning above replaces it.)
+          #
+          # The node image pins Kubernetes to helm 3.19.0's OWN built-in KubeVersion. Under
+          # --dry-run=server helm may take the server's version in place of --kube-version, which is how
+          # this file renders each chart at its declared floor; pinning the two to the same value means
+          # a chart with NO declared floor cannot notice the difference, and narrows whatever exposure
+          # is left to charts that declare one.
+          KIND_VERSION="v0.33.0"
+          KIND_SHA256="aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d"
+          KIND_NODE_IMAGE="kindest/node:v1.34.0"
+          KIND_BIN=""   # set by kind_provision on first use; "" = not provisioned
+
+          # Lazily, on the FIRST chart that actually ships a world: a repo with no ci/*-objects.yaml
+          # anywhere must neither pay for this download nor be able to go red because of it.
+          # Hash-pinned, and an unverified binary is never run.
+          kind_provision() {
+            if [ -n "$KIND_BIN" ]; then return 0; fi
+            local d="$work/.kind" url got
+            # kind ships no kubectl and the objects have to be applied with one. Named here rather than
+            # left to fail inside world_up, where a missing tool would surface as "the cluster could not
+            # be prepared" and read as an infrastructure flake.
+            if ! command -v kubectl >/dev/null 2>&1; then
+              echo "::error::kubectl is not on PATH, so the cluster objects a chart ships could not be applied and charts that render against them were NOT checked. This is not a finding about any chart."
+              return 1
+            fi
+            mkdir -p "$d"
+            url="https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
+            if ! curl -fsSL --retry 3 --max-time 180 -o "$d/kind" "$url"; then
+              echo "::error::could not download kind ${KIND_VERSION}, so charts that render against cluster objects could NOT be checked. This is not a finding about any chart."
+              return 1
+            fi
+            got="$(sha256sum "$d/kind" | cut -d" " -f1)"
+            if [ "$got" != "$KIND_SHA256" ]; then
+              echo "::error::kind ${KIND_VERSION} sha256 mismatch: expected ${KIND_SHA256}, got ${got}. Refusing to run it."
+              return 1
+            fi
+            chmod +x "$d/kind"
+            KIND_BIN="$d/kind"
+            echo "kind ${KIND_VERSION} provisioned (sha256 verified); node image ${KIND_NODE_IMAGE}"
+            return 0
+          }
+
+          WORLD_N=0; WORLD_CLUSTER=""; WORLD_KUBECONFIG=""
+          world_down() {
+            if [ -n "$WORLD_CLUSTER" ] && [ -n "$KIND_BIN" ]; then
+              "$KIND_BIN" delete cluster --name "$WORLD_CLUSTER" >/dev/null 2>&1 || true
+            fi
+            WORLD_CLUSTER=""; WORLD_KUBECONFIG=""
+          }
+
+          # world_up <chart-name> <objects-file>: a fresh cluster carrying this world's objects, with
+          # WORLD_KUBECONFIG pointing at it. Everything it says goes to $work/world.err, which the
+          # caller quotes on failure -- a cluster that would not start must never be a silent skip.
+          world_up() {
+            local chart="$1" objs="$2" err="$work/world.err" c
+            local crds=()
+            kind_provision || return 1
+            WORLD_N=$((WORLD_N+1))
+            WORLD_CLUSTER="chart-images-$$-${WORLD_N}"
+            WORLD_KUBECONFIG="$work/kubeconfig.${WORLD_N}"
+            : > "$err"
+            if ! "$KIND_BIN" create cluster --name "$WORLD_CLUSTER" --image "$KIND_NODE_IMAGE" \
+                   --kubeconfig "$WORLD_KUBECONFIG" --wait 120s >>"$err" 2>&1; then
+              return 1
+            fi
+            for c in "$work/$chart"/ci/crds/*.yaml; do
+              if [ -f "$c" ]; then crds+=(-f "$c"); fi
+            done
+            if [ "${#crds[@]}" -gt 0 ]; then
+              if ! kubectl --kubeconfig "$WORLD_KUBECONFIG" apply "${crds[@]}" >>"$err" 2>&1; then return 1; fi
+              # `crd --all` rather than `wait -f`: a crds/ file may legitimately carry a Namespace or a
+              # ConfigMap beside the CRD, and `kubectl wait -f` on a non-CRD document fails for a reason
+              # that has nothing to do with establishment.
+              if ! kubectl --kubeconfig "$WORLD_KUBECONFIG" wait --for condition=Established \
+                     --timeout 60s crd --all >>"$err" 2>&1; then return 1; fi
+            fi
+            if ! kubectl --kubeconfig "$WORLD_KUBECONFIG" apply -f "$objs" >>"$err" 2>&1; then return 1; fi
+            return 0
+          }
+
+          # ONE copy of the bounded helm call, shared by the offline path and by every world, so that
+          # the two cannot drift apart. $1 output file, $2 kubeconfig ("" = offline). Reads the
+          # per-chart $name / $vals / $kvargs / $apiargs the chart loop below has set.
+          render_once() {
+            local out="$1" kcfg="${2:-}" rrc=0
+            if [ -n "$kcfg" ]; then
+              # --dry-run=server is what lets `lookup` reach the API server at all: without it helm
+              # never connects and lookup returns empty however good the kubeconfig is. MEASURED on helm
+              # v3.19.0, four arms with controls answering both ways, that --api-versions is STILL
+              # honoured under it. Had server mode replaced the widened API list with the cluster's own
+              # narrow one, every capability-guarded block would have stopped rendering and its images
+              # gone unchecked WITH NO WARNING -- the hole this file documents above, reopened from
+              # underneath by its own fix.
+              #
+              # MEASURED on v3.19.0 against a LIVE kind cluster, with a reachability control (a `lookup`
+              # that returns a real namespace uid) so that a passing arm could not mean "nothing
+              # connected": --dry-run=server changes EXACTLY ONE THING, which is that `lookup` connects.
+              #   - Capabilities are NOT discovered from the cluster. Server mode and client mode report
+              #     the identical API list, and --api-versions MERGES with helm's built-in list rather
+              #     than replacing it, identically in both modes.
+              #   - KubeVersion still comes from --kube-version (a chart declaring a floor of 1.40.0
+              #     renders against a v1.34.0 cluster; see the arm in chart_images_test.py).
+              #   - Rendered manifests are NOT resolved or validated against the server: a chart emitting
+              #     a cert-manager Certificate renders rc=0 on a cluster with no cert-manager CRD.
+              # So a chart does NOT need to ship CRDs for the kinds it RENDERS, only for the objects it
+              # LOOKS UP. Do not add that advice to the remedy notice: it would send a chart owner to
+              # write files that change nothing, which is the same defect as the values-only remedy this
+              # commit fixed. If helm is ever bumped, re-measure -- the pin is what makes this true.
+              KUBECONFIG="$kcfg" "${BOUND_RENDER[@]}" helm template verify "$work/$name" --dry-run=server \
+                "${kvargs[@]}" "${apiargs[@]}" "${vals[@]}" > "$out" 2> "$work/$name.err" || rrc=$?
+            else
+              KUBECONFIG=/dev/null "${BOUND_RENDER[@]}" helm template verify "$work/$name" \
+                "${kvargs[@]}" "${apiargs[@]}" "${vals[@]}" > "$out" 2> "$work/$name.err" || rrc=$?
+            fi
+            return "$rrc"
+          }
+
           # classify_ref REF: ONE registry API request (plus the anonymous token request Docker Hub and GHCR
           # need first), run only after `docker manifest inspect` has failed. Prints "<VERDICT> <detail>".
           # The manifest request is a HEAD: Docker documents that HEAD requests do not count toward the Docker Hub
@@ -674,6 +836,14 @@ jobs:
               echo "${name}: rendering with $(( ${#vals[@]} / 2 )) ci values file(s)"
             fi
 
+            # The worlds this chart ships, if any. A chart with none takes NONE of the cluster path:
+            # it renders offline exactly as before, no cluster is created, kind is never downloaded,
+            # and its helm command line is byte-identical. Every existing caller is unchanged.
+            worlds=()
+            for f in "$work/$name"/ci/*-objects.yaml; do
+              if [ -f "$f" ]; then worlds+=("$f"); fi
+            done
+
             decl_file="$work/$name.declared"; rm -f "$decl_file" # filled by the declared-images block below, read by the image loop
             rendered="$work/$name.rendered.yaml"
             # BOUND THE RENDER. An unbounded `helm template` consumed the job's whole timeout-minutes
@@ -690,25 +860,74 @@ jobs:
             # so the real exit code is unreadable there and a stall could not be told from a bad chart.
             # timeout exits 124 when its TERM hit the deadline, 137 when -k's KILL was needed after it.
             rc=0
-            # KUBECONFIG=/dev/null: the render is template-only and must never depend on ambient cluster
-            # config. A caller or a self-hosted runner can have a kubeconfig in the environment, and an
-            # endpoint that accepts TCP and never answers is one of the few things that could stall a render
-            # this way. Measured by a peer at the stalling commit: 10 renders with and without
-            # --api-versions, KUBECONFIG=/dev/null and no cluster, all rc=0 in 0.10-0.33s -- so this is not a
-            # known cure, it removes a variable. If a stall recurs with this pinned, cluster config is out.
-            KUBECONFIG=/dev/null "${BOUND_RENDER[@]}" helm template verify "$work/$name" "${kvargs[@]}" "${apiargs[@]}" "${vals[@]}" > "$rendered" 2> "$work/$name.err" || rc=$?
-            if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+            # KUBECONFIG=/dev/null on the offline path: the render is template-only and must never
+            # depend on AMBIENT cluster config. A caller or a self-hosted runner can have a kubeconfig in
+            # the environment, and an endpoint that accepts TCP and never answers is one of the few
+            # things that could stall a render this way. Measured by a peer at the stalling commit: 10
+            # renders with and without --api-versions, KUBECONFIG=/dev/null and no cluster, all rc=0 in
+            # 0.10-0.33s -- so this is not a known cure, it removes a variable. If a stall recurs with
+            # this pinned, cluster config is out. The worlds path does NOT drop that invariant, it
+            # narrows it: still never ambient config, only a kubeconfig this job has just written for a
+            # throwaway cluster it created and deletes.
+            world_setup_failed=0; world_label=""
+            if [ "${#worlds[@]}" -eq 0 ]; then
+              render_once "$rendered" "" || rc=$?
+            else
+              echo "${name}: ${#worlds[@]} world(s) from ci/*-objects.yaml, each rendered against its own throwaway cluster"
+              : > "$rendered"
+              for w in "${worlds[@]}"; do
+                wname="$(basename "$w")"; wname="${wname%-objects.yaml}"
+                if ! world_up "$name" "$w"; then
+                  world_down
+                  # A cluster that would not start is SETUP failing, and it must not borrow the wording
+                  # of a chart that would not render: the remedies have nothing in common, and sharing a
+                  # message would make the rarer outcome invisible behind advice that cannot help it.
+                  echo "::error::${name}: the throwaway cluster for world '${wname}' could not be prepared, so this chart's images were NOT checked. This is NOT a finding about the chart. $(tail -c 400 "$work/world.err" 2>/dev/null)"
+                  world_setup_failed=1; world_label="$wname"; break
+                fi
+                wrc=0
+                render_once "$work/$name.$wname.rendered.yaml" "$WORLD_KUBECONFIG" || wrc=$?
+                world_down
+                if [ "$wrc" -ne 0 ]; then rc="$wrc"; world_label="$wname"; break; fi
+                # Counted PER WORLD, because the whole-chart count further down cannot see it: one
+                # world's objects would hide another world that rendered nothing at all, and a world
+                # that rendered nothing has checked nothing while reading exactly like a pass.
+                wdocs=""
+                if wdocs="$(yq eval-all '[select(tag == "!!map" and has("kind"))] | length' "$work/$name.$wname.rendered.yaml" 2>/dev/null | tail -1)" \
+                   && [[ "$wdocs" =~ ^[0-9]+$ ]] && [ "$wdocs" -eq 0 ]; then
+                  echo "::warning::${name}: world '${wname}' rendered no objects, so no image of THAT configuration was checked. Either ci/${wname}-objects.yaml does not switch the chart on, or that configuration ships nothing."
+                fi
+                echo "${name}: world '${wname}' rendered ${wdocs:-?} object(s)"
+                # Concatenated, so the image list is deduplicated exactly ONCE, below, as it already
+                # was. N worlds therefore cost N renders but NOT N times the probe budget -- which
+                # matters, because the first reference's budget alone is ~60 minutes against a
+                # 150-minute job.
+                cat "$work/$name.$wname.rendered.yaml" >> "$rendered"
+              done
+            fi
+            if [ "$world_setup_failed" -eq 1 ]; then
+              # Already reported above, with the cluster's own stderr. Nothing here may add the
+              # chart-facing remedies: the chart is not what failed.
+              skipped+=("${name}")
+            elif [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
               # Deliberately NOT the "did not render" wording below, and deliberately WITHOUT the
               # ci/*-values.yaml remedy: a stall is not a chart that needs values, and offering that
               # remedy would send the reader to fix something that is not broken. The two outcomes have
               # to fail differently or the message makes the rarer one invisible.
-              echo "::error::${name}: rendering did not finish within ${RENDER_TIMEOUT_S}s and was killed, so its images could NOT be checked. That is a stall, not a chart that needs values. Re-run once; if it repeats, time helm template on this chart locally."
+              echo "::error::${name}${world_label:+ (world '${world_label}')}: rendering did not finish within ${RENDER_TIMEOUT_S}s and was killed, so its images could NOT be checked. That is a stall, not a chart that needs values. Re-run once; if it repeats, time helm template on this chart locally."
               skipped+=("${name}")
             elif [ "$rc" -ne 0 ]; then
-              echo "::error::${name} did not render, so its images could NOT be checked. A release gate that cannot inspect a chart has not verified it. $(head -c 300 "$work/$name.err")"
+              echo "::error::${name}${world_label:+ (world '${world_label}')} did not render, so its images could NOT be checked. A release gate that cannot inspect a chart has not verified it. $(head -c 300 "$work/$name.err")"
               # Say how to fix it, not only that it is broken: the usual cause is a chart whose defaults
               # are not a valid configuration, and the fix is a file the chart can carry itself.
-              echo "::notice::${name}: a chart that needs values to render can ship ${d}/ci/*-values.yaml (Helm's chart-testing convention); this gate passes each one to helm template. A .helmignore listing ci/ and .helmignore keeps those files out of the published package."
+              # TWO remedies, because they answer two different causes and only one of them used to be
+              # named. A chart whose DEFAULTS are not a valid configuration needs values. A chart that
+              # reads cluster objects with `lookup` and refuses when they are absent cannot be fixed by
+              # any values file at all -- the settings are deliberately not values -- and being told to
+              # write one sends its owner to repair something that is not broken. Measured on
+              # krateo-blueprints/krateo-selfservice-blueprint run 49257231617, where this gate answered
+              # exactly that failure with exactly the wrong remedy.
+              echo "::notice::${name}: a chart that needs values to render can ship ${d}/ci/*-values.yaml (Helm's chart-testing convention); this gate passes each one to helm template. A chart that reads CLUSTER OBJECTS with lookup and refuses to render without them needs ${d}/ci/crds/*.yaml plus one or more ${d}/ci/<world>-objects.yaml instead; this gate applies those to a throwaway cluster and renders each world against it. A .helmignore listing ci/ and .helmignore keeps those files out of the published package."
               skipped+=("${name}")
             else
               # A render that succeeds can still contain nothing: a chart whose objects all sit behind

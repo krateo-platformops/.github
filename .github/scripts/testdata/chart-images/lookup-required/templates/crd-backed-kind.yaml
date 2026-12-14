@@ -1,0 +1,27 @@
+{{/*
+  A TRIPWIRE, not a feature of this chart.
+
+  helm v3.19.0 does NOT map rendered kinds against the API server under --dry-run=server, so this
+  Certificate renders even though no cert-manager CRD exists on the throwaway cluster. A NEWER helm
+  DOES map them: measured by a peer on krateo-blueprints/krateo-selfservice-blueprint (job
+  151562765922), where the runner's unpinned helm failed the identical `helm template ... 
+  --dry-run=server` with `resource mapping not found ... no matches for kind "Certificate" in version
+  "cert-manager.io/v1"`.
+
+  The convention therefore DEPENDS on the gate's helm pin, and that dependence must be loud at bump
+  time rather than discovered by 123 callers. Rendering a CRD-backed kind here is what makes the arm
+  in chart_images_test.py able to see it.
+
+  It carries no `image:` key on purpose, so it cannot change what the image arms count.
+*/}}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: crd-backed-tripwire
+spec:
+  secretName: tripwire
+  dnsNames:
+    - tripwire.example.invalid
+  issuerRef:
+    name: nonexistent
+    kind: Issuer

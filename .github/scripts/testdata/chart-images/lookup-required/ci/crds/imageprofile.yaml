@@ -1,0 +1,28 @@
+# Applied BEFORE the objects and waited for condition=Established. A CR in the same `kubectl apply` as
+# its own CRD fails "no matches for kind", because establishment is asynchronous -- which is the whole
+# reason the convention puts CRDs in their own directory.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: imageprofiles.probe.invalid
+spec:
+  # .invalid is reserved by RFC 2606, so this group can never collide with a real API.
+  group: probe.invalid
+  scope: Cluster
+  names:
+    plural: imageprofiles
+    singular: imageprofile
+    kind: ImageProfile
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                tag:
+                  type: string

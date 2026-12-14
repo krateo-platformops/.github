@@ -1,0 +1,14 @@
+# World A: a profile pinning tag 1.0.0, plus the `extra` object that suppresses the isolation Pod.
+apiVersion: probe.invalid/v1
+kind: ImageProfile
+metadata:
+  name: default
+spec:
+  tag: "1.0.0"
+---
+apiVersion: probe.invalid/v1
+kind: ImageProfile
+metadata:
+  name: extra
+spec:
+  tag: "9.9.9"

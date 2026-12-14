@@ -1,0 +1,6 @@
+apiVersion: v2
+name: lookup-required
+description: reads its image tags from a cluster-scoped object and refuses to render without it
+type: application
+version: CHART_VERSION
+appVersion: APP_VERSION
