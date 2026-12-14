@@ -21,7 +21,7 @@ on:
         type: string
         default: ""
       codeql-advisory-languages:
-        description: "CodeQL languages whose findings are REPORTED BUT NOT BLOCKING, comma-separated (spaces and case ignored). A language that is analysed and not named here fails the check on a finding. Empty = every analysed language is blocking."
+        description: "CodeQL languages whose ANALYSIS may fail without reddening this check, comma-separated (spaces and case ignored). A language analysed and not named here fails the check if its analysis does not complete. Empty = every analysed language must analyse cleanly. NOTE: this does NOT control whether FINDINGS block -- nothing in this workflow fails on a finding, for any language (see the codeql job)."
         type: string
         default: "python"
 
@@ -313,11 +313,24 @@ jobs:
   # (`codeql-advisory-languages`). Neither is a branch on a repo, a language or a rollout date written
   # into this file, so a repo that is already clean can block on Python today by passing "", and the
   # org-wide flip is a change to this workflow's default rather than an edit to the job below.
-  # PYTHON IS ADVISORY BY DEFAULT TODAY (Diego 2026-12-08: "Advisory, then dated flip -- add python
-  # non-blocking, publish the day-one findings per repo, then announce the date it becomes blocking").
-  # An advisory leg still reports to code scanning; it just cannot redden a repo's checks. The day-one
-  # per-repo findings MUST be published before the flip, and the flip is a separate, announced change:
-  # set `default: ""` on the input above.
+  # WHAT THIS INPUT ACTUALLY GOVERNS, corrected before merge. An earlier revision of this comment and of
+  # the input's own description said a non-advisory language "fails the check on a finding", and that the
+  # org-wide flip was `default: ""`. BOTH WERE FALSE, and the input reaches 30 `@main` callers:
+  #
+  #   * `analyze` below carries `continue-on-error: true` (pre-existing: SARIF upload is unavailable on
+  #     private repos without GHAS), so that step can never fail the job -- for ANY language.
+  #   * `codeql-action/analyze` does not exit non-zero because alerts exist. Findings surface as code
+  #     scanning alerts; blocking on them is branch protection's job, not this workflow's exit status.
+  #
+  # So the job-level `continue-on-error` governs `checkout`, `init` and `autobuild` -- that is, WHETHER
+  # THE ANALYSIS RAN, not what it found. That is a real and useful promise: it keeps a language whose
+  # analysis cannot complete from reddening every caller, while still reddening one that should analyse
+  # cleanly. It is simply not the promise the text claimed.
+  #
+  # Python is advisory by default today (Diego 2026-12-08: "Advisory, then dated flip"). Setting
+  # `default: ""` makes a failing Python ANALYSIS blocking; it does not make Python findings blocking,
+  # and no edit to this input can. Making findings block means confronting the `continue-on-error` on
+  # `analyze` so that an upload failure can be told apart from a finding -- tracked separately, not here.
   # Before this, Python was never analysed and nothing said so: a Python-only repo showed
   # `codeql: skipping`, and a job skipped by its own `if:` reports success.
   codeql:
