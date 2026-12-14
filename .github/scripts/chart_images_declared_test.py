@@ -865,8 +865,19 @@ def ceiling(doc):
 _wfdoc = yaml.safe_load(open(WF))
 _nodoc = yaml.safe_load(open(WF))
 del _nodoc["jobs"]["chart-images"]["timeout-minutes"]
-check("timeout: the job sets an explicit, finite timeout-minutes below GitHub's 360 default (runs-on appears once: the grep control)",
-      ceiling(_wfdoc) and open(WF).read().count("runs-on:") == 1 and open(WF).read().count("timeout-minutes: 150") == 1, "")
+# Counted on the PARSED document, never as text. The two string counts this replaces
+# (`count("runs-on:") == 1`, `count("timeout-minutes: 150") == 1`) were satisfiable or breakable by
+# PROSE: a comment that merely quotes `runs-on: ubuntu-latest` while explaining why the job needs no
+# container runtime took this arm red, with a failure message that said nothing about comments.
+# The parsed form asserts strictly more -- one job, that job declares a runner, the ceiling is the
+# integer 150, and no step quietly sets its own -- and cannot be moved by anything written in a
+# comment. See the house rule: count the thing, not the string.
+check("timeout: one job, with a runner, an explicit finite timeout-minutes below GitHub's 360 default, 150 set on the job and on no step",
+      ceiling(_wfdoc)
+      and len(_wfdoc["jobs"]) == 1
+      and bool(_wfdoc["jobs"]["chart-images"].get("runs-on"))
+      and _wfdoc["jobs"]["chart-images"]["timeout-minutes"] == 150
+      and not any("timeout-minutes" in s_ for s_ in _wfdoc["jobs"]["chart-images"]["steps"]), "")
 check("timeout, negative control: the same check on the workflow with the key removed fails", not ceiling(_nodoc), "")
 _o = _wfdoc[True]["workflow_call"]["outputs"]
 check("outputs: missing_count and unverified_count (and the three classes) are declared and wired to the verify step",

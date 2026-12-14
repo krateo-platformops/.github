@@ -3,6 +3,14 @@
 
     python3 -I .github/scripts/chart_images_test.py [repo-root]     (needs helm, yq and bash on PATH)
 
+ONE arm is not hermetic and not local: "two worlds each render against their OWN cluster" downloads kind and
+creates two throwaway clusters, so it needs the network and a Linux container runtime, and it FAILS anywhere
+else (a stock macOS cannot execute kind-linux-amd64). It is not skipped there, deliberately: a skipped arm
+makes the suite unreadable, which is what arms_guard exists to prevent. The other three world arms -- the
+negative control, the untouched-offline-path control and the setup-fails-differently arm -- need neither.
+A stock macOS also has BSD sed, which the lifted step dies on early; `PATH=<dir with sed -> gsed>` runs the
+suite properly there, and without it roughly twenty arms fail for that one reason and nothing else.
+
 The step "Verify chart-referenced images exist" is lifted out of the workflow and executed, unmodified, once per
 fixture chart in .github/scripts/testdata/chart-images/ (chart_root = that one directory's parent copy, no
 registry or network: the fixtures reference no image, so the image loop never runs). Nothing is re-implemented
@@ -17,11 +25,15 @@ here, so the test cannot drift from the workflow.
   one-object         renders exactly one object: no warning (the boundary is zero, not one); the gate passes
   library-skipped    required-refuses plus one line, `type: library`: skipped with the reason in the output and
                      counted apart from verified charts; the gate passes. Beside required-refuses the gate still fails.
+  lookup-required    reads a cluster-scoped object with `lookup` and calls `fail` without it, so NO values file can
+                     make it render: it ships ci/crds/*.yaml plus TWO ci/<world>-objects.yaml. Stripped of those it
+                     must fail and be offered the objects remedy; with them, both worlds render on their own
+                     clusters and the UNION of their images is probed, with a planted per-world isolation control.
 
 These fixtures are the only coverage the notice and the warning have: a healthy repository never reaches the
 first. Each fixture directory says so.
 """
-import os, re, shutil, subprocess, sys, tarfile, tempfile
+import glob, os, re, shutil, subprocess, sys, tarfile, tempfile
 import yaml
 
 ROOT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else ".")
@@ -35,7 +47,7 @@ ARMS_RUN = 0
 # The number of arms this suite runs. A suite that silently stops running an arm looks exactly like a suite that
 # passed, so the count is declared here and compared with the number actually executed (arms_guard, at the end).
 # Adding or removing an arm means changing this number in the same commit, on purpose. Idea: oasgen-provider.
-EXPECTED_ARMS = 40
+EXPECTED_ARMS = 44
 
 
 def arms_guard(ran):
@@ -131,9 +143,14 @@ rc_app, out_app = rc, out  # kept: the library arms below compare against this v
 expect("required-refuses: gate fails", rc != 0, out)
 expect("required-refuses: ::error:: names the chart and the required message",
        has(out, "::error::required-refuses did not render", "x is required"), out)
-expect("required-refuses: remedy ::notice:: names ci/*-values.yaml and .helmignore",
+# BOTH remedies, not one. A chart that reads cluster objects with `lookup` cannot be fixed by any values
+# file, and until this arm required the second sentence the gate answered exactly that failure with
+# exactly the wrong advice (measured on krateo-selfservice-blueprint run 49257231617).
+expect("required-refuses: remedy ::notice:: names ci/*-values.yaml, ci/<world>-objects.yaml and .helmignore",
        has(out, "::notice::required-refuses: a chart that needs values to render can ship",
-           "ci/*-values.yaml", "A .helmignore listing ci/ and .helmignore keeps those files out of the published package."), out)
+           "ci/*-values.yaml",
+           "reads CLUSTER OBJECTS with lookup", "ci/crds/*.yaml", "ci/<world>-objects.yaml",
+           "A .helmignore listing ci/ and .helmignore keeps those files out of the published package."), out)
 expect("required-refuses: no zero-document warning on a chart that did not render", "was not inspected" not in out, out)
 
 rc, out = gate("required-with-ci")
@@ -213,10 +230,10 @@ open(os.path.join(shim, "docker"), "w").write('#!/bin/bash\n[ "$1 $2" = "manifes
 os.chmod(os.path.join(shim, "docker"), 0o755)
 
 
-def gate_in(root):
+def gate_in(root, shims=None):
     env = dict(os.environ, CHART_VERSION_IN="1.2.3", APP_VERSION_IN="4.5.6", VENDORED_DEPENDENCIES="false", CHART_ROOT=root,
                GH_TOKEN="unused", GITHUB_REPOSITORY="example/example", GITHUB_REF="refs/heads/test",
-               PATH=shim + os.pathsep + os.environ["PATH"])
+               PATH=(shims or shim) + os.pathsep + os.environ["PATH"])
     p = subprocess.run(["bash", script], env=env, capture_output=True, text=True)
     return p.returncode, p.stdout + p.stderr
 
@@ -350,6 +367,77 @@ else:
     expect("render bound: without `timeout` the run degrades to UNBOUNDED and says so (not a red chart)",
            "::warning::timeout is not on PATH" in out_to and "UNBOUNDED" in out_to
            and "one-object did not render" not in out_to, f"rc={rc_to}\n{out_to}")
+
+
+# --- charts that render against CLUSTER OBJECTS (ci/crds/*.yaml + ci/<world>-objects.yaml) ----------
+# A chart may read platform-wide settings from a cluster object with `lookup` and refuse to render when
+# it is absent. Offline that is indistinguishable from a broken chart, and no values file can fix it,
+# because the settings are deliberately not values. These arms plant the control the convention needs:
+# the SAME chart fails without its objects and passes with them.
+
+# NEGATIVE CONTROL FIRST, and it needs no container runtime at all. Strip the worlds and the chart must
+# fail, be named, carry its own refusal, be offered the OBJECTS remedy -- and claim no world.
+lr_bare = one("lookup-required")
+for _f in glob.glob(os.path.join(lr_bare, "lookup-required", "ci", "*-objects.yaml")):
+    os.remove(_f)
+rc_bare, out_bare = gate_in(lr_bare)
+expect("worlds, negative control: stripped of its objects files the chart does not render, is named, and is pointed at ci/<world>-objects.yaml",
+       rc_bare != 0
+       and "lookup-required did not render" in out_bare
+       and "ci/<world>-objects.yaml" in out_bare
+       and "ImageProfile" in out_bare
+       and "world(s) from ci/*-objects.yaml" not in out_bare,
+       f"rc={rc_bare}\n{out_bare}")
+
+# Every EXISTING caller must be untouched: a chart with no objects file may not create a cluster, may not
+# download kind, and may not even mention a world. An absence-only assertion is satisfied by a run that
+# died before printing anything, so this one also pins a positive marker of a completed probe.
+rc_off, out_off = gate_in(one("caps-none"))
+expect("worlds: a chart with no ci/*-objects.yaml takes none of the cluster path, and still reaches its verdict",
+       rc_off == 0
+       and "checked 1 image reference(s)" in out_off
+       and "OK: every chart-referenced image exists" in out_off
+       and "world(s) from ci/*-objects.yaml" not in out_off
+       and "throwaway" not in out_off
+       and "provisioned (sha256 verified)" not in out_off,
+       f"rc={rc_off}\n{out_off}")
+
+# SETUP MUST FAIL DIFFERENTLY FROM THE SUBJECT. With `curl` refusing, kind cannot be provisioned, so the
+# cluster path fails before the chart is ever rendered. The chart must be skipped with a message that
+# says it is not about the chart, and must NOT borrow the chart-facing wording or the values remedy --
+# share a message between setup and subject and the rarer outcome disappears behind advice that cannot
+# fix it. (This arm needs no container runtime either: the download is refused before any cluster.)
+nocurl = os.path.join(tmp, "shim-nocurl")
+os.makedirs(nocurl)
+shutil.copy(os.path.join(shim, "docker"), os.path.join(nocurl, "docker"))
+open(os.path.join(nocurl, "curl"), "w").write("#!/bin/bash\nexit 1\n")
+os.chmod(os.path.join(nocurl, "curl"), 0o755)
+rc_setup, out_setup = gate_in(one("lookup-required"), shims=nocurl)
+expect("worlds: a cluster that cannot be prepared is reported as SETUP failing, never as the chart not rendering",
+       rc_setup != 0
+       and ("could not download kind" in out_setup or "could not be prepared" in out_setup)
+       and "not a finding about" in out_setup.lower()
+       and "lookup-required did not render" not in out_setup
+       and "a chart that needs values to render" not in out_setup,
+       f"rc={rc_setup}\n{out_setup}")
+
+# THE WHOLE POINT, and the only arm that proves it: two worlds, each on its own cluster, and the union of
+# their images probed. Needs a container runtime, so it passes where one is present (CI) and fails on a
+# machine without one -- the same shape as the `timeout` arm above, which is deliberate: a SKIPPED arm
+# makes the suite unreadable, which is what arms_guard exists to prevent.
+rc_w, out_w = gate_in(one("lookup-required"))
+expect("worlds: two worlds each render against their OWN cluster, their images union, and the isolation control holds",
+       rc_w == 0
+       and "2 world(s) from ci/*-objects.yaml" in out_w
+       and "world 'world-a' rendered" in out_w and "world 'world-b' rendered" in out_w
+       # the tags prove each world's object CONTENT reached its own render, not merely that lookup returned
+       and "registry.invalid/looked-up:1.0.0" in out_w
+       and "registry.invalid/looked-up:2.0.0" in out_w
+       # PLANTED: world-b renders this only while world-a's `extra` object does not exist, and world-a
+       # renders first. Two worlds sharing a cluster lose this reference from the union.
+       and "registry.invalid/no-extra:1.0.0" in out_w
+       and "checked 3 image reference(s)" in out_w,
+       f"rc={rc_w}\n{out_w}")
 
 shutil.rmtree(tmp)
 arms_guard(ARMS_RUN)

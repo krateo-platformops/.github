@@ -1,0 +1,8 @@
+# World B: a DIFFERENT tag, and deliberately no `extra`, so this world renders the isolation Pod that
+# world A suppresses. Rendered second (the glob sorts), which is what makes it the contamination probe.
+apiVersion: probe.invalid/v1
+kind: ImageProfile
+metadata:
+  name: default
+spec:
+  tag: "2.0.0"

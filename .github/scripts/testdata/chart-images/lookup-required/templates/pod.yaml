@@ -1,0 +1,37 @@
+{{/*
+  The whole point of this fixture: the image tag comes from the CONTENT of a cluster object, so an arm
+  that sees the right tag has proved the object reached the render -- not merely that `lookup` returned
+  something non-nil. A stub, an empty map or a leftover from another world all give the wrong tag.
+*/}}
+{{- $p := lookup "probe.invalid/v1" "ImageProfile" "" "default" }}
+{{- if not $p }}
+{{- fail "the ImageProfile named \"default\" (probe.invalid/v1, cluster-scoped) is absent or empty. This chart has no defaults for it: no values file can supply it." }}
+{{- end }}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: from-profile
+spec:
+  containers:
+    - name: c
+      image: registry.invalid/looked-up:{{ $p.spec.tag }}
+{{/*
+  THE ISOLATION CONTROL. This object renders only when the ImageProfile named `extra` is ABSENT.
+  world-a ships `extra`, world-b does not, and the glob renders world-a FIRST. So if the two worlds
+  ever shared a cluster, world-a's `extra` would still be there while world-b rendered, this Pod would
+  not render in either world, and `registry.invalid/no-extra:1.0.0` would be missing from the union the
+  gate probes. The arm asserts that reference is present, which it can only be if world-b got a cluster
+  of its own.
+*/}}
+{{- $extra := lookup "probe.invalid/v1" "ImageProfile" "" "extra" }}
+{{- if not $extra }}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: only-when-extra-absent
+spec:
+  containers:
+    - name: c
+      image: registry.invalid/no-extra:1.0.0
+{{- end }}
