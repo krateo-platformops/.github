@@ -236,10 +236,23 @@ for label, (charts, exists, want_probes) in noop.items():
         print("wrote " + gf)
     gold = open(gf).read() if os.path.exists(gf) else "<missing golden>"
     now = "rc=%d\nprobes=%s\n%s" % (rc, " ".join(probes), out)
-    check("no-op %s: passes, probes exactly %r, and rc, probes and output are byte-identical to the pre-contract gate" % (label, want_probes),
-          rc == 0 and probes == want_probes and now == gold, "want:\n%s\ngot:\n%s" % (gold, now))
-    # The golden is the real output. Against the pre-contract goldens the only difference is the all-zero breakdown
-    # line every run now prints; what must NOT move for a chart that passed before is checked directly here.
+    # "the recorded golden", NOT "the pre-contract gate". These files began as a snapshot of the gate
+    # BEFORE the declared-images contract (that is what the WF_OVERRIDE recipe at the top produces),
+    # but they stopped being that at ca8a1d6, which added the all-zero breakdown line and regenerated
+    # them -- the line is in the goldens now. So this arm compares against a snapshot of THIS gate's
+    # own output, and a change that legitimately adds output regenerates it, in the same commit, the
+    # way ca8a1d6 did.
+    #
+    # The old wording cost real time: it reads as "a baseline that must never move", which makes a
+    # legitimate new line look like a regression and invites weakening the arm instead of refreshing
+    # the file. What stops a regeneration from hiding a real change is the SEMANTIC arm below plus a
+    # diff of the regenerated files, not the wording here.
+    check("no-op %s: passes, probes exactly %r, and rc, probes and output are byte-identical to the recorded golden" % (label, want_probes),
+          rc == 0 and probes == want_probes and now == gold,
+          "want:\n%s\ngot:\n%s\n(if this difference is an intended output change, regenerate with WRITE_GOLDEN=1 and diff the result)" % (gold, now))
+    # What must NOT move for a chart that passed before is checked directly here, independently of the
+    # golden: this arm survives any added log line, so it is the one that makes a golden regeneration
+    # safe rather than merely quiet.
     ok_lines = [l for l in out.splitlines() if l.startswith("  OK      ")]
     check("no-op %s: exit status 0 and per-image verdicts unchanged (one OK line per probed ref, no MISSING/THROTTLED/UNAUTHORIZED/UNKNOWN)" % label,
           rc == 0 and sorted(l.split()[1] for l in ok_lines) == sorted(want_probes)

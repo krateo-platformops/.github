@@ -1,6 +1,7 @@
 rc=0
 probes=ghcr.io/example/app:1.0.0
 resolved: CHART_VERSION=1.2.3  APP_VERSION=4.5.6
+plain: creates 1 kind(s)
   OK      ghcr.io/example/app:1.0.0
 checked 1 image reference(s) across 1 chart(s)
 0 image(s) not verified: 0 throttled, 0 unauthorized, 0 unknown; 0 missing
