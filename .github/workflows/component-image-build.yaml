@@ -47,9 +47,31 @@ jobs:
       matrix:
         include: ${{ fromJSON(inputs.modules) }}
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
+    # NO `permissions:` BLOCK, DELIBERATELY. The caller's grant governs, and that is the only shape
+    # that serves both of this workflow's modes.
+    #
+    # A called workflow may only RESTRICT its caller's grant, never expand it. A static
+    # `packages: write` here therefore forces EVERY caller to grant write, including the five
+    # `release-pullrequest.yaml` callers that pass `push: false` and push nothing -- and a fork pull
+    # request, whose token is read-only whatever the caller declares, could never run this workflow
+    # at all. krateo-agentiko/voice-ui granted the honest `packages: read` for its validate-only build
+    # and every pull request then failed with `startup_failure`, zero jobs and no annotation naming a
+    # cause, because the run is refused before any job exists (fixed caller-side in voice-ui#16).
+    #
+    # MEASURED on krateo-platformops/.github, not reasoned about (#205):
+    #   * run 49307073068 -- a callee with no `permissions:` block, called by a job granting
+    #     `contents: read, packages: read`, received exactly `Contents: read, Metadata: read,
+    #     Packages: read`. So omitting the block means the caller's grant passes through intact.
+    #   * run 49306941816 -- a callee job asking for `packages: write` behind `if: false`, under a
+    #     caller granting read, STARTUP_FAILED. A skipped job's permissions are still validated, so
+    #     splitting build and push into two jobs is NOT an alternative fix. That design is eliminated.
+    #
+    # What each mode needs from its caller, since this file no longer states it:
+    #   push: false  ->  contents: read, packages: read   (pulls base layers and cache)
+    #   push: true   ->  contents: read, packages: write  (writes the manifest list)
+    # All 17 caller files were checked before this changed: every one declares job-level permissions,
+    # so none of them silently changes behaviour here. A NEW caller that declares none would fall back
+    # to its repository's default permissions -- declare them.
     steps:
       - name: Checkout
         uses: actions/checkout@v5
