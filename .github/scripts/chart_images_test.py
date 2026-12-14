@@ -377,16 +377,24 @@ def gate_absent(name, slot, **extra):
     return p.returncode, p.stdout + p.stderr
 
 
-rc_present, out_present = gate_in(os.path.join(tmp, "root-one-object"))
-expect("wait output: control, a present image reaches the end and prints NO waiting line",
-       "WAITING" not in out_present and "OK: every chart-referenced image exists" in out_present
-       and rc_present == 0, f"rc={rc_present}\n{out_present}")
-rc_wait, out_wait = gate_absent("one-object", "-waiting")
+# `caps-none`, NOT `one-object`: one-object renders no image at all, so the gate printed
+# "checked 0 image reference(s)", never reached the probe, and both arms below passed over a run that
+# could not have produced a waiting line either way. CI caught that; the missing assertion was the
+# precondition, so each arm now pins "checked 1" -- the probe must have HAPPENED before its output
+# means anything.
+rc_present, out_present = gate_in(one("caps-none"))
+expect("wait output: control, a present image is probed, reaches the end, and prints NO waiting line",
+       "WAITING" not in out_present and "checked 1 image reference(s)" in out_present
+       and "OK: every chart-referenced image exists" in out_present and rc_present == 0,
+       f"rc={rc_present}\n{out_present}")
+rc_wait, out_wait = gate_absent("caps-none", "-waiting")
 expect("wait output: an absent image announces the wait, names the ref, and says it is not hung",
-       "WAITING" in out_wait and "registry.invalid" in out_wait and "NOT hung" in out_wait
+       "checked 1 image reference(s)" in out_wait and "WAITING" in out_wait
+       and "registry.invalid/plain:1.0.0" in out_wait and "NOT hung" in out_wait
        and "Waiting up to 4 attempt(s)" in out_wait, f"rc={rc_wait}\n{out_wait}")
 expect("wait output: the wait heartbeats while it waits, and still reaches a verdict (never silence)",
-       out_wait.count("WAITING") >= 2 and "attempt 2 of 4" in out_wait and rc_wait != 0, f"rc={rc_wait}\n{out_wait}")
+       out_wait.count("WAITING") >= 2 and "attempt 2 of 4" in out_wait and rc_wait != 0,
+       f"rc={rc_wait}\n{out_wait}")
 
 shutil.rmtree(tmp)
 arms_guard(ARMS_RUN)
