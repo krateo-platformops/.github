@@ -20,6 +20,10 @@ on:
         description: "Optional built image to scan/sign (e.g. ghcr.io/krateo-platformops/foo:tag). Empty = skip image scan."
         type: string
         default: ""
+      codeql-advisory-languages:
+        description: "CodeQL languages whose ANALYSIS may fail without reddening this check, comma-separated (spaces and case ignored). A language analysed and not named here fails the check if its analysis does not complete. Empty = every analysed language must analyse cleanly. NOTE: this does NOT control whether FINDINGS block -- nothing in this workflow fails on a finding, for any language (see the codeql job)."
+        type: string
+        default: "python"
 
 permissions:
   contents: read
@@ -34,17 +38,47 @@ jobs:
       go: ${{ steps.d.outputs.go }}
       gomods: ${{ steps.d.outputs.gomods }}
       node: ${{ steps.d.outputs.node }}
+      python: ${{ steps.d.outputs.python }}
+      codeql_langs: ${{ steps.d.outputs.codeql_langs }}
+      codeql_advisory: ${{ steps.d.outputs.codeql_advisory }}
       chart: ${{ steps.d.outputs.chart }}
     steps:
       - uses: actions/checkout@v4
       - id: d
         shell: bash
+        env:
+          # Through env, never interpolated into the script body: a `${{ }}` inside `run:` is pasted as
+          # source before bash sees it, so a caller's value would be executed rather than read.
+          CODEQL_ADVISORY_LANGUAGES: ${{ inputs.codeql-advisory-languages }}
         run: |
           mods=$(find . -maxdepth 3 -name go.mod -not -path "*/vendor/*" -not -path "*/.git/*" | xargs -r -n1 dirname | sed "s#^\./##" | sort -u | jq -R . | jq -sc .)
           [ -z "$mods" ] && mods="[]"
           [ "$mods" = "[]" ] && echo "go=false" >> "$GITHUB_OUTPUT" || echo "go=true" >> "$GITHUB_OUTPUT"
           echo "gomods=$mods" >> "$GITHUB_OUTPUT"
           echo "node=$([ -f package.json ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          # Python = a TRACKED *.py outside vendored/dependency trees. Captured into a variable (not
+          # `grep -q` on a pipe) so an early-exiting reader cannot SIGPIPE the producer under pipefail.
+          pyfiles=$(git ls-files '*.py' | grep -Ev '(^|/)(vendor|node_modules|third_party|site-packages|\.venv|venv)/' || true)
+          py=false; [ -n "$pyfiles" ] && py=true
+          echo "python=$py" >> "$GITHUB_OUTPUT"
+          # The CodeQL language matrix, built by jq so it is always a valid JSON array for any
+          # combination of the three flags ([] when none). It replaces a hand-assembled format()
+          # string with conditional commas, which does not scale past two languages.
+          gohas=false; [ "$mods" != "[]" ] && gohas=true
+          nodehas=false; [ -f package.json ] && nodehas=true
+          langs=$(jq -nc --arg go "$gohas" --arg node "$nodehas" --arg py "$py" \
+            '[ (if $go == "true" then "go" else empty end),
+               (if $node == "true" then "javascript-typescript" else empty end),
+               (if $py == "true" then "python" else empty end) ]')
+          echo "codeql_langs=$langs" >> "$GITHUB_OUTPUT"
+          # Which of those languages are ADVISORY. Normalised to a JSON ARRAY here, in shell, instead of
+          # being matched as a CSV in the job expression: `contains()` on a string is a SUBSTRING test, so
+          # "typescript" would match "javascript-typescript" and silently stop blocking on it. On an array
+          # it is an exact element test. Spaces trimmed and case folded so "Python, go" is not a typo trap;
+          # an empty input yields [], which blocks on every analysed language.
+          adv=$(jq -Rc 'split(",") | map(ascii_downcase | gsub("^[[:space:]]+|[[:space:]]+$"; ""))
+                        | map(select(length > 0))' <<<"$CODEQL_ADVISORY_LANGUAGES")
+          echo "codeql_advisory=$adv" >> "$GITHUB_OUTPUT"
           if [ -n "$(git ls-files 'Chart.yaml' '**/Chart.yaml')" ]; then
             echo "chart=true" >> "$GITHUB_OUTPUT"; else echo "chart=false" >> "$GITHUB_OUTPUT"; fi
 
@@ -274,18 +308,40 @@ jobs:
             exit "$rc"
           fi
 
-  # --- SAST via CodeQL (Go and/or JS/TS) ---
+  # --- SAST via CodeQL (Go, JS/TS and/or Python) ---
+  # Which languages are analysed is DETECTED; which of them are advisory is a CALLER INPUT
+  # (`codeql-advisory-languages`). Neither is a branch on a repo, a language or a rollout date written
+  # into this file, so a repo that is already clean can block on Python today by passing "", and the
+  # org-wide flip is a change to this workflow's default rather than an edit to the job below.
+  # WHAT THIS INPUT ACTUALLY GOVERNS, corrected before merge. An earlier revision of this comment and of
+  # the input's own description said a non-advisory language "fails the check on a finding", and that the
+  # org-wide flip was `default: ""`. BOTH WERE FALSE, and the input reaches 30 `@main` callers:
+  #
+  #   * `analyze` below carries `continue-on-error: true` (pre-existing: SARIF upload is unavailable on
+  #     private repos without GHAS), so that step can never fail the job -- for ANY language.
+  #   * `codeql-action/analyze` does not exit non-zero because alerts exist. Findings surface as code
+  #     scanning alerts; blocking on them is branch protection's job, not this workflow's exit status.
+  #
+  # So the job-level `continue-on-error` governs `checkout`, `init` and `autobuild` -- that is, WHETHER
+  # THE ANALYSIS RAN, not what it found. That is a real and useful promise: it keeps a language whose
+  # analysis cannot complete from reddening every caller, while still reddening one that should analyse
+  # cleanly. It is simply not the promise the text claimed.
+  #
+  # Python is advisory by default today (Diego 2026-12-08: "Advisory, then dated flip"). Setting
+  # `default: ""` makes a failing Python ANALYSIS blocking; it does not make Python findings blocking,
+  # and no edit to this input can. Making findings block means confronting the `continue-on-error` on
+  # `analyze` so that an upload failure can be told apart from a finding -- tracked separately, not here.
+  # Before this, Python was never analysed and nothing said so: a Python-only repo showed
+  # `codeql: skipping`, and a job skipped by its own `if:` reports success.
   codeql:
     needs: detect
-    if: needs.detect.outputs.go == 'true' || needs.detect.outputs.node == 'true'
+    if: needs.detect.outputs.codeql_langs != '[]'
     runs-on: ubuntu-latest
+    continue-on-error: ${{ contains(fromJSON(needs.detect.outputs.codeql_advisory), matrix.language) }}
     strategy:
       fail-fast: false
       matrix:
-        language: ${{ fromJSON( format('[{0}{1}{2}]',
-          needs.detect.outputs.go == 'true' && '"go"' || '',
-          (needs.detect.outputs.go == 'true' && needs.detect.outputs.node == 'true') && ',' || '',
-          needs.detect.outputs.node == 'true' && '"javascript-typescript"' || '' ) ) }}
+        language: ${{ fromJSON(needs.detect.outputs.codeql_langs) }}
     steps:
       - uses: actions/checkout@v4
       - uses: github/codeql-action/init@v3
