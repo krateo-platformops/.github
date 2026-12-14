@@ -33,7 +33,7 @@ here, so the test cannot drift from the workflow.
 These fixtures are the only coverage the notice and the warning have: a healthy repository never reaches the
 first. Each fixture directory says so.
 """
-import glob, os, re, shutil, subprocess, sys, tarfile, tempfile
+import glob, json, os, re, shutil, subprocess, sys, tarfile, tempfile
 import yaml
 
 ROOT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else ".")
@@ -47,7 +47,7 @@ ARMS_RUN = 0
 # The number of arms this suite runs. A suite that silently stops running an arm looks exactly like a suite that
 # passed, so the count is declared here and compared with the number actually executed (arms_guard, at the end).
 # Adding or removing an arm means changing this number in the same commit, on purpose. Idea: oasgen-provider.
-EXPECTED_ARMS = 49
+EXPECTED_ARMS = 52
 
 
 def arms_guard(ran):
@@ -230,10 +230,14 @@ open(os.path.join(shim, "docker"), "w").write('#!/bin/bash\n[ "$1 $2" = "manifes
 os.chmod(os.path.join(shim, "docker"), 0o755)
 
 
-def gate_in(root, shims=None):
+def gate_in(root, shims=None, outputs=None):
     env = dict(os.environ, CHART_VERSION_IN="1.2.3", APP_VERSION_IN="4.5.6", VENDORED_DEPENDENCIES="false", CHART_ROOT=root,
                GH_TOKEN="unused", GITHUB_REPOSITORY="example/example", GITHUB_REF="refs/heads/test",
                PATH=(shims or shim) + os.pathsep + os.environ["PATH"])
+    # The step only writes its outputs when GITHUB_OUTPUT is set, so an arm that needs the real
+    # emitted value -- not just the log line -- passes a file for it.
+    if outputs:
+        env["GITHUB_OUTPUT"] = outputs
     p = subprocess.run(["bash", script], env=env, capture_output=True, text=True)
     return p.returncode, p.stdout + p.stderr
 
@@ -534,6 +538,38 @@ expect("wait output: an absent image announces the wait, names the ref, and says
 expect("wait output: the wait heartbeats while it waits, and still reaches a verdict (never silence)",
        out_wait.count("WAITING") >= 2 and "attempt 2 of 4" in out_wait and rc_wait != 0,
        f"rc={rc_wait}\n{out_wait}")
+
+
+# --- krateo.io/creates: the census this gate hands to release-oci (PUBLISHING.md rule 20) ----------
+# Stamped by release-oci, but COMPUTED here, because the union rule 20 asks for is the render this
+# gate already performs -- a caller recomputing it would have to duplicate the throwaway-cluster path
+# to render a world-bearing chart at all.
+
+def creates_of(fixture):
+    """Run the gate and return the `creates` output it emitted, parsed."""
+    outfile = os.path.join(tmp, "ghout-" + fixture + str(ARMS_RUN))
+    open(outfile, "w").close()
+    rc, out = gate_in(one(fixture), outputs=outfile)
+    emitted = {}
+    for line in open(outfile, encoding="utf-8"):
+        if line.startswith("creates="):
+            emitted = json.loads(line.split("=", 1)[1].strip())
+    return rc, out, emitted
+
+rc_ch, out_ch, cr_ch = creates_of("creates-hooks")
+expect("creates: the grammar is `<count> <group>/<Kind>`, the core group is written core, and the sort is by key",
+       cr_ch.get("creates-hooks") == "1 apps/Deployment\n1 core/ConfigMap",
+       f"rc={rc_ch}\nemitted={cr_ch!r}\n{out_ch}")
+expect("creates: a helm.sh/hook document is excluded -- a hook is not what an install leaves behind",
+       "batch/Job" not in cr_ch.get("creates-hooks", "") and "Job" not in cr_ch.get("creates-hooks", ""),
+       f"emitted={cr_ch!r}\n{out_ch}")
+# ABSENT, NEVER ZERO. zero-documents renders nothing on its defaults, so rule 20 says write no key at
+# all. The control that makes this meaningful is the arm above: the same mechanism DOES emit for a
+# chart that renders, so an empty map here is a measured absence rather than a census that never ran.
+rc_zd, out_zd, cr_zd = creates_of("zero-documents")
+expect("creates: a chart that renders nothing contributes NO entry (absent, never zero)",
+       "zero-documents" not in cr_zd and isinstance(cr_zd, dict),
+       f"rc={rc_zd}\nemitted={cr_zd!r}\n{out_zd}")
 
 shutil.rmtree(tmp)
 arms_guard(ARMS_RUN)

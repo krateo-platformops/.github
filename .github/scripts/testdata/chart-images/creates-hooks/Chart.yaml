@@ -1,0 +1,6 @@
+apiVersion: v2
+name: creates-hooks
+description: two ordinary objects plus a helm hook, so the creates census can be seen excluding the hook
+type: application
+version: CHART_VERSION
+appVersion: APP_VERSION
