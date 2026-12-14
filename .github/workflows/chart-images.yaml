@@ -264,9 +264,17 @@ jobs:
           # `setup-envtest` only DOWNLOADS kube-apiserver and etcd -- starting them is the Go library's
           # job -- so driving it from bash means hand-written etcd and apiserver bootstrap, certificates
           # and ports included, inside a gate that every repo in three orgs executes and that cannot be
-          # exercised on the machine it is written on. kind is one command. The provider lives in
-          # kind_provision/world_up/world_down and nowhere else: swap it there once some repo really
-          # renders enough worlds to feel charts-with-worlds x worlds x ~40s.
+          # exercised on the machine it is written on. kind is one command. The provider's CODE lives in
+          # kind_provision/world_up/world_down and nowhere else, but swapping it is NOT transparent and an
+          # earlier version of this comment was wrong to imply it: a world is "the provider's default
+          # cluster PLUS the chart's objects", never an empty API server. kind seeds a default
+          # StorageClass, CoreDNS and more; an envtest apiserver seeds almost nothing. A chart whose
+          # render reads any of that -- picking a default StorageClass, say (measured on
+          # krateo-selfservice-blueprint, which selects the LAST default class by name) -- renders
+          # DIFFERENTLY under a different provider. So the provider and the node image are pinned, and
+          # changing either is a change to what every world-bearing chart sees, not an implementation
+          # detail. Measured cost to weigh against that: ~50s per world on this runner, node-image pull
+          # included (test-chart-images: 21-35s before these arms, 136s with two clusters).
           # (An earlier draft of this comment justified envtest by self-hosted runners having no
           # container runtime. That was FALSE -- this job is `runs-on: ubuntu-latest`, which always has
           # Docker -- and the reasoning above replaces it.)
@@ -362,6 +370,21 @@ jobs:
               # narrow one, every capability-guarded block would have stopped rendering and its images
               # gone unchecked WITH NO WARNING -- the hole this file documents above, reopened from
               # underneath by its own fix.
+              #
+              # MEASURED on v3.19.0 against a LIVE kind cluster, with a reachability control (a `lookup`
+              # that returns a real namespace uid) so that a passing arm could not mean "nothing
+              # connected": --dry-run=server changes EXACTLY ONE THING, which is that `lookup` connects.
+              #   - Capabilities are NOT discovered from the cluster. Server mode and client mode report
+              #     the identical API list, and --api-versions MERGES with helm's built-in list rather
+              #     than replacing it, identically in both modes.
+              #   - KubeVersion still comes from --kube-version (a chart declaring a floor of 1.40.0
+              #     renders against a v1.34.0 cluster; see the arm in chart_images_test.py).
+              #   - Rendered manifests are NOT resolved or validated against the server: a chart emitting
+              #     a cert-manager Certificate renders rc=0 on a cluster with no cert-manager CRD.
+              # So a chart does NOT need to ship CRDs for the kinds it RENDERS, only for the objects it
+              # LOOKS UP. Do not add that advice to the remedy notice: it would send a chart owner to
+              # write files that change nothing, which is the same defect as the values-only remedy this
+              # commit fixed. If helm is ever bumped, re-measure -- the pin is what makes this true.
               KUBECONFIG="$kcfg" "${BOUND_RENDER[@]}" helm template verify "$work/$name" --dry-run=server \
                 "${kvargs[@]}" "${apiargs[@]}" "${vals[@]}" > "$out" 2> "$work/$name.err" || rrc=$?
             else
