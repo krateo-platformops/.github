@@ -983,9 +983,15 @@ jobs:
                          + "/" + (.kind | tostring)) ]
                     | group_by(.) | map({k: .[0], n: length}) | sort_by(.k)
                     | map("\(.n) \(.k)") | join("\n")' 2>/dev/null || true)"
+              # NOTHING IS PRINTED HERE, deliberately. This gate's stdout is a tested interface: four
+              # golden files record it byte for byte, several arms assert on its text, and one asserts
+              # that the two grep-blind goldens are IDENTICAL -- an invariant a line naming the chart
+              # destroys. The census is consumed by release-oci through the job output, and it reaches
+              # a human in the artifact that matters, the stamped Chart.yaml of the published chart.
+              # A log line saying "creates 1 kind(s)" would not even say WHICH kind, so it would buy
+              # nothing and cost a baseline refresh plus the weakening of someone else's invariant.
               if [ -n "${creates:-}" ]; then
                 jq -cn --arg c "$name" --arg v "$creates" '{chart: $c, creates: $v}' >> "$work/creates.jsonl"
-                echo "${name}: creates $(printf '%s\n' "$creates" | wc -l | tr -d ' ') kind(s)"
               fi
               # BEGIN declared images (.github/scripts/chart_images_declared_test.py runs it as written)
               # krateo.io/images: the chart DECLARES the images it ships, one full ref per line, and the
