@@ -47,7 +47,7 @@ ARMS_RUN = 0
 # The number of arms this suite runs. A suite that silently stops running an arm looks exactly like a suite that
 # passed, so the count is declared here and compared with the number actually executed (arms_guard, at the end).
 # Adding or removing an arm means changing this number in the same commit, on purpose. Idea: oasgen-provider.
-EXPECTED_ARMS = 45
+EXPECTED_ARMS = 46
 
 
 def arms_guard(ran):
@@ -437,6 +437,29 @@ expect("worlds: two worlds each render against their OWN cluster, their images u
        # renders first. Two worlds sharing a cluster lose this reference from the union.
        and "registry.invalid/no-extra:1.0.0" in out_w
        and "checked 3 image reference(s)" in out_w,
+       f"rc={rc_w}\n{out_w}")
+
+# THE HELM TRIPWIRE, and note the polarity: unlike the floor arm below, this one does NOT assert a
+# promise the gate makes. It asserts a helm BEHAVIOUR the convention silently depends on.
+#
+# helm v3.19.0, which this gate pins, does not map rendered kinds against the API server under
+# --dry-run=server, so the fixture's cert-manager Certificate renders although no cert-manager CRD
+# exists on the throwaway cluster. Measured here on a live cluster with the CRDs asserted absent and a
+# `lookup` reachability control in place. A NEWER helm DOES map them: measured by a peer on
+# krateo-selfservice-blueprint job 151562765922, where the runner's unpinned helm failed the identical
+# `helm template ... --dry-run=server` with `no matches for kind "Certificate" in version
+# "cert-manager.io/v1"`. Same command, different version.
+#
+# So a routine helm bump would make every world-bearing chart fail on its CRD-backed kinds unless it
+# shipped their CRDs too. WHEN THIS ARM GOES RED THE REMEDY IS A DECISION, NOT A FIX TO THE ARM:
+# either hold the pin, or extend the convention to require CRDs for rendered kinds AND say so in the
+# gate's remedy notice, which today deliberately does not. Reading the object counts is how the arm
+# sees the Certificate at all, since the gate prints no rendered object.
+expect("tripwire: a CRD-backed kind renders with NO CRD on the cluster, so a helm bump goes red HERE and not in 123 callers",
+       "world 'world-a' rendered 2 object(s)" in out_w
+       and "world 'world-b' rendered 3 object(s)" in out_w
+       and "resource mapping not found" not in out_w
+       and "no matches for kind" not in out_w,
        f"rc={rc_w}\n{out_w}")
 
 # DOES THE DECLARED FLOOR STILL GOVERN ONCE A WORLD GIVES THE RENDER A REAL CLUSTER?

@@ -12,6 +12,12 @@ probe:
     world-b   default tag 2.0.0, and `extra` ABSENT    -> registry.invalid/looked-up:2.0.0
                                                        -> registry.invalid/no-extra:1.0.0
 
+Both worlds also render `templates/crd-backed-kind.yaml`, a cert-manager Certificate, so the object
+counts are 2 for world-a and 3 for world-b. It is a TRIPWIRE for the gate's helm pin, not a feature of
+this chart: v3.19.0 does not map rendered kinds against the API server under `--dry-run=server`, a
+newer helm does, and a bump would therefore break every world-bearing chart that renders a CRD-backed
+kind. It carries no `image:` key, so it cannot change what the image arms count.
+
 `no-extra` is a PLANTED CONTROL for per-world isolation: it renders only while `extra` does not exist,
 world-a creates `extra`, and world-a renders first. Two worlds sharing one cluster therefore lose that
 reference from the union, and the arm that asserts it fails. The tags do the same job for content: a
