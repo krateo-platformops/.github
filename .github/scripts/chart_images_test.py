@@ -47,7 +47,7 @@ ARMS_RUN = 0
 # The number of arms this suite runs. A suite that silently stops running an arm looks exactly like a suite that
 # passed, so the count is declared here and compared with the number actually executed (arms_guard, at the end).
 # Adding or removing an arm means changing this number in the same commit, on purpose. Idea: oasgen-provider.
-EXPECTED_ARMS = 44
+EXPECTED_ARMS = 45
 
 
 def arms_guard(ran):
@@ -438,6 +438,35 @@ expect("worlds: two worlds each render against their OWN cluster, their images u
        and "registry.invalid/no-extra:1.0.0" in out_w
        and "checked 3 image reference(s)" in out_w,
        f"rc={rc_w}\n{out_w}")
+
+# DOES THE DECLARED FLOOR STILL GOVERN ONCE A WORLD GIVES THE RENDER A REAL CLUSTER?
+# This gate promises every chart is rendered at its OWN declared kubeVersion floor, not at whatever the
+# runner's helm was compiled for. Under --dry-run=server a reachable cluster advertises its own version,
+# and if that takes precedence over --kube-version the promise lapses SILENTLY for any chart that ships a
+# world -- nothing fails, the chart simply stops being tested at the version it claims to support.
+#
+# The arm is deliberately decisive rather than observational: the fixture declares a floor ABOVE both
+# helm's built-in default and the pinned node image (>=1.40.0-0 against v1.34.0), so the two answers
+# cannot be confused. --kube-version winning renders the chart; the cluster winning makes helm refuse it
+# as incompatible, and the chart "did not render".
+#
+# It asserts the PROMISE, not the current behaviour. If this goes red the gate is wrong, not the arm, and
+# the remedy is to make the node image follow each chart's floor rather than to relax what is checked
+# here. No chart in the estate declares both a floor and a world today (checked), so until one does this
+# arm is the only thing standing between that promise and a quiet lapse.
+floor_root = one("lookup-required")
+open(os.path.join(floor_root, "lookup-required", "Chart.yaml"), "a").write('kubeVersion: ">=1.40.0-0"\n')
+# One world is enough here and costs one cluster instead of two; world-a is the one that renders.
+os.remove(os.path.join(floor_root, "lookup-required", "ci", "world-b-objects.yaml"))
+rc_fl, out_fl = gate_in(floor_root)
+expect("worlds: a chart's declared kubeVersion floor still governs the render when a world gives it a real cluster",
+       rc_fl == 0
+       and "rendering at its declared floor 1.40.0" in out_fl
+       and "1 world(s) from ci/*-objects.yaml" in out_fl
+       and "checked 1 image reference(s)" in out_fl
+       and "did not render" not in out_fl
+       and "incompatible with Kubernetes" not in out_fl,
+       f"rc={rc_fl}\n{out_fl}")
 
 shutil.rmtree(tmp)
 arms_guard(ARMS_RUN)
