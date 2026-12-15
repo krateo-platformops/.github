@@ -47,7 +47,7 @@ bad = []
 ARMS_RUN = 0
 
 # Declared count; a skipped arm looks exactly like a passed one (see chart_images_vendored_test.py).
-EXPECTED_ARMS = 159
+EXPECTED_ARMS = 164
 
 
 def arms_guard(ran):
@@ -89,13 +89,15 @@ write_exe("sleep", "#!/bin/bash\nexit 0\n")
 write_exe("gh", "#!/bin/bash\nexit 1\n")
 # `curl` stands in for the registry API. It records `<url> k=<1 if a credential/header config was passed on stdin> m=<HEAD|GET>` and
 # answers by rule: CURL_RULES is a space-separated list of `<url substring>=<mode>` (the last matching rule wins),
-# CURL_DEFAULT the mode otherwise. Manifest modes: 404 (MANIFEST_UNKNOWN body), 429, 401, 403, 500, 200, bodyrl (a 400
+# CURL_DEFAULT the mode otherwise. Manifest modes: 404 (MANIFEST_UNKNOWN body), 429, 401, 401wa, 403, 500, 200, bodyrl (a 400
+# 401wa is a 401 carrying WWW-Authenticate, as a token-gated PUBLIC registry answers; plain `401`
+# deliberately carries NO such header, which is the negative control for discovery.
 # whose body names the rate limit), fail (curl itself fails). Token modes: tok429, tok403, tokfail; any other mode
 # gets a token.
 write_exe("curl", r'''#!/bin/bash
-out=""; url=""; k=0; m=GET
+out=""; url=""; k=0; m=GET; hdrout=""
 while [ $# -gt 0 ]; do
-  case "$1" in -o) out="$2"; shift ;; -K) k=1; shift ;; -I) m=HEAD ;; -w|--max-time) shift ;; -*) ;; *) url="$1" ;; esac
+  case "$1" in -o) out="$2"; shift ;; -D) hdrout="$2"; shift ;; -K) k=1; shift ;; -I) m=HEAD ;; -w|--max-time) shift ;; -*) ;; *) url="$1" ;; esac
   shift
 done
 if [ "$k" = 1 ]; then cat > /dev/null; fi
@@ -122,10 +124,20 @@ case "$url" in
       429) code=429; body='{"errors":[{"code":"TOOMANYREQUESTS"}]}' ;;
       bodyrl) code=400; body='{"message":"You have reached your pull rate limit"}' ;;
       401|403|500|200) code="$mode" ;;
+      401wa) code=401; wa=1 ;;
+      401wahttp) code=401; wa=1; waplain=1 ;;
       fail) exit 6 ;;
       *) code=404; body='{"errors":[{"code":"MANIFEST_UNKNOWN"}]}' ;;
     esac ;;
 esac
+# The discovery header goes to -D, which is where real curl writes response headers. Only 401wa
+# emits it: a plain 401 answers with no WWW-Authenticate at all, so an arm using `401` proves the
+# probe still falls back to the anonymous request instead of inventing a realm.
+if [ -n "$hdrout" ] && [ -n "${wa:-}" ]; then
+  reg="${url#https://}"; reg="${reg%%/*}"; rp="${url#*/v2/}"; rp="${rp%%/manifests/*}"
+  sch=https; [ -n "${waplain:-}" ] && sch=http
+  printf 'HTTP/1.1 401 Unauthorized\r\nWww-Authenticate: Bearer realm="%s://%s/token",service="%s",scope="repository:%s:pull"\r\n\r\n' "$sch" "$reg" "$reg" "$rp" > "$hdrout"
+fi
 if [ "$m" = HEAD ]; then body=""; fi
 printf '%s' "$body" > "$out"
 printf '%s' "$code"
@@ -559,6 +571,42 @@ rc, out, probes = gate(multi(HUB), [], curl_rules="auth.docker.io=tok429")
 check("classify: Docker Hub throttling its own token endpoint is THROTTLED (the case this change exists for), not MISSING",
       rc != 0 and "THROTTLED" in out and "MISSING" not in out and LAST["outputs"]["missing_count"] == "0", out)
 
+# --- WWW-Authenticate discovery (.github#208) ------------------------------------------------------
+# Before this, the token step was a hardcoded case on docker.io and ghcr.io and every other registry was
+# probed with NO token, so a PUBLIC image on a token-gated registry answered 401 and was reported
+# unverified -- correct but useless. Measured on public.ecr.aws/nginx/nginx-unprivileged.
+ECR = "public.ecr.aws/nginx/nginx-unprivileged:1.25"
+MAN = "https://public.ecr.aws/v2/nginx/nginx-unprivileged/manifests/1.25 k=1 m=HEAD"
+TOK = ("https://public.ecr.aws/token?service=public.ecr.aws&scope=repository:nginx/nginx-unprivileged:pull"
+       " k=0 m=GET")
+rc, out, probes = gate(multi(ECR), [], curl_default="404", curl_head="401wa", head_ok_after=2)
+check("discovery: a token-gated public registry's 401 is retried against the realm it ADVERTISES, and the image then verifies",
+      rc == 0 and "  OK      %s" % ECR in out and LAST["curl"] == [MAN, TOK, MAN], str(LAST["curl"]))
+# The security property, asserted on its own because it is the one that must never regress: `realm` is a
+# URL chosen by the host being probed, so the token request must carry NO credential config (k=0). The
+# ghcr.io branch is the only place a credential goes, and its URL is a literal in the workflow.
+check("discovery: the realm request carries NO credential config, so a registry cannot name a host and be handed the job's token",
+      [c for c in LAST["curl"] if "/token" in c] == [TOK], str(LAST["curl"]))
+rc, out, probes = gate(multi(ECR), [], curl_default="404", curl_head="401wa")
+# [MAN, TOK, MAN] * 2 is ONE retry per classification, not a loop: the gate classifies a reference early
+# and again at the end, which the quay.io arm above records as its own `* 2`. Asserting the exact repeated
+# shape is what distinguishes "retried once, twice" from "retried twice in one pass".
+check("discovery: a 401 that persists WITH a token is a real refusal -- UNAUTHORIZED, one retry per classification, no loop",
+      rc != 0 and "UNAUTHORIZED" in out and "MISSING" not in out
+      and LAST["outputs"]["missing_count"] == "0"
+      and LAST["curl"] == [MAN, TOK, MAN] * 2, str(LAST["curl"]))
+# NEGATIVE CONTROL: plain `401` emits no WWW-Authenticate at all. The probe must fall back to the
+# anonymous answer, NOT invent a realm -- without this arm, a discovery that fired on every 401 would
+# look identical to one that fires only when a realm was advertised.
+rc, out, probes = gate(multi(ECR), [], curl_default="404", curl_head="401")
+check("discovery, negative control: a 401 with NO WWW-Authenticate makes no token request at all and stays UNAUTHORIZED",
+      rc != 0 and "UNAUTHORIZED" in out and not [c for c in LAST["curl"] if "/token" in c], str(LAST["curl"]))
+# The realm is attacker-controlled input, so the scheme guard is exercised rather than merely present.
+rc, out, probes = gate(multi(ECR), [], curl_default="404", curl_head="401wahttp")
+check("discovery: a realm that is not https is NOT followed, so a 401 cannot redirect the probe to a plaintext endpoint",
+      rc != 0 and not [c for c in LAST["curl"] if "/token" in c], str(LAST["curl"]))
+
+
 # HEAD, with a GET only for a status HEAD cannot classify
 rc, out, probes = gate(multi("quay.io/org/tool:2.0"), [], curl_default="500")
 check("HEAD: a 500 is a status HEAD cannot classify, so ONE GET follows it (per classification); the answer is UNKNOWN, not MISSING",
@@ -791,9 +839,18 @@ check("early: a throttled first reference does NOT use up the long budget, so th
 def head_invocation_ok(text):
     flat = text.replace("\\\n", " ")
     invs = re.findall(r"curl [^\n]*manifests/[^\n]*", flat)
-    return (len(invs) == 2                                    # the HEAD, and the one GET fallback
-            and re.search(r"curl (-\S+ )*-I ", invs[0]) is not None            # the classification request is a real HEAD
-            and "-X" not in invs[0] and "-I" not in invs[1]    # and the fallback is the plain GET
+    heads = [i for i in invs if re.search(r"curl (-\S+ )*-I ", i)]
+    gets = [i for i in invs if "-I" not in i]
+    # Stated as a PROPERTY of the set rather than by index, because the WWW-Authenticate retry
+    # (.github#208) made this three requests rather than two and an index-keyed assertion silently
+    # described the wrong one. The property is unchanged: every manifest request that is a HEAD says so
+    # with `-I`, exactly one is the plain GET fallback, and `-X HEAD` appears nowhere -- it sends a HEAD
+    # but still waits for a body that never comes, so every call would hang to --max-time and read as
+    # HTTP 000, classifying every unresolved image UNKNOWN.
+    return (len(invs) == 3            # the probe HEAD, its realm retry, and the one GET fallback
+            and len(heads) == 2
+            and len(gets) == 1
+            and all("-X" not in i for i in heads)
             and not re.search(r"(-X|--request)\s*HEAD", flat))
 
 
