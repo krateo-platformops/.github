@@ -509,12 +509,59 @@ jobs:
             esac
             cfg="header = \"Accept: ${accept}\""
             if [ -n "$tok" ]; then cfg="${cfg}"$'\n'"header = \"Authorization: Bearer ${tok}\""; fi
-            code="$(curl -sS -I -K - -o /dev/null -w '%{http_code}' --max-time 20 \
+            hdr="$(mktemp)"
+            code="$(curl -sS -I -K - -D "$hdr" -o /dev/null -w '%{http_code}' --max-time 20 \
               "https://${host}/v2/${repo}/manifests/${tag}" <<< "$cfg" 2>/dev/null)" || code=000
+
+            # WWW-AUTHENTICATE DISCOVERY. The case above pre-empts a token for the two registries whose
+            # endpoints we know, which saves a round trip. Every OTHER registry was probed with no token
+            # at all, so a PUBLIC image on a token-gated registry -- public.ecr.aws, quay.io,
+            # registry.k8s.io -- answered 401 and was reported unverified, correctly but uselessly
+            # (.github#208, measured on public.ecr.aws/nginx/nginx-unprivileged).
+            #
+            # The registry itself says where to authenticate. On a 401 it returns
+            # `WWW-Authenticate: Bearer realm="...",service="...",scope="..."`, which is the spec's own
+            # discovery mechanism, so this asks the advertised realm instead of carrying a list of
+            # registries. ONE retry, never a loop, and only when we held no token: a 401 WITH a token is
+            # a real refusal and must stay UNAUTHORIZED.
+            #
+            # THE REALM REQUEST CARRIES NO CREDENTIALS, deliberately. `realm` is a URL chosen by the
+            # host we are probing, so sending the job's token to it would hand GH_TOKEN to whatever a
+            # third-party registry nominated. The pre-emptive ghcr.io branch above is the only place a
+            # credential goes, and its URL is a literal in this file, not something a response supplied.
+            # The scope is taken from the header rather than rebuilt, because the registry states the
+            # scope it wants; the fallback is used only when the header omits it.
+            if [ "$code" = 401 ] && [ -z "$tok" ]; then
+              realm="$(sed -n 's/.*[Ww]ww-[Aa]uthenticate:.*realm="\([^"]*\)".*/\1/p' "$hdr" | head -n 1)"
+              case "$realm" in
+                https://*)
+                  wsvc="$(sed -n 's/.*[Ww]ww-[Aa]uthenticate:.*service="\([^"]*\)".*/\1/p' "$hdr" | head -n 1)"
+                  wscope="$(sed -n 's/.*[Ww]ww-[Aa]uthenticate:.*scope="\([^"]*\)".*/\1/p' "$hdr" | head -n 1)"
+                  [ -z "$wscope" ] && wscope="repository:${repo}:pull"
+                  q="scope=${wscope}"
+                  [ -n "$wsvc" ] && q="service=${wsvc}&${q}"
+                  code="$(curl -sS -o "$tokbody" -w '%{http_code}' --max-time 20 \
+                    "${realm}?${q}" 2>/dev/null)" || code=000
+                  if [ "$code" != 200 ]; then
+                    if [ "$code" = 429 ] || grep -qiE 'toomanyrequests|rate limit' "$tokbody" 2>/dev/null; then echo "THROTTLED token endpoint HTTP ${code}"
+                    elif [ "$code" = 401 ] || [ "$code" = 403 ]; then echo "UNAUTHORIZED token endpoint HTTP ${code}"
+                    else echo "UNKNOWN token endpoint HTTP ${code}"; fi
+                    rm -f "$body" "$tokbody" "$hdr"; return 0
+                  fi
+                  # `token` is the distribution spec's name, `access_token` the OAuth2 one; registries
+                  # differ, and a response carrying only the latter is not an absent token.
+                  tok="$(sed -n 's/.*"token" *: *"\([^"]*\)".*/\1/p' "$tokbody" | head -n 1)"
+                  [ -z "$tok" ] && tok="$(sed -n 's/.*"access_token" *: *"\([^"]*\)".*/\1/p' "$tokbody" | head -n 1)"
+                  if [ -z "$tok" ]; then echo "UNKNOWN token endpoint answered without a token"; rm -f "$body" "$tokbody" "$hdr"; return 0; fi
+                  cfg="header = \"Accept: ${accept}\""$'\n'"header = \"Authorization: Bearer ${tok}\""
+                  code="$(curl -sS -I -K - -o /dev/null -w '%{http_code}' --max-time 20 \
+                    "https://${host}/v2/${repo}/manifests/${tag}" <<< "$cfg" 2>/dev/null)" || code=000 ;;
+              esac
+            fi
             case "$code" in
               200|401|403|404|429|000) ;;   # a HEAD answers these by status alone
               *) # a status HEAD cannot classify: read the body once, to find MANIFEST_UNKNOWN or a rate-limit message
-                if [ -n "$noget" ]; then echo "UNKNOWN HTTP ${code}"; rm -f "$body" "$tokbody"; return 0; fi
+                if [ -n "$noget" ]; then echo "UNKNOWN HTTP ${code}"; rm -f "$body" "$tokbody" "$hdr"; return 0; fi
                 code="$(curl -sS -K - -o "$body" -w '%{http_code}' --max-time 20 \
                   "https://${host}/v2/${repo}/manifests/${tag}" <<< "$cfg" 2>/dev/null)" || code=000 ;;
             esac
@@ -529,7 +576,7 @@ jobs:
             else
               echo "UNKNOWN HTTP ${code}"
             fi
-            rm -f "$body" "$tokbody"
+            rm -f "$body" "$tokbody" "$hdr"
             return 0
           }
           # stop_waiting VERDICT: the ONE rule for ending the wait early. Short-circuit only on a verdict that
