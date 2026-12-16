@@ -180,6 +180,14 @@ else
   done
 fi
 
+# krateo.io/creates is stamped by release-oci's chart-creates step as a multi-line value. A package carrying it, against a
+# published version that does not, is "identical", and a changed template under it is still "changed".
+fixture creates '{ print } /^annotations:/ { print "  krateo.io/creates: |-"; print "    2 apps/Deployment"; print "    1 ConfigMap" }' Chart.yaml
+check "krateo.io/creates (multi-line): guard.sh strips it" 10 "$(package creates)" "$ns" "identical: "
+fixture creates_tpl '{ print } /^annotations:/ { print "  krateo.io/creates: |-"; print "    1 ConfigMap" }' Chart.yaml
+edit creates_tpl '{ print } /^data:/ { print "  extra: \"changed\"" }' templates/configmap.yaml
+check "krateo.io/creates stripped, and a template changed" 11 "$(package creates_tpl)" "$ns" "changed:           templates/configmap.yaml"
+
 # A chart with no annotations of its own: the stamp creates the map, and removing the stamp must
 # remove the map with it.
 ns_bare="${ns}-bare"

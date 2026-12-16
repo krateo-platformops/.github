@@ -1,0 +1,41 @@
+# NOT reusable: this repo's own CI for the chart-creates action (.github/actions/chart-creates), whose script prints what a
+# chart creates for the krateo.io/creates Chart.yaml annotation: a chart that renders, one that does not, and one over the
+# limit (plus hooks, nested keys, an empty render, default values and the usage exit). The action is then called through
+# `uses:` in locate mode, as release-oci.yaml calls values-schema-strip.
+name: test-chart-creates
+
+on:
+  pull_request:
+    paths:
+      - ".github/actions/chart-creates/**"
+      - ".github/workflows/test-chart-creates.yaml"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/actions/chart-creates/**"
+      - ".github/workflows/test-chart-creates.yaml"
+
+permissions:
+  contents: read
+
+jobs:
+  creates-action:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Helm setup
+        uses: azure/setup-helm@v5.0.0
+      - name: renders, does not render, over the limit
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -I .github/actions/chart-creates/chart_creates_test.py
+      - name: The action reports a runnable script (locate mode)
+        id: creates
+        uses: ./.github/actions/chart-creates
+      - name: Assert the reported path
+        env:
+          CREATES: ${{ steps.creates.outputs.path }}
+        run: |
+          set -euo pipefail
+          test -f "$CREATES" && test "$CREATES" -ef "$GITHUB_WORKSPACE/.github/actions/chart-creates/chart_creates.py"
