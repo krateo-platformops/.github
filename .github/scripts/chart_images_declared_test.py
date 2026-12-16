@@ -181,7 +181,14 @@ def gate(charts, exists=(), step=None, app_version="4.5.6", curl_rules="", curl_
                OK_AFTER=str(ok_after), INSPECT_ERR=inspect_err, CURL_HEAD=curl_head, CURL_HEAD_OK_AFTER=str(head_ok_after), CURL_LOG=clog, CURL_RULES=curl_rules, CURL_DEFAULT=curl_default, GITHUB_OUTPUT=gout, GITHUB_STEP_SUMMARY=gsum)
     p = subprocess.run(["bash", script], env=env, capture_output=True, text=True)
     out = (p.stdout + p.stderr).replace(root, "<root>")
-    LAST.update(curl=open(clog).read().splitlines(), outputs=dict(l.split("=", 1) for l in open(gout).read().split()),
+    # GITHUB_OUTPUT is parsed by LINE, not by whitespace. `key=value` permits spaces in the value --
+    # `creates` carries `1 apps/Deployment` and the like -- and a whitespace split tears one output
+    # into several tokens, most of them without an `=`, so dict() raised "dictionary update sequence
+    # element #6 has length 1". That surfaced as the SUBJECT failing when it was this harness that
+    # broke, which is the failure mode worth avoiding here: the step under test had written a
+    # perfectly valid file.
+    LAST.update(curl=open(clog).read().splitlines(),
+                outputs=dict(l.split("=", 1) for l in open(gout).read().splitlines() if "=" in l),
                 summary=open(gsum).read())
     return p.returncode, out, open(log).read().split()
 
@@ -241,10 +248,23 @@ for label, (charts, exists, want_probes) in noop.items():
         print("wrote " + gf)
     gold = open(gf).read() if os.path.exists(gf) else "<missing golden>"
     now = "rc=%d\nprobes=%s\n%s" % (rc, " ".join(probes), out)
-    check("no-op %s: passes, probes exactly %r, and rc, probes and output are byte-identical to the pre-contract gate" % (label, want_probes),
-          rc == 0 and probes == want_probes and now == gold, "want:\n%s\ngot:\n%s" % (gold, now))
-    # The golden is the real output. Against the pre-contract goldens the only difference is the all-zero breakdown
-    # line every run now prints; what must NOT move for a chart that passed before is checked directly here.
+    # "the recorded golden", NOT "the pre-contract gate". These files began as a snapshot of the gate
+    # BEFORE the declared-images contract (that is what the WF_OVERRIDE recipe at the top produces),
+    # but they stopped being that at ca8a1d6, which added the all-zero breakdown line and regenerated
+    # them -- the line is in the goldens now. So this arm compares against a snapshot of THIS gate's
+    # own output, and a change that legitimately adds output regenerates it, in the same commit, the
+    # way ca8a1d6 did.
+    #
+    # The old wording cost real time: it reads as "a baseline that must never move", which makes a
+    # legitimate new line look like a regression and invites weakening the arm instead of refreshing
+    # the file. What stops a regeneration from hiding a real change is the SEMANTIC arm below plus a
+    # diff of the regenerated files, not the wording here.
+    check("no-op %s: passes, probes exactly %r, and rc, probes and output are byte-identical to the recorded golden" % (label, want_probes),
+          rc == 0 and probes == want_probes and now == gold,
+          "want:\n%s\ngot:\n%s\n(if this difference is an intended output change, regenerate with WRITE_GOLDEN=1 and diff the result)" % (gold, now))
+    # What must NOT move for a chart that passed before is checked directly here, independently of the
+    # golden: this arm survives any added log line, so it is the one that makes a golden regeneration
+    # safe rather than merely quiet.
     ok_lines = [l for l in out.splitlines() if l.startswith("  OK      ")]
     check("no-op %s: exit status 0 and per-image verdicts unchanged (one OK line per probed ref, no MISSING/THROTTLED/UNAUTHORIZED/UNKNOWN)" % label,
           rc == 0 and sorted(l.split()[1] for l in ok_lines) == sorted(want_probes)
@@ -457,6 +477,13 @@ from collections import Counter
 A1, A2, A3 = "ghcr.io/example/aa:1.0.0", "ghcr.io/example/bb:1.0.0", "ghcr.io/example/cc:1.0.0"
 
 
+# The census value `multi()` produces, measured against the real yq/jq pipeline: whatever refs it
+# carries, it renders exactly ONE apps/v1 Deployment, so chart `m` gets one key either way. Named here
+# so the two arms below keep asserting the COMPLETE output set -- a seventh output must break them,
+# which is exactly how this one was caught.
+MULTI_CREATES = '{"m":"1 apps/Deployment"}'
+
+
 def multi(*refs):
     """One chart whose Deployment references every ref in `refs` (the gate's own grep finds them)."""
     t = ('apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: app\nspec:\n  selector:\n    matchLabels: {a: b}\n'
@@ -524,7 +551,8 @@ rc, out, probes = gate(multi(A1, A2), [], curl_rules="aa=429", curl_default="404
 check("classify: a missing image beside a throttled one fails and counts each apart (1 throttled, 1 missing)",
       rc != 0 and "2 image(s) not verified" not in out and "1 image(s) not verified: 1 throttled, 0 unauthorized, 0 unknown; 1 missing" in out
       and LAST["outputs"] == {"missing_count": "1", "unverified_count": "1", "throttled_count": "1",
-                              "unauthorized_count": "0", "unknown_count": "0"}, out)
+                              "unauthorized_count": "0", "unknown_count": "0",
+                              "creates": MULTI_CREATES}, out)
 
 # all-unverified, none missing: the job is RED
 rc, out, probes = gate(multi(A1, A2), [], curl_default="429")
@@ -545,7 +573,8 @@ rc, out, probes = gate(multi(A1, A2), [A1, A2])
 check("classify: a passing run makes NO registry API request (the fast path is the only path) and states its all-zero breakdown",
       rc == 0 and GREEN_BL in out and LAST["curl"] == [] and LAST["summary"] == GREEN_BL + "\n"
       and LAST["outputs"] == {"missing_count": "0", "unverified_count": "0", "throttled_count": "0",
-                              "unauthorized_count": "0", "unknown_count": "0"}, out)
+                              "unauthorized_count": "0", "unknown_count": "0",
+                              "creates": MULTI_CREATES}, out)
 
 def attempts(ps):
     c = Counter(ps)

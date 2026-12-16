@@ -103,6 +103,17 @@ on:
       unknown_count:
         description: "Unverified because the registry's answer could not be classified, or the classification request itself failed."
         value: ${{ jobs.chart-images.outputs.unknown_count }}
+      creates:
+        description: >-
+          A JSON object mapping chart name to the PUBLISHING.md rule 20 `krateo.io/creates` value for
+          that chart: newline-separated `<count> <group>/<Kind>` lines, sorted by key. A chart whose
+          render produced no documents is ABSENT from the object, never present with an empty or
+          zero value -- rule 20's "absent, never zero", so a consumer can tell "nothing rendered"
+          from "creates nothing". `{}` when no chart produced any. The value is the union over the
+          chart's `ci/<world>-objects.yaml` worlds, because that is what this gate renders; it is
+          emitted here rather than recomputed by the caller, which would have to duplicate the
+          throwaway-cluster path to render a world-bearing chart at all.
+        value: ${{ jobs.chart-images.outputs.creates }}
 
 permissions:
   contents: read
@@ -142,6 +153,7 @@ jobs:
       throttled_count: ${{ steps.verify.outputs.throttled_count }}
       unauthorized_count: ${{ steps.verify.outputs.unauthorized_count }}
       unknown_count: ${{ steps.verify.outputs.unknown_count }}
+      creates: ${{ steps.verify.outputs.creates }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -995,6 +1007,39 @@ jobs:
               else
                 echo "::warning::${name}: could not count the rendered documents, so a render with no objects would not have been flagged"
               fi
+
+              # WHAT THIS CHART CREATES, for krateo.io/creates (krateo-blueprints/charts PUBLISHING.md
+              # rule 20). Censused HERE and handed to release-oci rather than re-rendered at packaging:
+              # the union rule 20 asks for is already materialised in $rendered -- every world's output
+              # was concatenated into it above -- and re-rendering a world-bearing chart in the packaging
+              # step would mean duplicating the whole throwaway-cluster path.
+              #
+              # Documents carrying `helm.sh/hook` are excluded: a hook is not what an install leaves
+              # behind. The group is apiVersion with the version stripped, the core group written
+              # `core`, because a bare `/Kind` reads as a typo. jq sorts strings by codepoint, which for
+              # these ASCII keys is the byte order LC_ALL=C gives -- the same reason this step pins the
+              # locale at all.
+              #
+              # ABSENT, NEVER ZERO. A chart with no documents contributes no entry, so a consumer can
+              # tell "nothing rendered" from "creates nothing". That is rule 20's wording and it is why
+              # this writes the file only when the census is non-empty.
+              creates="$(yq eval-all -o=json '[select(tag == "!!map" and has("kind"))]' "$rendered" 2>/dev/null \
+                | jq -r '[ .[]
+                      | select(((.metadata.annotations // {}) | has("helm.sh/hook")) | not)
+                      | ((.apiVersion // "" | tostring | split("/") | if length > 1 then .[0] else "core" end)
+                         + "/" + (.kind | tostring)) ]
+                    | group_by(.) | map({k: .[0], n: length}) | sort_by(.k)
+                    | map("\(.n) \(.k)") | join("\n")' 2>/dev/null || true)"
+              # NOTHING IS PRINTED HERE, deliberately. This gate's stdout is a tested interface: four
+              # golden files record it byte for byte, several arms assert on its text, and one asserts
+              # that the two grep-blind goldens are IDENTICAL -- an invariant a line naming the chart
+              # destroys. The census is consumed by release-oci through the job output, and it reaches
+              # a human in the artifact that matters, the stamped Chart.yaml of the published chart.
+              # A log line saying "creates 1 kind(s)" would not even say WHICH kind, so it would buy
+              # nothing and cost a baseline refresh plus the weakening of someone else's invariant.
+              if [ -n "${creates:-}" ]; then
+                jq -cn --arg c "$name" --arg v "$creates" '{chart: $c, creates: $v}' >> "$work/creates.jsonl"
+              fi
               # BEGIN declared images (.github/scripts/chart_images_declared_test.py runs it as written)
               # krateo.io/images: the chart DECLARES the images it ships, one full ref per line, and the
               # declaration is verified three ways -- parsed (anything not a well-formed ref is an error,
@@ -1169,6 +1214,13 @@ jobs:
             echo "not inspected: ${#libraries[@]} library chart(s), skipped (not installable by design, ship no images): ${libraries[*]}"
           fi
           unverified=$((throttled+unauthorized+unknown))
+          # One line, so no heredoc delimiter is needed: the per-chart values contain newlines, but jq -c
+          # keeps them escaped inside the JSON string. A multi-line output would need a random delimiter
+          # and would break the moment a chart's value happened to contain it.
+          creates_json='{}'
+          if [ -s "$work/creates.jsonl" ]; then
+            creates_json="$(jq -sc 'map({(.chart): .creates}) | add // {}' "$work/creates.jsonl")"
+          fi
           if [ -n "${GITHUB_OUTPUT:-}" ]; then
             {
               echo "missing_count=${failed}"
@@ -1176,6 +1228,7 @@ jobs:
               echo "throttled_count=${throttled}"
               echo "unauthorized_count=${unauthorized}"
               echo "unknown_count=${unknown}"
+              echo "creates=${creates_json}"
             } >> "$GITHUB_OUTPUT"
           fi
           # Printed on EVERY run, the passing one included: a green run that verified 16 images and one that

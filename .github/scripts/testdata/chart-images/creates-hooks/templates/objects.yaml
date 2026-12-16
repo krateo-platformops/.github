@@ -1,0 +1,44 @@
+{{/*
+  Two ordinary documents and one hook. PUBLISHING.md rule 20 excludes documents carrying
+  `helm.sh/hook`, because a hook is not what an install leaves behind -- so the census must report
+  2 kinds here, not 3, and must not count the Job at all.
+
+  The two ordinary ones are deliberately in DIFFERENT api groups so the `<group>/<Kind>` grammar and
+  the byte-wise sort are both observable: `apps/Deployment` must come before `core/ConfigMap`.
+*/}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: plain
+data:
+  k: v
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: plain
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: plain}
+  template:
+    metadata:
+      labels: {app: plain}
+    spec:
+      containers:
+        - name: c
+          image: registry.invalid/plain:1.0.0
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: hooked
+  annotations:
+    "helm.sh/hook": post-install
+spec:
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: c
+          image: registry.invalid/plain:1.0.0
