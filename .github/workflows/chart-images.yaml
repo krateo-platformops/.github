@@ -521,34 +521,6 @@ jobs:
             if [ "$code" != 200 ]; then
               # A token endpoint that refuses is not a registry that says the image is absent.
               if [ "$code" = 429 ] || grep -qiE 'toomanyrequests|rate limit' "$tokbody" 2>/dev/null; then echo "THROTTLED token endpoint HTTP ${code}"
-              elif [ "$host" = registry-1.docker.io ] && { [ "$code" = 401 ] || [ "$code" = 403 ]; }; then
-                # DOCKER HUB ONLY, and this is a MEASURED property of auth.docker.io, not an assumption:
-                # it hands out an anonymous pull token for ANY repository name, including one that does not
-                # exist. Probed 2026-12-16: `zzznosuchorg/zzznosuchrepo` got HTTP 200 AND a usable token,
-                # and the 401 arrived later, at the manifest HEAD. So absence is a property of the MANIFEST
-                # request on Hub, never of the token request.
-                #
-                # Therefore a refusal at HUB'S TOKEN ENDPOINT can never be the case stop_waiting keeps
-                # waiting for -- "a repository that does not exist YET, which a push creates". It is always
-                # about this client, and no image build finishing can change it. That makes it THROTTLED
-                # (stop) rather than UNAUTHORIZED (keep waiting).
-                #
-                # WHY THIS EXISTS. Docker Hub does not only answer 429 when it blocks a runner: it also
-                # refuses the anonymous token outright, surfacing as "too many failed login attempts for
-                # username or IP address" and, through dockerd, "authentication required - incorrect
-                # username or password". Neither matches the 429/toomanyrequests/rate-limit test above, so
-                # the refusal classified UNAUTHORIZED and the gate waited its whole 150-minute budget --
-                # announcing "not in the registry yet" the entire time -- for images that were present all
-                # along. Measured 2026-12-16 across three orgs' runners; it blocked an installer publish.
-                #
-                # DELIBERATELY NOT ghcr.io, whose token endpoint carries existence information: 401 for a
-                # private package that EXISTS and 403 for one that is absent. A push CAN change that, so a
-                # ghcr refusal must stay UNAUTHORIZED and keep waiting. The host test is what keeps these
-                # apart, and the suite asserts the ghcr side is unchanged.
-                #
-                # This widens what STOPS the wait, never what counts as verified: THROTTLED is still red,
-                # still "NOT verified", and still never reports the image absent.
-                echo "THROTTLED token endpoint HTTP ${code} (Docker Hub refused the anonymous token, which on Hub is never absence)"
               elif [ "$code" = 401 ] || [ "$code" = 403 ]; then echo "UNAUTHORIZED token endpoint HTTP ${code}"
               else echo "UNKNOWN token endpoint HTTP ${code}"; fi
               rm -f "$body" "$tokbody"; return 0
@@ -645,7 +617,31 @@ jobs:
           # fact about the probe, not about the image: it only chooses HOW the registry is asked (HEAD, never a manifest
           # GET), not what the verdict is. (The anonymous token request is a GET too and still happens, because the HEAD
           # needs a token; a token request is not a manifest pull, so "no manifest GET" is the property to assert.)
-          inspect_throttled() { grep -qiE 'toomanyrequests|rate limit|(^|[^0-9])429([^0-9]|$)' <<< "$1"; }
+          # Docker Hub does not only answer 429 when it blocks a runner's IP: it also refuses the anonymous
+          # pull outright, and dockerd renders that as "authentication required - incorrect username or
+          # password" (Hub's own wording elsewhere is "too many failed login attempts for username or IP
+          # address"). That is a THROTTLE wearing an auth costume, and matching it here is what makes the
+          # WAITING line say so instead of "not in the registry yet" -- which it did for ~60 minutes per
+          # reference on 2026-12-16, across three orgs' runners, while the images were present all along.
+          #
+          # THE WAIT IS NOT SHORTENED, DELIBERATELY. A rate limit clears with TIME, even though it does not
+          # clear "because an image build finished" -- which is all `stop_waiting`'s comment ever justified.
+          # Measured 2026-12-16: an installer publish sat on a Hub block for 54 MINUTES and then verified,
+          # inside the ~60-minute per-reference budget. An earlier version of this fix (#219) classified the
+          # refusal THROTTLED so the wait STOPPED after 3 attempts (~70s); that would have failed this
+          # release instead of merely slowing it, and a skipped release version is permanent. So this path
+          # keeps the full budget and fixes only the REPORTING, which was the actual defect.
+          #
+          # `authentication required` IS DELIBERATELY NOT MATCHED, and this is the one subtle part. Measured
+          # against a repository that genuinely does not exist, `docker manifest inspect` prints three lines:
+          #   errors:
+          #   denied: requested access to the resource is denied
+          #   unauthorized: authentication required
+          # so that phrase appears for ABSENCE too (3 of 3 runs) and matching it would make a chart whose
+          # image has simply not been pushed yet report a rate limit. `incorrect username or password` and
+          # `too many failed login` appeared in 0 of 3 runs against that same absent repository, so they
+          # discriminate and the generic phrase does not.
+          inspect_throttled() { grep -qiE 'toomanyrequests|rate limit|incorrect username or password|too many failed login|(^|[^0-9])429([^0-9]|$)' <<< "$1"; }
           # inspect_reason TEXT: a short, single-line reason for the log. Stderr can carry URLs and credentials in
           # principle, so URLs are replaced, non-printables dropped, and the result cut to 100 characters.
           inspect_reason() {

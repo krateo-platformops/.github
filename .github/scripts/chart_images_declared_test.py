@@ -601,41 +601,24 @@ rc, out, probes = gate(multi(HUB), [], curl_rules="auth.docker.io=tok429")
 check("classify: Docker Hub throttling its own token endpoint is THROTTLED (the case this change exists for), not MISSING",
       rc != 0 and "THROTTLED" in out and "MISSING" not in out and LAST["outputs"]["missing_count"] == "0", out)
 
-# A REFUSAL AT HUB'S TOKEN ENDPOINT IS NEVER ABSENCE (.github#219). Measured 2026-12-16: auth.docker.io hands
-# out an anonymous pull token for ANY repository name -- `zzznosuchorg/zzznosuchrepo` got HTTP 200 AND a usable
-# token, and the 401 arrived later, at the manifest HEAD. So on Hub, absence is a property of the MANIFEST
-# request and never of the token request, which means a token refusal cannot be the case stop_waiting waits
-# out ("a repository that does not exist YET, which a push creates").
+# A HUB TOKEN REFUSAL KEEPS WAITING, BUT STOPS CLAIMING ABSENCE (.github#223, replacing #219).
 #
-# This matters because Hub does not only answer 429 when it blocks a runner: it also refuses the anonymous
-# token outright -- "too many failed login attempts for username or IP address", and through dockerd
-# "authentication required - incorrect username or password". That matched none of the rate-limit tests, so it
-# classified UNAUTHORIZED and the gate waited its entire 150-minute budget while printing "not in the registry
-# yet" for images that were there all along. It blocked an installer publish and a required frontend check.
+# #219 classified a Docker Hub token-endpoint 401/403 as THROTTLED so the wait STOPPED after 3 attempts.
+# The premise was sound -- auth.docker.io issues a usable anonymous token for a repository that does not
+# exist, so absence cannot live at the token request -- but the remedy was the wrong half. TWO defects sat
+# on top of each other: the interim WAITING line claiming absence (a REPORTING bug) and the wait itself
+# (LOAD-BEARING, because a rate limit clears with TIME even though it does not clear "because an image
+# build finished", which is all stop_waiting's comment ever justified). Measured 2026-12-16: an installer
+# publish sat on a Hub block for 54 MINUTES and then verified, inside the ~60-minute per-reference budget;
+# under #219 it would have been reported unverified at ~70s and the release would have FAILED. A skipped
+# release version is permanent -- showback's 0.12.4 is the worked example. So the wait is restored and only
+# the reporting is fixed.
 for tokmode, hcode in (("tok401", "401"), ("tok403", "403")):
     rc, out, probes = gate(multi(HUB), [], curl_rules="auth.docker.io=%s" % tokmode)
-    check("classify: Docker Hub refusing the anonymous token with HTTP %s is THROTTLED, not UNAUTHORIZED -- on Hub a "
-          "token refusal is never 'not pushed YET', so the wait must STOP rather than burn the full budget" % hcode,
-          rc != 0 and ("THROTTLED    %s" % HUB) in out and "UNAUTHORIZED" not in out and "MISSING" not in out
-          and LAST["outputs"]["throttled_count"] == "1" and LAST["outputs"]["missing_count"] == "0", out)
-
-# THE HOST TEST IS THE WHOLE POINT, so the GHCR side is asserted unchanged in the same shapes. ghcr.io's token
-# endpoint DOES carry existence information -- 401 for a private package that exists, 403 for one that is
-# absent -- so a push can change it and it must keep waiting.
-for tokmode, hcode in (("tok401", "401"), ("tok403", "403")):
-    rc, out, probes = gate(multi(A1), [], curl_rules="ghcr.io/token=%s" % tokmode)
-    check("classify, Hub-scope control: GHCR refusing the token with HTTP %s stays UNAUTHORIZED and keeps waiting, "
-          "because on GHCR a token refusal DOES carry existence information" % hcode,
-          rc != 0 and ("UNAUTHORIZED %s" % A1) in out and "THROTTLED" not in out
-          and LAST["outputs"]["unauthorized_count"] == "1" and LAST["outputs"]["throttled_count"] == "0", out)
-
-HUB_TOKEN_GUARD = 'elif [ "$host" = registry-1.docker.io ] && { [ "$code" = 401 ] || [ "$code" = 403 ]; }; then'
-assert STEP_TEXT.count(HUB_TOKEN_GUARD) == 1, "VOID: the Hub token-refusal guard is not a unique anchor"
-mut = mutate(HUB_TOKEN_GUARD, 'elif false && { [ "$code" = 401 ] || [ "$code" = 403 ]; }; then')
-rc_m, out_m, probes_m = gate(multi(HUB), [], curl_rules="auth.docker.io=tok401", step=mut)
-check("classify, mutation (the Hub host test removed): the token refusal falls back to UNAUTHORIZED and the gate "
-      "keeps waiting, which is exactly the 150-minute hang the arms above reject",
-      "UNAUTHORIZED" in out_m and "THROTTLED" not in out_m, out_m)
+    check("classify: Docker Hub refusing the anonymous token with HTTP %s stays UNAUTHORIZED and keeps the FULL "
+          "budget -- stopping early turns a transient block into a failed release (#219, reverted)" % hcode,
+          rc != 0 and ("UNAUTHORIZED %s" % HUB) in out and "THROTTLED" not in out
+          and len(probes) == 120, "%s probes=%d" % (out, len(probes)))
 
 # --- WWW-Authenticate discovery (.github#208) ------------------------------------------------------
 # Before this, the token step was a hardcoded case on docker.io and ghcr.io and every other registry was
@@ -851,6 +834,34 @@ rc_m, out_m, probes_m = gate(multi(A1), [], inspect_err=THR, curl_head="200", st
 check("WAITING, negative control (the throttle caller passes no cause, as before this change): the line claims the "
       "image is absent again, which the arm above rejects",
       rc_m == 0 and ABSENT_SAYS in out_m and THROTTLE_SAYS not in out_m, out_m)
+
+# The reporting half: an auth-shaped Hub refusal must produce the RATE-LIMITED wording, not the absence
+# wording, while still waiting out the full budget.
+AUTH_BLOCK = "Error response from daemon: authentication required - incorrect username or password"
+rc, out, probes = gate(multi(A1), [], inspect_err=AUTH_BLOCK, curl_head="404")
+check("wording: an auth-shaped Hub refusal says the registry RATE-LIMITED the request, never 'not in the "
+      "registry yet', and STILL waits the full budget",
+      THROTTLE_SAYS in out and ABSENT_SAYS not in out and att(probes, LAST["curl"]) == 120,
+      "%s probes=%d" % (out, len(probes)))
+
+# THE NEGATIVE CONTROL THAT KEEPS THE MATCH HONEST. `docker manifest inspect` on a repository that genuinely
+# does not exist prints "unauthorized: authentication required" too -- measured 3 of 3 runs -- so matching
+# that generic phrase would make a not-yet-pushed image report a rate limit. Only `incorrect username or
+# password` and `too many failed login` discriminate (0 of 3 runs on the same absent repository).
+ABSENT_ERR = "errors: denied: requested access to the resource is denied unauthorized: authentication required"
+rc_c, out_c, probes_c = gate(multi(A1), [], inspect_err=ABSENT_ERR, curl_head="404")
+check("wording, negative control: the ABSENT-repository stderr (which also says 'authentication required') "
+      "keeps the absence wording, so the throttle match does not swallow a genuinely missing image",
+      ABSENT_SAYS in out_c and THROTTLE_SAYS not in out_c, out_c)
+
+THR_FN = ("inspect_throttled() { grep -qiE 'toomanyrequests|rate limit|incorrect username or password|"
+          "too many failed login|(^|[^0-9])429([^0-9]|$)' <<< \"$1\"; }")
+assert STEP_TEXT.count(THR_FN) == 1, "VOID: inspect_throttled is not a unique anchor"
+mut = mutate(THR_FN, "inspect_throttled() { grep -qiE 'toomanyrequests|rate limit|(^|[^0-9])429([^0-9]|$)' <<< \"$1\"; }")
+rc_m, out_m, probes_m = gate(multi(A1), [], inspect_err=AUTH_BLOCK, curl_head="404", step=mut)
+check("wording, mutation (the two auth-shaped phrases removed): the refusal reverts to announcing absence "
+      "for the whole budget, which is the ~60 minutes of misleading log the arm above rejects",
+      ABSENT_SAYS in out_m and THROTTLE_SAYS not in out_m, out_m)
 rc, out, probes = gate(multi(A1), [], inspect_err=THR, curl_head="500")
 check("throttle+HEAD500 (UNKNOWN): full budget (120 attempts, 1 inspect), classified at the end, UNKNOWN, no manifest GET",
       rc != 0 and att(probes, LAST["curl"]) == 120 and "UNKNOWN      %s" % A1 in out and not mgets(LAST["curl"]), "%d\n%s" % (len(probes), out))
