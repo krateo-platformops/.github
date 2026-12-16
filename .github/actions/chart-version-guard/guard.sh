@@ -231,6 +231,10 @@ published_top="$(top_dir "$tmp/published")" || fail "the published package does 
 # list MUST gain it in the same change. Otherwise every re-release of an unchanged chart is refused
 # as "different", on every caller at once, and the error points here rather than at the stamp.
 # guard_test.sh fails when the stamp step writes a key this list does not strip.
+# krateo.io/creates (release-oci's chart-creates step, a multi-line value) is stamped per release from the default render:
+# a version published before that step existed has none, so it must not make an unchanged re-release read as "different".
+# Its continuation lines are `<count> <group>/<Kind>`, which removable_chart allows below and nothing else deeper-indented:
+# a provenance key with a multi-line value still stops the check (guard_test.sh "a stamp key with a multi-line value").
 # Drops the provenance annotations from helm-written Chart.yaml (two-space indentation, one key
 # per line; a multi-line value continues on deeper-indented or blank lines), plus an annotations
 # header left with no keys.
@@ -238,7 +242,7 @@ strip_provenance='
   inann && /^[^ ]/ { inann = 0; hdr = "" }
   inann {
     if ($0 ~ /^  [^ ]/) {
-      skip = ($0 ~ /^  "?org\.opencontainers\.image\.(revision|source|version|ref\.name)"?:/)
+      skip = ($0 ~ /^  "?(org\.opencontainers\.image\.(revision|source|version|ref\.name)|krateo\.io\/creates)"?:/)
       if (skip) next
       if (hdr != "") { print hdr; hdr = "" }
     } else if (skip) next
@@ -250,7 +254,7 @@ strip_provenance='
 '
 # The lines the exclusion may remove, as `diff` prints a removed line. The key list here must match
 # strip_provenance's, which must match release-oci's stamp step: see "KEEP IN STEP WITH THE STAMP".
-removable_chart='^< (  "?org\.opencontainers\.image\.(revision|source|version|ref\.name)"?:.*|annotations:[ ]*)$'
+removable_chart='^< (  "?(org\.opencontainers\.image\.(revision|source|version|ref\.name)|krateo\.io/creates)"?:.*|    [0-9]+ [A-Za-z0-9./-]+|annotations:[ ]*)$'
 removable_lock='^< generated:.*$'
 
 normalize() { # $1=dir $2=which side, for messages
