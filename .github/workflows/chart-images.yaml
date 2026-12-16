@@ -1052,8 +1052,30 @@ jobs:
               # a human in the artifact that matters, the stamped Chart.yaml of the published chart.
               # A log line saying "creates 1 kind(s)" would not even say WHICH kind, so it would buy
               # nothing and cost a baseline refresh plus the weakening of someone else's invariant.
+              #
+              # THE KEY IS THE CHART'S `name:`, NOT THE DIRECTORY. `$name` here is `basename "$d"`, and the
+              # two are the same in all 13 fixtures of both suites, which is why nothing caught this: it is
+              # invisible to a test whose chart directory is named after its chart. It is NOT invisible in
+              # the estate. Every single-chart krateo-blueprints repo keeps its chart in `chart/`, so the
+              # census keyed by basename emits `{"chart": ...}` for app-with-repo (name app-with-repo) and
+              # for krateo-selfservice-blueprint (name selfservice-krateo) alike -- and a consumer looking
+              # the chart up by name, which is what rule 20 stamping does and what this output's own
+              # description promises, would find nothing and stamp nothing, with no error anywhere. The
+              # Marketplace page would read "unknown" forever. Every other chart-keyed interface in the
+              # release path (index_charts, index_channel_derivation) is the `name:` in Chart.yaml, so this
+              # is the only spelling that agrees with them.
+              #
+              # Falling back to the basename when `.name` is empty keeps a malformed Chart.yaml from
+              # emitting an empty key, which would be worse than an imprecise one. helm would not have
+              # rendered such a chart anyway, so the fallback is unreachable in practice, not a second path.
+              #
+              # Two charts in one repo declaring the SAME name collide into one key here. That is already
+              # ambiguous for the index, which is keyed by name too, so this does not introduce it; it is
+              # recorded rather than guarded, because refusing it belongs with the index rules, not here.
               if [ -n "${creates:-}" ]; then
-                jq -cn --arg c "$name" --arg v "$creates" '{chart: $c, creates: $v}' >> "$work/creates.jsonl"
+                cname="$(yq -r '.name // ""' "$work/$name/Chart.yaml" 2>/dev/null || true)"
+                if [ -z "$cname" ]; then cname="$name"; fi
+                jq -cn --arg c "$cname" --arg v "$creates" '{chart: $c, creates: $v}' >> "$work/creates.jsonl"
               fi
               # BEGIN declared images (.github/scripts/chart_images_declared_test.py runs it as written)
               # krateo.io/images: the chart DECLARES the images it ships, one full ref per line, and the
