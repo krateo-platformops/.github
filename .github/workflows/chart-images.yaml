@@ -339,7 +339,15 @@ jobs:
           # is left to charts that declare one.
           KIND_VERSION="v0.33.0"
           KIND_SHA256="aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d"
-          KIND_NODE_IMAGE="kindest/node:v1.34.0"
+          # Via mirror.gcr.io, Google's public pull-through cache for Docker Hub, and pinned by digest.
+          # `kindest/node` is a BARE name, so it resolved to Docker Hub, which refuses anonymous pulls from
+          # shared runners under load -- 2026-12-16 that took this gate red on main with
+          # `failed to pull image "docker.io/kindest/node:v1.34.0"`, reported as a chart that "could not be
+          # prepared" rather than as the infrastructure failure it was. The digest is verified
+          # byte-identical on Hub and on the mirror, with a 404 control on a nonexistent tag; the mirror is
+          # therefore trusted only to serve bytes matching a digest we chose, and a substitution would fail
+          # the pull rather than pass silently. Kind takes this whole string as `--image`.
+          KIND_NODE_IMAGE="mirror.gcr.io/kindest/node:v1.34.0@sha256:7416a61b42b1662ca6ca89f02028ac133a309a2a30ba309614e8ec94d976dc5a"
           KIND_BIN=""   # set by kind_provision on first use; "" = not provisioned
 
           # Lazily, on the FIRST chart that actually ships a world: a repo with no ci/*-objects.yaml
