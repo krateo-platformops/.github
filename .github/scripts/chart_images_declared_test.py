@@ -47,7 +47,7 @@ bad = []
 ARMS_RUN = 0
 
 # Declared count; a skipped arm looks exactly like a passed one (see chart_images_vendored_test.py).
-EXPECTED_ARMS = 170
+EXPECTED_ARMS = 175
 
 
 def arms_guard(ran):
@@ -92,8 +92,8 @@ write_exe("gh", "#!/bin/bash\nexit 1\n")
 # CURL_DEFAULT the mode otherwise. Manifest modes: 404 (MANIFEST_UNKNOWN body), 429, 401, 401wa, 403, 500, 200, bodyrl (a 400
 # 401wa is a 401 carrying WWW-Authenticate, as a token-gated PUBLIC registry answers; plain `401`
 # deliberately carries NO such header, which is the negative control for discovery.
-# whose body names the rate limit), fail (curl itself fails). Token modes: tok429, tok403, tokfail; any other mode
-# gets a token.
+# whose body names the rate limit), fail (curl itself fails). Token modes: tok429, tok401, tok403, tokfail; any
+# other mode gets a token.
 write_exe("curl", r'''#!/bin/bash
 out=""; url=""; k=0; m=GET; hdrout=""
 while [ $# -gt 0 ]; do
@@ -114,6 +114,7 @@ case "$url" in
   */token*)
     case "$mode" in
       tok429) code=429; body='{"errors":[{"code":"TOOMANYREQUESTS"}]}' ;;
+      tok401) code=401 ;;
       tok403) code=403 ;;
       tokfail) exit 6 ;;
       *) code=200; body='{"token":"t","access_token":"t"}' ;;
@@ -599,6 +600,42 @@ check("classify: another registry is asked anonymously with no token step, by HE
 rc, out, probes = gate(multi(HUB), [], curl_rules="auth.docker.io=tok429")
 check("classify: Docker Hub throttling its own token endpoint is THROTTLED (the case this change exists for), not MISSING",
       rc != 0 and "THROTTLED" in out and "MISSING" not in out and LAST["outputs"]["missing_count"] == "0", out)
+
+# A REFUSAL AT HUB'S TOKEN ENDPOINT IS NEVER ABSENCE (.github#219). Measured 2026-12-16: auth.docker.io hands
+# out an anonymous pull token for ANY repository name -- `zzznosuchorg/zzznosuchrepo` got HTTP 200 AND a usable
+# token, and the 401 arrived later, at the manifest HEAD. So on Hub, absence is a property of the MANIFEST
+# request and never of the token request, which means a token refusal cannot be the case stop_waiting waits
+# out ("a repository that does not exist YET, which a push creates").
+#
+# This matters because Hub does not only answer 429 when it blocks a runner: it also refuses the anonymous
+# token outright -- "too many failed login attempts for username or IP address", and through dockerd
+# "authentication required - incorrect username or password". That matched none of the rate-limit tests, so it
+# classified UNAUTHORIZED and the gate waited its entire 150-minute budget while printing "not in the registry
+# yet" for images that were there all along. It blocked an installer publish and a required frontend check.
+for tokmode, hcode in (("tok401", "401"), ("tok403", "403")):
+    rc, out, probes = gate(multi(HUB), [], curl_rules="auth.docker.io=%s" % tokmode)
+    check("classify: Docker Hub refusing the anonymous token with HTTP %s is THROTTLED, not UNAUTHORIZED -- on Hub a "
+          "token refusal is never 'not pushed YET', so the wait must STOP rather than burn the full budget" % hcode,
+          rc != 0 and ("THROTTLED    %s" % HUB) in out and "UNAUTHORIZED" not in out and "MISSING" not in out
+          and LAST["outputs"]["throttled_count"] == "1" and LAST["outputs"]["missing_count"] == "0", out)
+
+# THE HOST TEST IS THE WHOLE POINT, so the GHCR side is asserted unchanged in the same shapes. ghcr.io's token
+# endpoint DOES carry existence information -- 401 for a private package that exists, 403 for one that is
+# absent -- so a push can change it and it must keep waiting.
+for tokmode, hcode in (("tok401", "401"), ("tok403", "403")):
+    rc, out, probes = gate(multi(A1), [], curl_rules="ghcr.io/token=%s" % tokmode)
+    check("classify, Hub-scope control: GHCR refusing the token with HTTP %s stays UNAUTHORIZED and keeps waiting, "
+          "because on GHCR a token refusal DOES carry existence information" % hcode,
+          rc != 0 and ("UNAUTHORIZED %s" % A1) in out and "THROTTLED" not in out
+          and LAST["outputs"]["unauthorized_count"] == "1" and LAST["outputs"]["throttled_count"] == "0", out)
+
+HUB_TOKEN_GUARD = 'elif [ "$host" = registry-1.docker.io ] && { [ "$code" = 401 ] || [ "$code" = 403 ]; }; then'
+assert STEP_TEXT.count(HUB_TOKEN_GUARD) == 1, "VOID: the Hub token-refusal guard is not a unique anchor"
+mut = mutate(HUB_TOKEN_GUARD, 'elif false && { [ "$code" = 401 ] || [ "$code" = 403 ]; }; then')
+rc_m, out_m, probes_m = gate(multi(HUB), [], curl_rules="auth.docker.io=tok401", step=mut)
+check("classify, mutation (the Hub host test removed): the token refusal falls back to UNAUTHORIZED and the gate "
+      "keeps waiting, which is exactly the 150-minute hang the arms above reject",
+      "UNAUTHORIZED" in out_m and "THROTTLED" not in out_m, out_m)
 
 # --- WWW-Authenticate discovery (.github#208) ------------------------------------------------------
 # Before this, the token step was a hardcoded case on docker.io and ghcr.io and every other registry was
