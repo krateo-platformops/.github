@@ -465,6 +465,13 @@ from collections import Counter
 A1, A2, A3 = "ghcr.io/example/aa:1.0.0", "ghcr.io/example/bb:1.0.0", "ghcr.io/example/cc:1.0.0"
 
 
+# The census value `multi()` produces, measured against the real yq/jq pipeline: whatever refs it
+# carries, it renders exactly ONE apps/v1 Deployment, so chart `m` gets one key either way. Named here
+# so the two arms below keep asserting the COMPLETE output set -- a seventh output must break them,
+# which is exactly how this one was caught.
+MULTI_CREATES = '{"m":"1 apps/Deployment"}'
+
+
 def multi(*refs):
     """One chart whose Deployment references every ref in `refs` (the gate's own grep finds them)."""
     t = ('apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: app\nspec:\n  selector:\n    matchLabels: {a: b}\n'
@@ -532,7 +539,8 @@ rc, out, probes = gate(multi(A1, A2), [], curl_rules="aa=429", curl_default="404
 check("classify: a missing image beside a throttled one fails and counts each apart (1 throttled, 1 missing)",
       rc != 0 and "2 image(s) not verified" not in out and "1 image(s) not verified: 1 throttled, 0 unauthorized, 0 unknown; 1 missing" in out
       and LAST["outputs"] == {"missing_count": "1", "unverified_count": "1", "throttled_count": "1",
-                              "unauthorized_count": "0", "unknown_count": "0"}, out)
+                              "unauthorized_count": "0", "unknown_count": "0",
+                              "creates": MULTI_CREATES}, out)
 
 # all-unverified, none missing: the job is RED
 rc, out, probes = gate(multi(A1, A2), [], curl_default="429")
@@ -553,7 +561,8 @@ rc, out, probes = gate(multi(A1, A2), [A1, A2])
 check("classify: a passing run makes NO registry API request (the fast path is the only path) and states its all-zero breakdown",
       rc == 0 and GREEN_BL in out and LAST["curl"] == [] and LAST["summary"] == GREEN_BL + "\n"
       and LAST["outputs"] == {"missing_count": "0", "unverified_count": "0", "throttled_count": "0",
-                              "unauthorized_count": "0", "unknown_count": "0"}, out)
+                              "unauthorized_count": "0", "unknown_count": "0",
+                              "creates": MULTI_CREATES}, out)
 
 def attempts(ps):
     c = Counter(ps)
