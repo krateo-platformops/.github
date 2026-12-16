@@ -521,6 +521,34 @@ jobs:
             if [ "$code" != 200 ]; then
               # A token endpoint that refuses is not a registry that says the image is absent.
               if [ "$code" = 429 ] || grep -qiE 'toomanyrequests|rate limit' "$tokbody" 2>/dev/null; then echo "THROTTLED token endpoint HTTP ${code}"
+              elif [ "$host" = registry-1.docker.io ] && { [ "$code" = 401 ] || [ "$code" = 403 ]; }; then
+                # DOCKER HUB ONLY, and this is a MEASURED property of auth.docker.io, not an assumption:
+                # it hands out an anonymous pull token for ANY repository name, including one that does not
+                # exist. Probed 2026-12-16: `zzznosuchorg/zzznosuchrepo` got HTTP 200 AND a usable token,
+                # and the 401 arrived later, at the manifest HEAD. So absence is a property of the MANIFEST
+                # request on Hub, never of the token request.
+                #
+                # Therefore a refusal at HUB'S TOKEN ENDPOINT can never be the case stop_waiting keeps
+                # waiting for -- "a repository that does not exist YET, which a push creates". It is always
+                # about this client, and no image build finishing can change it. That makes it THROTTLED
+                # (stop) rather than UNAUTHORIZED (keep waiting).
+                #
+                # WHY THIS EXISTS. Docker Hub does not only answer 429 when it blocks a runner: it also
+                # refuses the anonymous token outright, surfacing as "too many failed login attempts for
+                # username or IP address" and, through dockerd, "authentication required - incorrect
+                # username or password". Neither matches the 429/toomanyrequests/rate-limit test above, so
+                # the refusal classified UNAUTHORIZED and the gate waited its whole 150-minute budget --
+                # announcing "not in the registry yet" the entire time -- for images that were present all
+                # along. Measured 2026-12-16 across three orgs' runners; it blocked an installer publish.
+                #
+                # DELIBERATELY NOT ghcr.io, whose token endpoint carries existence information: 401 for a
+                # private package that EXISTS and 403 for one that is absent. A push CAN change that, so a
+                # ghcr refusal must stay UNAUTHORIZED and keep waiting. The host test is what keeps these
+                # apart, and the suite asserts the ghcr side is unchanged.
+                #
+                # This widens what STOPS the wait, never what counts as verified: THROTTLED is still red,
+                # still "NOT verified", and still never reports the image absent.
+                echo "THROTTLED token endpoint HTTP ${code} (Docker Hub refused the anonymous token, which on Hub is never absence)"
               elif [ "$code" = 401 ] || [ "$code" = 403 ]; then echo "UNAUTHORIZED token endpoint HTTP ${code}"
               else echo "UNKNOWN token endpoint HTTP ${code}"; fi
               rm -f "$body" "$tokbody"; return 0
