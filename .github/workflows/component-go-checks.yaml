@@ -176,6 +176,47 @@ jobs:
         uses: krateo-platformops/.github/.github/actions/go-download@88eaff13555233606da5ff3ff3bfed8f534436ce # main 2026-11-18
         with:
           working-directory: ${{ inputs.module }}
+      # DOCKER HUB, FOR PULLS THIS WORKFLOW CANNOT SEE. Hub refuses anonymous pulls from shared runners
+      # under load -- with 429, and also by refusing the anonymous token outright, which dockerd renders as
+      # "authentication required - incorrect username or password". Every other Hub pull in this repo's
+      # workflows was fixed by naming a mirrored, digest-pinned reference. THAT APPROACH CANNOT REACH THIS
+      # ONE: a Go test that builds a kind cluster calls the kind provider in-process, and the node image is
+      # the provider's own default (e.g. kindest/node:v1.37.0@sha256:a1ed56...), so there is no reference in
+      # any YAML to rewrite and no input to override. The only lever left is the daemon the pull goes
+      # through. Measured 2026-12-16: mirror.gcr.io serves that image at Hub's identical digest
+      # (sha256:a1ed56cf...80ae5), with a 404 control on a nonexistent tag.
+      #
+      # `registry-mirrors` redirects ONLY docker.io, so nothing else a test pulls is affected, and a
+      # digest-pinned pull stays digest-VERIFIED through a mirror -- the caller's own `@sha256:` keeps its
+      # integrity, and a mirror serving different bytes fails the pull rather than substituting silently.
+      #
+      # Only the `test` job gets this: it is the one whose tests build clusters. `static` and `crds-drift`
+      # pull nothing. No job here declares service containers, so restarting dockerd cannot kill one.
+      - name: Route Docker Hub pulls through mirror.gcr.io
+        run: |
+          set -euo pipefail
+          # MERGE, NEVER CLOBBER. The hosted runner ships its own /etc/docker/daemon.json; overwriting it
+          # would silently drop whatever else GitHub configures there. jq keeps the rest and is idempotent.
+          sudo mkdir -p /etc/docker
+          if [ -s /etc/docker/daemon.json ]; then
+            existing="$(sudo cat /etc/docker/daemon.json)"
+          else
+            existing='{}'
+          fi
+          printf '%s' "$existing" \
+            | jq '.["registry-mirrors"] = ((.["registry-mirrors"] // []) + ["https://mirror.gcr.io"] | unique)' \
+            | sudo tee /etc/docker/daemon.json > /dev/null
+          sudo systemctl restart docker
+          for _ in $(seq 1 30); do docker info > /dev/null 2>&1 && break; sleep 2; done
+          # GATE ON THE RESULT, rather than trusting the restart. If the mirror did not take effect the
+          # pull would quietly go to Docker Hub and the job would fail minutes later inside `go test`, where
+          # it reads as a test failure rather than as a registry problem. Fail here, where it is legible.
+          mirrors="$(docker info --format '{{json .RegistryConfig.Mirrors}}')"
+          echo "registry mirrors in effect: ${mirrors}"
+          case "$mirrors" in
+            *mirror.gcr.io*) ;;
+            *) echo "::error::the mirror.gcr.io registry mirror did not take effect, so Docker Hub pulls from inside the tests would still go to Hub (mirrors: ${mirrors})"; exit 1 ;;
+          esac
       - name: Run coverage
         working-directory: ${{ inputs.module }}
         run: go test ${{ inputs.test_args }}
