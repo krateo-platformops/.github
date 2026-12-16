@@ -181,10 +181,24 @@ jobs:
       # "authentication required - incorrect username or password". Every other Hub pull in this repo's
       # workflows was fixed by naming a mirrored, digest-pinned reference. THAT APPROACH CANNOT REACH THIS
       # ONE: a Go test that builds a kind cluster calls the kind provider in-process, and the node image is
-      # the provider's own default (e.g. kindest/node:v1.37.0@sha256:a1ed56...), so there is no reference in
-      # any YAML to rewrite and no input to override. The only lever left is the daemon the pull goes
-      # through. Measured 2026-12-16: mirror.gcr.io serves that image at Hub's identical digest
-      # (sha256:a1ed56cf...80ae5), with a 404 control on a nonexistent tag.
+      # the provider's own default (e.g. kindest/node:v1.37.0@sha256:a1ed56...), so for a repo that has not
+      # made that reference explicit there is nothing in any YAML to rewrite. The only lever left is the
+      # daemon the pull goes through. Measured 2026-12-16: mirror.gcr.io serves that image at Hub's
+      # identical digest (sha256:a1ed56cf...80ae5), with a 404 control on a nonexistent tag.
+      #
+      # THIS IS A SAFETY NET, NOT A GUARANTEE, and the distinction decides which fix a repo should prefer.
+      # `registry-mirrors` only rewrites a pull that ASKS for docker.io. A repo that makes the reference
+      # explicit instead -- passing the provider a `mirror.gcr.io/...@sha256:...` image directly, as
+      # oasgen-provider now does at all five of its cluster-creating call sites -- bypasses this step
+      # entirely, BY DESIGN, and that is the better fix where it is available: the two differ in how they
+      # fail. An explicit mirrored reference FAILS LOUDLY if the mirror lacks the image; this step silently
+      # FALLS BACK to Docker Hub for an image the mirror does not have, which is the failure mode that
+      # reads as working right up until Hub refuses. So prefer the explicit reference in code, and treat
+      # this as cover for the pulls nobody has got to yet.
+      #
+      # The gate below proves the mirror is CONFIGURED. It does not prove the mirror SERVES a given image;
+      # only a per-image probe does that, which is why the digest comparison above exists and why it
+      # carries a 404 control. Both halves are needed and neither substitutes for the other.
       #
       # `registry-mirrors` redirects ONLY docker.io, so nothing else a test pulls is affected, and a
       # digest-pinned pull stays digest-VERIFIED through a mirror -- the caller's own `@sha256:` keeps its
