@@ -47,7 +47,7 @@ bad = []
 ARMS_RUN = 0
 
 # Declared count; a skipped arm looks exactly like a passed one (see chart_images_vendored_test.py).
-EXPECTED_ARMS = 164
+EXPECTED_ARMS = 167
 
 
 def arms_guard(ran):
@@ -729,12 +729,13 @@ rc_m, out_m, probes_m = gate(multi(A1), [], inspect_err=THR, curl_head="404", he
 check("throttle+HEAD404, negative control (MISSING stops the wait, the previous commit's behaviour): RED on attempt 2, which the arm above rejects",
       rc_m != 0 and att(probes_m, LAST["curl"]) == 2 and "  MISSING %s" % A1 in out_m, "%d\n%s" % (len(probes_m), out_m))
 # the inspect-only loop cannot see the image appear
-# Anchor updated with the line itself: the probe's sleeps now go through wait_tick, which says what the
-# wait IS. The mutation is unchanged in meaning -- neutralise the throttle-continue path -- and the arm
-# below still asserts the same property. The anchor is NOT loosened to a substring: a VOID that names a
+# Anchor updated with the line itself, twice now: the probe's sleeps went through wait_tick, which says what
+# the wait IS, and then wait_tick gained the cause argument (.github#211). The mutation is unchanged in
+# meaning both times -- neutralise the throttle-continue path -- and the arm below still asserts the same
+# property. The anchor is NOT loosened to a substring: a VOID that names a
 # missing anchor is how this suite refuses to report on code it could not set up, and that is worth more
 # than an anchor that keeps matching after the line it describes has moved.
-mut = mutate('if inspect_throttled "$ierr"; then thr=1; res=""; wait_tick "$img" "$probe_n" "$attempts" "$nap"; continue; fi', ":")
+mut = mutate('if inspect_throttled "$ierr"; then thr=1; res=""; wait_tick "$img" "$probe_n" "$attempts" "$nap" throttled; continue; fi', ":")
 rc, out, probes = gate(multi(A1), [], inspect_err=THR, curl_head="404", head_ok_after=2)
 rc_m, out_m, probes_m = gate(multi(A1), [], inspect_err=THR, curl_head="404", head_ok_after=2, step=mut)
 check("throttle, control (the loop keeps `docker manifest inspect` as its probe): the same image published early is reached only at attempt 120, "
@@ -749,6 +750,33 @@ mut = mutate('ireason=""; thr=0', 'ireason=""; thr=1')
 rc_m, out_m, probes_m = gate(multi(A1), [], inspect_err="Error: unauthorized: authentication required", curl_head="404", step=mut)
 check("non-throttle, mutation (the HEAD probe made unconditional): inspect is no longer called for the loop (0 calls), which the arm above rejects",
       len(probes_m) != 120 and len(heads(LAST["curl"])) > 2, "%d %d" % (len(probes_m), len(heads(LAST["curl"]))))
+# ---- the first WAITING line names the wait it IS ANNOUNCING, never a guess at the cause ------------------
+# .github#211. The throttle branch reaches wait_tick on attempt 1, so the first-attempt line used to say
+# "not in the registry yet" on the very line where `inspect_throttled` had just returned true: an absence it
+# had not measured and already held evidence against. On a release that PASSED it read as a 429 being
+# classified as missing. These arms pin BOTH first-attempt causes, each as the other's control, and pin the
+# verdict beside the wording so that a message change can never quietly move a classification.
+THROTTLE_SAYS = "the registry RATE-LIMITED the manifest request"
+ABSENT_SAYS = "not in the registry yet"
+rc, out, probes = gate(multi(A1), [], inspect_err=THR, curl_head="200")
+check("WAITING (throttled on attempt 1): the line names the RATE LIMIT, does NOT claim the image is absent, and the "
+      "verdict beside it is still OK with every count zero",
+      rc == 0 and THROTTLE_SAYS in out and ABSENT_SAYS not in out and "  OK      %s" % A1 in out
+      and LAST["outputs"].get("missing_count") == "0" and LAST["outputs"].get("unverified_count") == "0", out)
+rc, out, probes = gate(multi(A1), [], inspect_err="Error response from daemon: manifest unknown", curl_head="404")
+check("WAITING (non-throttle failure on attempt 1): the absence wording is UNCHANGED -- the control that keeps the "
+      "fix from flattening both causes into one message -- and the verdict is still MISSING",
+      rc != 0 and ABSENT_SAYS in out and THROTTLE_SAYS not in out and "  MISSING %s" % A1 in out
+      and LAST["outputs"].get("missing_count") == "1", out)
+# The fix is IN THE ARGUMENT, so the argument is what has to be observable. Dropping it sends the throttle
+# caller back to the default wording, which is the defect verbatim: if the arm above passed without reading
+# the argument, it would pass here too.
+mut = mutate('wait_tick "$img" "$probe_n" "$attempts" "$nap" throttled; continue; fi',
+             'wait_tick "$img" "$probe_n" "$attempts" "$nap"; continue; fi')
+rc_m, out_m, probes_m = gate(multi(A1), [], inspect_err=THR, curl_head="200", step=mut)
+check("WAITING, negative control (the throttle caller passes no cause, as before this change): the line claims the "
+      "image is absent again, which the arm above rejects",
+      rc_m == 0 and ABSENT_SAYS in out_m and THROTTLE_SAYS not in out_m, out_m)
 rc, out, probes = gate(multi(A1), [], inspect_err=THR, curl_head="500")
 check("throttle+HEAD500 (UNKNOWN): full budget (120 attempts, 1 inspect), classified at the end, UNKNOWN, no manifest GET",
       rc != 0 and att(probes, LAST["curl"]) == 120 and "UNKNOWN      %s" % A1 in out and not mgets(LAST["curl"]), "%d\n%s" % (len(probes), out))

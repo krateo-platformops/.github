@@ -241,9 +241,24 @@ jobs:
           # 2026-12-14T05:55Z), and two sessions spent two days diagnosing helm. Re-measured at the
           # caller's exact head with the same helm this job installs, the render takes 0.03s. The WAIT
           # was always correct; its SILENCE was the defect, and silence is what this fixes.
-          wait_tick() {   # wait_tick <img> <probe_n> <attempts> <nap>
+          #
+          # AND SAY WHICH WAIT IT IS. The first-attempt line names a CAUSE, so it has to be told which cause.
+          # The throttle caller reaches it on attempt 1 with a cause that is known and is not absence:
+          # `inspect_throttled` has just returned true, so the one fact in hand is that the probe could not
+          # look. "Not in the registry yet" there states an absence this branch has not measured and already
+          # holds evidence against. Not cosmetic: on a release that PASSED it read as a 429 being classified
+          # as missing and cost a session diagnostic time -- which is the very failure the WAITING line was
+          # added to remove, returning in a new shape. A line that names the wrong cause is worse than
+          # silence, because silence does not have to be disproved.
+          wait_tick() {   # wait_tick <img> <probe_n> <attempts> <nap> [absent|throttled]
             if [ "$2" = 1 ] && [ "$3" -gt 1 ]; then
-              echo "  WAITING $1   not in the registry yet. Waiting up to $3 attempt(s) x $4s (~$(( $3 * $4 / 60 ))m) in case a build is still pushing it. This step is NOT hung."
+              # `${5:-absent}`, not `$5`: under `set -u` an unset 5th argument would kill the step, and the
+              # absence wording is what every caller that does not name a cause means.
+              if [ "${5:-absent}" = throttled ]; then
+                echo "  WAITING $1   the registry RATE-LIMITED the manifest request, so whether the image exists is NOT YET KNOWN -- this is not a report that it is absent. Waiting up to $3 attempt(s) x $4s (~$(( $3 * $4 / 60 ))m), probing with a registry HEAD (which costs no pull quota) instead of a manifest GET from here on. This step is NOT hung."
+              else
+                echo "  WAITING $1   not in the registry yet. Waiting up to $3 attempt(s) x $4s (~$(( $3 * $4 / 60 ))m) in case a build is still pushing it. This step is NOT hung."
+              fi
             elif [ "$HEARTBEAT_EVERY" -gt 0 ] && [ "$2" -gt 1 ] && [ $(( $2 % HEARTBEAT_EVERY )) -eq 0 ]; then
               echo "  WAITING $1   attempt $2 of $3, ~$(( $2 * $4 / 60 ))m on this reference so far"
             fi
@@ -1153,10 +1168,15 @@ jobs:
                 if [ "$thr" = 1 ]; then
                   res="$(classify_ref "$img" noget)"
                   if stop_waiting "${res%% *}"; then early_stop=1; break; fi
+                  # No cause argument, deliberately: this branch runs only with probe_n >= 2 (thr cannot be 1
+                  # until an attempt has failed), and at probe_n >= 2 wait_tick prints the heartbeat, which
+                  # names no cause. An argument here would be inert, and inert code that looks load-bearing is
+                  # what the comments in this file exist to prevent. If thr ever becomes reachable at attempt 1,
+                  # pass `throttled` here and give it an arm.
                   wait_tick "$img" "$probe_n" "$attempts" "$nap"; continue
                 fi
                 if ierr="$(docker manifest inspect "$img" 2>&1 >/dev/null)"; then found=1; break; fi
-                if inspect_throttled "$ierr"; then thr=1; res=""; wait_tick "$img" "$probe_n" "$attempts" "$nap"; continue; fi
+                if inspect_throttled "$ierr"; then thr=1; res=""; wait_tick "$img" "$probe_n" "$attempts" "$nap" throttled; continue; fi
                 if [ "$probe_n" = "$EARLY_ATTEMPTS" ] && [ "$attempts" -gt "$EARLY_ATTEMPTS" ]; then
                   res="$(classify_ref "$img")"
                   if stop_waiting "${res%% *}"; then early_stop=1; break; fi
