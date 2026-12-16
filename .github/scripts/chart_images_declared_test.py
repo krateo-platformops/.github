@@ -47,7 +47,7 @@ bad = []
 ARMS_RUN = 0
 
 # Declared count; a skipped arm looks exactly like a passed one (see chart_images_vendored_test.py).
-EXPECTED_ARMS = 167
+EXPECTED_ARMS = 170
 
 
 def arms_guard(ran):
@@ -750,6 +750,43 @@ mut = mutate('ireason=""; thr=0', 'ireason=""; thr=1')
 rc_m, out_m, probes_m = gate(multi(A1), [], inspect_err="Error: unauthorized: authentication required", curl_head="404", step=mut)
 check("non-throttle, mutation (the HEAD probe made unconditional): inspect is no longer called for the loop (0 calls), which the arm above rejects",
       len(probes_m) != 120 and len(heads(LAST["curl"])) > 2, "%d %d" % (len(probes_m), len(heads(LAST["curl"]))))
+# ---- the census key is the chart's `name:`, not the directory it sits in --------------------------------
+# All 13 fixtures of both suites name their directory after their chart, so neither suite could tell the two
+# apart and the census shipped keyed by basename. The estate does not look like the fixtures: every
+# single-chart krateo-blueprints repo keeps its chart in `chart/`, so app-with-repo (name app-with-repo) and
+# krateo-selfservice-blueprint (name selfservice-krateo) BOTH censused as `{"chart": ...}`. Rule 20 stamping
+# looks the chart up by name, as this output's own description promises, so it would have found nothing and
+# stamped nothing for either, with no error and no log line -- the page reads "unknown" forever.
+
+
+def dir_not_name(dirname, chartname, *refs):
+    """multi()'s chart, moved into `dirname` while Chart.yaml keeps declaring `chartname`."""
+    cy, tpls = multi(*refs)["m"]
+    assert cy.count("name: m\n") == 1, "VOID: multi()'s Chart.yaml no longer declares `name: m`"
+    return {dirname: (cy.replace("name: m\n", "name: %s\n" % chartname, 1), tpls)}
+
+
+rc, out, probes = gate(dir_not_name("chart", "selfservice-krateo", A1), [A1])
+check("census: the key is the chart's `name:`, not the directory basename -- `chart/` is the layout every "
+      "single-chart krateo-blueprints repo uses, so a basename key stamps nothing for any of them",
+      rc == 0 and LAST["outputs"].get("creates") == '{"selfservice-krateo":"1 apps/Deployment"}',
+      LAST["outputs"].get("creates"))
+# The fix is the `.name` read, so the control removes exactly that and nothing else: the fallback then
+# returns the basename, which IS the behaviour this arm rejects.
+CNAME_READ = "cname=\"$(yq -r '.name // \"\"' \"$work/$name/Chart.yaml\" 2>/dev/null || true)\""
+assert STEP_TEXT.count(CNAME_READ) == 1, "VOID: the chart-name read is not a unique anchor"
+mut = mutate(CNAME_READ, 'cname=""')
+rc_m, out_m, probes_m = gate(dir_not_name("chart", "selfservice-krateo", A1), [A1], step=mut)
+check("census, negative control (the chart name not read, as the merged commit had it): the key is the "
+      "DIRECTORY basename `chart`, which the arm above rejects",
+      rc_m == 0 and LAST["outputs"].get("creates") == '{"chart":"1 apps/Deployment"}',
+      LAST["outputs"].get("creates"))
+# dir == name is the fixtures' own shape and must keep working: the read is not a rename.
+rc, out, probes = gate(multi(A1), [A1])
+check("census: a chart whose directory already matches its name is unchanged by the read",
+      rc == 0 and LAST["outputs"].get("creates") == MULTI_CREATES, LAST["outputs"].get("creates"))
+
+
 # ---- the first WAITING line names the wait it IS ANNOUNCING, never a guess at the cause ------------------
 # .github#211. The throttle branch reaches wait_tick on attempt 1, so the first-attempt line used to say
 # "not in the registry yet" on the very line where `inspect_throttled` had just returned true: an absence it
