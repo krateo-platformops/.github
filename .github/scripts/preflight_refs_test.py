@@ -19,12 +19,18 @@ pass: every "must fail" arm has a control that must pass over the same layout.
   registry rule           a third-party image in a chart -> one ::warning:: line with the count, exit 0; ours and mirror
                           copies, images outside a chart, and the caller's extra owner -> no warning
   control                 an existing image -> passes, nothing printed as FAIL, no warning
+  split keys              `registry` + `repository` + `tag`/`version`/`digest` in one mapping, in any order, with comments,
+                          template lines and other keys between them; a digest is looked up instead of the tag; list items and
+                          sibling mappings are not mixed up; no literal tag, or a templated one -> listed as not checked, exit 0
+  image: with a digest    `host/path:tag@sha256:...` and `host/path@sha256:...` (with or without a host) look up the digest
+  chart references        `repository: oci://...` and https:// are not images
+  quay.io digest          the /v2 manifest path with the anonymous token; an absent digest fails; a tag still uses the tag API
 """
 import contextlib, io, os, re, shutil, sys, tempfile, textwrap
 
 ROOT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else ".")
 WF = os.environ.get("PREFLIGHT_WORKFLOW") or os.path.join(ROOT, ".github", "workflows", "preflight-refs.yaml")
-EXPECTED_ARMS = 45
+EXPECTED_ARMS = 80
 bad, ran = [], 0
 
 text = open(WF, encoding="utf-8").read()
@@ -286,6 +292,191 @@ arm("control: ghcr.io refusing with 401 (a private package) stays a 401 and fail
 code, out, asked = run({"chart/Chart.yaml": CHART, "chart/templates/a.yaml": DEPLOY % "quay.io/acme/x:1.0.0",
                         "chart/templates/b.yaml": DEPLOY % "quay.io/acme/x:1.0.0"}, {"quay.io/acme/x": 404})
 arm("one image named in two files is asked for once, and reported in both", code == 1 and len(asked) == 1 and "a.yaml:4" in out and "b.yaml:4" in out, out + str(asked))
+
+# 9. images written as separate keys: any order, anything between them, a digest ---------------------------------------
+D1, D2 = "sha256:" + "a" * 64, "sha256:" + "b" * 64
+CH = {"chart/Chart.yaml": CHART}
+
+
+def values(text, name="chart/values.yaml"):
+    d = dict(CH)
+    d[name] = text
+    return d
+
+
+FAR = """\
+    image:
+      # the registry is written last, the tag first, with other keys and comments between
+      tag: "1.0.0"
+      pullPolicy: IfNotPresent
+      # a comment
+      {{- if .Values.x }}
+      repository: org/name
+
+      pullSecrets: []
+      a: 1
+      b: 2
+      c: 3
+      d: 4
+      registry: quay.io
+    """
+code, out, asked = run(values(FAR), {"quay.io/org/name": 404})
+arm("split keys far apart and in any order: registry + repository + tag are read as quay.io/org/name:1.0.0",
+    code == 1 and "quay.io/org/name:1.0.0" in asked and "quay.io/org/name:1.0.0" in out, out + str(asked))
+code, out, asked = run(values(FAR))
+arm("control: the same keys, image existing, pass and are asked once", code == 0 and asked == ["quay.io/org/name:1.0.0"], out + str(asked))
+code, out, asked = run(values("image:\n  repository: ghcr.io/org/name\n  a: 1\n  b: 2\n  c: 3\n  d: 4\n  e: 5\n  f: 6\n  tag: 1\n"), {"org/name": 404})
+arm("six keys between repository and tag still pair (the old window was four lines)", code == 1 and "ghcr.io/org/name:1" in asked, out + str(asked))
+code, out, asked = run(values("image:\n  repository: org/name\n  version: 2.0.1\n"), {"org/name": 404})
+arm("`version:` is the tag when there is no `tag:`; no registry and no dotted host is docker.io",
+    code == 1 and "docker.io/org/name:2.0.1" in asked, out + str(asked))
+code, out, asked = run(values("image:\n  repository: nginx\n  tag: 1.27\n  version: 9.9.9\n"))
+arm("control: `tag:` wins over `version:` when both are there", asked == ["docker.io/nginx:1.27"], str(asked))
+code, out, asked = run(values("image:\n  registry: reg.acme.io\n  repository: org/name\n  digest: %s\n" % D1), {"reg.acme.io/org/name": 404})
+arm("registry + repository + digest: the digest is what is looked up, and a missing one fails",
+    code == 1 and asked == ["reg.acme.io/org/name:" + D1] and "org/name@" + D1 in out, out + str(asked))
+code, out, asked = run(values("image:\n  registry: reg.acme.io\n  repository: org/name\n  digest: %s\n" % D1))
+arm("control: the same digest, existing, passes", code == 0 and "FAIL" not in out and asked == ["reg.acme.io/org/name:" + D1], out + str(asked))
+code, out, asked = run(values("image:\n  repository: reg.acme.io/org/name\n  digest: %s\n  tag: 1.0.0\n" % D1), {"1.0.0": 404})
+arm("tag and digest together: the digest is looked up and the tag is not (a tag that moved is not a missing image)",
+    code == 0 and asked == ["reg.acme.io/org/name:" + D1], out + str(asked))
+code, out, asked = run(values("image:\n  repository: reg.acme.io/org/name\n  digest: %s\n  tag: 1.0.0\n" % D1), {D1: 404})
+arm("control: with tag and digest together, an absent digest fails", code == 1, out)
+code, out, asked = run(values("image:\n  repository: busybox\n  digest: %s\n" % D1), {"busybox": 404})
+arm("a bare official name with a digest is looked up on docker.io", code == 1 and asked == ["docker.io/busybox:" + D1], out + str(asked))
+code, out, asked = run(values("image:\n  repository: busybox\n  tag: 1.36\n  digest: {{ .Values.d }}\n"), {"": 404})
+arm("a templated digest is not looked up, and the tag beside it is not used in its place", code == 0 and asked == [], out + str(asked))
+
+code, out, asked = run(values("image:\n  repository: reg.acme.io/org/name\n  tag: v1.0.0@%s\n" % D1), {"v1.0.0": 404})
+arm("`tag: v1.0.0@sha256:...` looks up the digest, not a tag that contains an @", code == 0 and asked == ["reg.acme.io/org/name:" + D1], out + str(asked))
+code, out, asked = run(values("image:\n  repository: reg.acme.io/org/name\n  tag: v1.0.0@%s\n" % D1), {D1: 404})
+arm("control: with `tag: v1.0.0@sha256:...` an absent digest fails, and is shown as repo@digest", code == 1 and "org/name@" + D1 in out, out)
+
+# one mapping is not another
+LISTED = """\
+    sidecars:
+      - repository: reg.acme.io/a/one
+        tag: "1"
+      - repository: reg.acme.io/a/two
+        pullPolicy: Always
+      - tag: "3"
+        repository: reg.acme.io/a/three
+    """
+code, out, asked = run(values(LISTED))
+arm("list items are separate mappings: each takes its own tag, in either order, and none borrows its neighbour's",
+    sorted(asked) == ["reg.acme.io/a/one:1", "reg.acme.io/a/three:3"], str(asked))
+arm("control: the item with no tag of its own is listed as not checked, with file:line", "chart/values.yaml:4" in out and "not checked (1)" in out, out)
+SIBLINGS = """\
+    a:
+      repository: reg.acme.io/a/one
+    b:
+      tag: "3"
+    """
+code, out, asked = run(values(SIBLINGS))
+arm("a repository and a tag under different parents are not paired", asked == [] and "chart/values.yaml:2" in out, out + str(asked))
+code, out, asked = run(values("a:\n  repository: reg.acme.io/a/one\n  b:\n    c: 1\n  tag: \"3\"\n"))
+arm("control: a tag after a deeper child of the same mapping is paired", asked == ["reg.acme.io/a/one:3"], str(asked))
+
+# full image: values with a digest
+code, out, asked = run({**CH, "chart/templates/a.yaml": DEPLOY % ("ghcr.io/acme/x:1.0.0@" + D1)}, {"acme/x": 404})
+arm("image: host/path:tag@sha256 looks up the digest, not the tag", code == 1 and asked == ["ghcr.io/acme/x:" + D1], out + str(asked))
+code, out, asked = run({**CH, "chart/templates/a.yaml": DEPLOY % ("ghcr.io/acme/x:1.0.0@" + D1)}, {"1.0.0": 404})
+arm("control: image: host/path:tag@sha256 passes when only the tag is gone", code == 0 and asked == ["ghcr.io/acme/x:" + D1], out + str(asked))
+code, out, asked = run({**CH, "chart/templates/a.yaml": DEPLOY % ("ghcr.io/acme/x@" + D1)}, {D1: 404})
+arm("image: host/path@sha256 looks up the digest, and a missing one fails", code == 1 and asked == ["ghcr.io/acme/x:" + D1] and "x@" + D1 in out, out + str(asked))
+code, out, asked = run({**CH, "chart/templates/a.yaml": DEPLOY % ("ghcr.io/acme/x@" + D1)})
+arm("control: image: host/path@sha256, existing, passes", code == 0 and "FAIL" not in out, out)
+code, out, asked = run({**CH, "chart/templates/a.yaml": DEPLOY % ('"bitnami/kubectl@%s"' % D1)}, {"bitnami/kubectl": 404})
+arm("image: org/name@sha256 with no registry host is docker.io", code == 1 and asked == ["docker.io/bitnami/kubectl:" + D1], out + str(asked))
+code, out, asked = run({**CH, "chart/templates/a.yaml": DEPLOY % ("nginx@" + D1)}, {"nginx": 404})
+arm("image: name@sha256 is the Docker Hub official image", code == 1 and asked == ["docker.io/nginx:" + D1], out + str(asked))
+code, out, asked = run({**CH, "chart/templates/a.yaml": "x: see ghcr.io/acme/x@" + D1 + " for details\n"})
+arm("a digest reference in prose is read like a tag reference in prose (any host/path@sha256)", asked == ["ghcr.io/acme/x:" + D1], str(asked))
+code, out, asked = run({**CH, "chart/templates/a.yaml": "x: see acme/x@" + D1 + " for details\n"}, {"": 404})
+arm("control: the same digest with no registry host, in prose, is ignored", asked == [], str(asked))
+
+# not checked
+NC = """\
+    a:
+      repository: reg.acme.io/a/none
+    b:
+      repository: reg.acme.io/a/tpl
+      tag: {{ .Chart.AppVersion }}
+    c:
+      repository: reg.acme.io/a/tpl2
+      digest: "{{ .Values.d }}"
+    d:
+      repository: reg.acme.io/a/empty
+      tag: ""
+    e:
+      repository: {{ .Values.repo }}
+      tag: "1"
+    f:
+      repository: reg.acme.io/a/ok
+      tag: "1"
+    """
+code, out, asked = run(values(NC), {"": 404})
+nc = out.split("image mappings not checked")[1].split("image references")[0] if "image mappings not checked" in out else ""
+arm("a mapping with no tag, a templated tag or digest, an empty tag, or a templated repository is listed as not checked, "
+    "with file:line and the reason, and the run does not fail on it",
+    code == 1 and "(5)" in nc and all(("chart/values.yaml:%d" % n) in nc for n in (2, 4, 7, 10, 13)) and "templated" in nc and "no literal" in nc, out)
+arm("control: the same file's literal mapping is looked up, and is not in the list",
+    asked == ["reg.acme.io/a/ok:1"] and "a/ok" not in nc, out + str(asked))
+code, out, asked = run(values(NC.split("    f:")[0]), {"": 404})
+arm("control: with only unresolvable mappings the run exits 0, warns that it proves nothing, and still lists them",
+    code == 0 and asked == [] and "proves nothing" in out and "(5)" in out, out)
+
+# chart references are not images
+code, out, asked = run({"chart/Chart.yaml": CHART + "dependencies:\n  - name: dep\n    version: 1.2.3\n    repository: oci://ghcr.io/acme\n",
+                        "chart2/Chart.yaml": CHART + "dependencies:\n  - name: old\n    version: 1.0.0\n    repository: https://charts.acme.io\n",
+                        "chart/values.yaml": "chart:\n  repository: oci://ghcr.io/acme/charts\n  version: 1.2.3\n  name: dep\n"
+                        "other:\n  repository: https://charts.acme.io\n  version: 4.5.6\n"})
+arm("repository: oci:// and https:// (in values or Chart.yaml) are chart references: not an image, not listed, not warned about",
+    "not checked (0)" in out and "third-party" not in out and "docker.io" not in " ".join(asked), out + str(asked))
+arm("control: the dependency is still resolved as a chart", "ghcr.io/acme/dep:1.2.3" in asked and "ghcr.io/acme/charts/dep:1.2.3" in asked, str(asked))
+
+# Helm template actions between the keys
+code, out, asked = run(values("image:\n  repository: reg.acme.io/a/x\n  {{- if .Values.pin }}\n  tag: \"1\"\n  {{- end }}\n"))
+arm("{{ }} lines on their own between the keys do not end the mapping", asked == ["reg.acme.io/a/x:1"], str(asked))
+
+# the real registry_get, quay.io by digest -----------------------------------------------------------------------------
+def quay(status_after_token, digest=True):
+    ns = {"__name__": "preflight_under_test"}
+    exec(compile(SRC, WF, "exec"), ns)
+    seen = []
+
+    class Resp(_io.BytesIO):
+        status = 200
+
+    def fake(req, timeout=None):
+        url = req if isinstance(req, str) else req.full_url
+        seen.append(url)
+        if "/api/v1/" in url:
+            return Resp(_json.dumps({"tags": [{"name": "1"}]}).encode())
+        if "/manifests/" not in url:
+            return Resp(_json.dumps({"token": "anon"}).encode())
+        if req.get_header("Authorization") == "Bearer anon":
+            if status_after_token == 200:
+                return Resp(b"{}")
+            raise urllib.error.HTTPError(url, status_after_token, "no", {}, None)
+        raise urllib.error.HTTPError(url, 401, "no", {"WWW-Authenticate": BEARER}, None)
+
+    real, urllib.request.urlopen = urllib.request.urlopen, fake
+    try:
+        return ns["registry_get"]("quay.io", "acme/x", D1 if digest else "1.0"), seen
+    finally:
+        urllib.request.urlopen = real
+
+
+code, seen = quay(200)
+arm("quay.io by digest: the /v2 manifest path and the anonymous token handshake, not the tag API",
+    code == 200 and len(seen) == 3 and "/v2/acme/x/manifests/" + D1 in seen[0] and not any("/api/v1/" in u for u in seen), "%s %s" % (code, seen))
+code, seen = quay(404)
+arm("quay.io by digest: a digest the registry does not have is a 404, so it fails", code == 404, "%s %s" % (code, seen))
+code, seen = quay(401)
+arm("quay.io by digest: still 401 after the token (private) is a failure too", code == 401, "%s %s" % (code, seen))
+code, seen = quay(200, digest=False)
+arm("control: quay.io by tag still goes to the tag API, which does not need a token", code == 200 and len(seen) == 1 and "/api/v1/repository/acme/x/tag/" in seen[0], "%s %s" % (code, seen))
 
 print("arms: %d of %d" % (ran, EXPECTED_ARMS))
 if ran != EXPECTED_ARMS:

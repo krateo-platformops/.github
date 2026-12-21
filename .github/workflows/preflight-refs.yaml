@@ -72,6 +72,12 @@ jobs:
           are not valid YAML, and the references live in printf blocks and doc comments as often as in
           values. Matching text finds them all.
 
+          An image written as separate keys (`registry`, `repository`, and `tag`, `version` or `digest`, in any
+          order, with comments or other keys between them) is read from its indentation, see image_mappings().
+          A digest, written either way, is what is looked up: a registry resolves `repo@sha256:...`, and the tag
+          beside it may have moved. A mapping that names a repository but no literal tag, version or digest cannot
+          be looked up: it is listed as not checked, with file:line and the reason, and never fails the run.
+
           Exit 1 if any reference is unresolvable. A third-party runtime image in a chart (outside our
           registries) only prints a ::warning:: and never changes the exit code.
           """
@@ -81,12 +87,15 @@ jobs:
 
           # oci://host/path/chart  — the chart's version is looked for nearby (see pair_version)
           OCI = re.compile(r'oci://([a-z0-9.-]+)/([a-zA-Z0-9._/-]+)')
-          # host/path:tag — an image. Requires a dot in the host so `foo/bar:baz` in prose is skipped.
-          IMG = re.compile(r'\b([a-z0-9-]+(?:\.[a-z0-9-]+)+)/([a-zA-Z0-9._/-]+):([a-zA-Z0-9._-]+)\b')
-          # `image: name:tag` / `image: org/name:tag` with no registry host (Docker Hub). IMG needs a dot in
-          # the host, so these were skipped without a word. Anchored on a real `image:` key, never on prose,
-          # so `foo/bar:baz` in a description or comment is not a reference.
-          BARE_IMG = re.compile(r'^\s*(?:-\s+)?image:\s*["\']?([a-z0-9_-]+(?:/[a-z0-9._-]+)?):([a-zA-Z0-9._-]+)(?:@sha256:[a-f0-9]+)?["\']?\s*(?:#.*)?$')
+          # One grammar for an image reference, `[host/]path[:tag][@digest]`, with a tag or a digest. IMG finds it anywhere in
+          # text and so requires a dotted host: `foo/bar:baz` in prose is skipped. IMAGE_LINE reads the value of a real `image:`
+          # key, where the host may be left out (Docker Hub), so it never matches prose.
+          HOST = r'[a-z0-9-]+(?:\.[a-z0-9-]+)+'
+          DIGEST = r'sha256:[a-f0-9]{16,}'
+          TAIL = r'(?=[:@])(?::([a-zA-Z0-9._-]*[a-zA-Z0-9]))?(?:@(' + DIGEST + r'))?'
+          IMG = re.compile(r'\b(' + HOST + r')/([a-zA-Z0-9._/-]+)' + TAIL)
+          IMAGE_LINE = re.compile(r'^\s*(?:-\s+)?image:\s*["\']?(?:(' + HOST + r')/)?([a-z0-9][a-z0-9._/-]*)' + TAIL +
+                                  r'["\']?\s*(?:#.*)?$')
           # A whole Helm comment, open to close. An opener that is never closed, or that is followed by another
           # opener, is prose about comments and hides nothing: treating it as open would skip the rest of the file.
           HELM_COMMENT = re.compile(r'\{\{-?\s*/\*(?:(?!\{\{-?\s*/\*).)*?\*/\s*-?\}\}', re.S)
@@ -114,6 +123,11 @@ jobs:
                   return True
               seg = path.split("/", 1)[0] if path else ""
               return seg in PLACEHOLDER_ORGS
+
+
+          def show(host, path, ref):
+              """host/path:tag, or host/path@sha256:... when the reference is a digest."""
+              return "%s/%s%s%s" % (host, path, "@" if re.fullmatch(DIGEST, ref) else ":", ref)
 
 
           def ghcr_token(repo):
@@ -173,10 +187,12 @@ jobs:
                       tok = ""
                   auth = {"Authorization": "Bearer " + tok} if tok else {}
                   base = "https://registry-1.docker.io/v2"
-              elif host == "quay.io":
+              elif host == "quay.io" and not re.fullmatch(DIGEST, ref):
                   # quay's /v2 manifest endpoint returns 401 for an ABSENT tag as often as 404, which is
                   # indistinguishable from "needs auth". Its tag API is authoritative and anonymous, so
-                  # ask it directly: a tag either is in the active-tag list or it is not.
+                  # ask it directly: a tag either is in the active-tag list or it is not. A DIGEST has no
+                  # such listing, so it goes down the /v2 path below, where the anonymous-token handshake
+                  # turns the 401 into a real answer: 200 if the manifest exists, 404 if it does not.
                   try:
                       u = "https://quay.io/api/v1/repository/%s/tag/?specificTag=%s&onlyActiveTags=true" % (repo, ref)
                       with urllib.request.urlopen(u, timeout=TIMEOUT) as r:
@@ -185,7 +201,7 @@ jobs:
                       return e.code
                   except Exception:
                       return 0
-              else:  # other anonymous-friendly registries
+              else:  # other anonymous-friendly registries, and quay.io for a digest
                   auth = {}
                   base = "https://%s/v2" % host
 
@@ -254,59 +270,115 @@ jobs:
               return None
 
 
-          REPO_LINE = re.compile(r'^\s*repository:\s*["\']?([a-zA-Z0-9][a-zA-Z0-9._/-]*)["\']?\s*(?:#.*)?$')
-          TAG_LINE = re.compile(r'^\s*tag:\s*["\']?([a-zA-Z0-9][a-zA-Z0-9._-]*)["\']?\s*(?:#.*)?$')
-          REG_LINE = re.compile(r'^\s*registry:\s*["\']?([a-zA-Z0-9._-]*)["\']?\s*(?:#.*)?$')
+          # A `key: value` line, with its indentation and whether a `- ` opens it. The value is cut at an inline comment.
+          KEY_LINE = re.compile(r'^(\s*)((?:-\s+)*)([A-Za-z_][A-Za-z0-9_.-]*):(?:\s+(.*?))?\s*$')
+          IMAGE_NAME = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._/-]*$')
 
 
-          def split_image(lines, idx):
-              """Pair a `repository:` line with its neighbouring `tag:` (and optional `registry:`).
+          def scalar(raw):
+              """The text of a YAML scalar value: quotes and an inline comment removed. A block or flow value gives ''."""
+              raw = (raw or "").strip()
+              if raw[:1] in ("'", '"'):
+                  end = raw.find(raw[0], 1)
+                  return raw[1:end] if end > 0 else raw[1:]
+              raw = re.split(r'\s#', raw, maxsplit=1)[0].strip()
+              return "" if raw[:1] in ("|", ">", "{", "[", "#", "&", "*", "!") and "{{" not in raw else raw
 
-              This is the DOMINANT way Helm charts declare images:
+
+          def image_mappings(lines):
+              """Images written as separate keys, which is how Helm values declare most of them:
 
                   image:
-                    repository: ghcr.io/org/name
-                    tag: "1.2.3"
+                    registry: quay.io        # optional
+                    repository: org/name
+                    tag: "1.2.3"             # or `version:`, or `digest: sha256:...`
 
-              The single-line matcher never sees these, which is not a corner case — it is most
-              charts. It cost a real miss: nutanix-v4-proxy referenced
-              ghcr.io/krateo-blueprints/nutanix-v4-proxy, an image that does not exist, and the
-              check reported "all references resolve" because it found nothing to check.
+              Templates are not valid YAML, so there is no parser: a line is a key by its shape, and the keys of one mapping
+              are the lines that share the key's column, from its first line (the `- ` that opens a list item, or the
+              nearest line indented less) to the next line indented less. Whatever lies between them does not matter:
+              comments, other keys, deeper children, `{{ ... }}` lines on their own. Order does not matter either.
+
+              Yields (line number, host, path, ref, reason). Either ref is the literal thing to look up, a tag or a digest
+              (a digest wins: the registry resolves it, and the tag beside it may have moved), or reason says why none is.
+              A `repository` that is a URL (`oci://`, `https://`) is a chart reference, left to the OCI matcher.
               """
-              m = REPO_LINE.match(lines[idx])
-              if not m:
-                  return None
-              repo = m.group(1)
-              if repo.startswith("oci://") or SKIP.search(lines[idx]):
-                  return None            # chart dependency, handled by the OCI matcher
-              tag = registry = None
-              for off in (1, 2, 3, -1, -2, -3, 4, -4):
-                  j = idx + off
-                  if not (0 <= j < len(lines)):
+              info = []
+              for ln in lines:
+                  m = KEY_LINE.match(ln)
+                  if m:
+                      info.append((len(m.group(1)), bool(m.group(2)), len(m.group(1)) + len(m.group(2)), m.group(3), m.group(4)))
+                  elif not ln.strip() or ln.lstrip().startswith("#") or re.match(r'^\s*\{\{.*\}\}\s*$', ln):
+                      info.append(None)                    # blank, comment, or a template action alone: transparent
+                  else:
+                      info.append((len(ln) - len(ln.lstrip()), False, None, None, None))   # some other text: has an indent only
+
+              for i, e in enumerate(info):
+                  if not e or e[3] != "repository":
                       continue
-                  if tag is None:
-                      t = TAG_LINE.match(lines[j])
-                      if t and not SKIP.search(t.group(1)):
-                          tag = t.group(1)
-                  if registry is None:
-                      r = REG_LINE.match(lines[j])
-                      if r is not None:
-                          registry = r.group(1)
-              if not tag:
-                  return None                     # no resolvable tag -> cannot check, skip
-              if registry:
-                  host, path = registry, repo
-              elif "/" in repo and "." in repo.split("/")[0]:
-                  host, path = repo.split("/", 1)  # repository already carries the host
-              else:
-                  host, path = "docker.io", repo   # bare name -> Docker Hub (library/ added later)
-              return host, path, tag
+                  col, dash, kcol = e[0], e[1], e[2]
+                  keys = {}
+
+                  def take(j):
+                      keys.setdefault(info[j][3], []).append((scalar(info[j][4]), j + 1))
+
+                  take(i)
+                  if not dash:                             # up to the line that opens this mapping
+                      for j in range(i - 1, -1, -1):
+                          f = info[j]
+                          if not f:
+                              continue
+                          if f[3] is not None and f[2] == kcol:
+                              take(j)
+                              if f[1]:
+                                  break
+                          elif f[0] < kcol:
+                              break
+                  for j in range(i + 1, len(info)):        # down to the first line indented less, or the next list item
+                      f = info[j]
+                      if not f:
+                          continue
+                      if f[3] is not None and f[2] == kcol and not f[1]:
+                          take(j)
+                      elif f[0] < kcol:
+                          break
+                  repo, line = keys["repository"][0]
+                  if not repo or "://" in repo or repo.startswith(("@", "/")):
+                      continue                             # empty or a URL: a chart repository, not an image
+                  regs = [v for v, _ in keys.get("registry", []) if v]
+                  if SKIP.search(repo) or not IMAGE_NAME.match(repo) or any(SKIP.search(r) for r in regs):
+                      yield line, None, None, None, "templated or non-literal repository or registry"
+                      continue
+                  if regs:
+                      host, path = regs[0], repo
+                  elif "/" in repo and "." in repo.split("/")[0]:
+                      host, path = repo.split("/", 1)      # the repository already carries the host
+                  else:
+                      host, path = "docker.io", repo       # a bare name is Docker Hub (library/ is added later)
+                  digests = [v for v, _ in keys.get("digest", []) if v]
+                  tags = [v for v, _ in keys.get("tag", []) if v] or [v for v, _ in keys.get("version", []) if v]
+                  if digests:
+                      wanted, kind = digests, "digest"
+                  elif tags:
+                      wanted, kind = tags, "tag"
+                  else:
+                      yield line, None, None, None, "no literal tag, version or digest (the chart's default applies)"
+                      continue
+                  for v in wanted:
+                      pinned = re.fullmatch(r'[^@\s]+@(' + DIGEST + ')', v)    # `tag: 1.2.3@sha256:...` pins by digest too
+                      what, v = ("digest", pinned.group(1)) if pinned else (kind, v)
+                      if SKIP.search(v) or (what == "digest" and not re.fullmatch(DIGEST, v)):
+                          yield line, None, None, None, "templated or non-literal %s %r" % (what, v)
+                      else:
+                          yield line, host, path, v, None
 
 
-          def scan(root):
+          def scan(root, unchecked=None):
               """Returns (charts, images, runtime): `runtime` is the subset of `images` that sits inside a chart
-              (a directory tree rooted at a Chart.yaml) and outside its ci/ and test directories."""
+              (a directory tree rooted at a Chart.yaml) and outside its ci/ and test directories. An image is
+              (host, path, ref, file, line); `ref` is a tag, or `sha256:...` when a digest is what gets looked up.
+              `unchecked`, when given, collects (file, line, reason) for each image mapping that cannot be looked up."""
               charts, images, runtime = set(), set(), set()
+              unchecked = unchecked if unchecked is not None else []
               chart_roots = []
               for dirpath, dirnames, filenames in os.walk(root):
                   # `charts/` is skipped only INSIDE a chart, where it holds vendored dependencies. A
@@ -336,6 +408,17 @@ jobs:
                       rel = os.path.relpath(p, root)
                       inside_chart = any(dirpath == r or dirpath.startswith(r + os.sep) for r in chart_roots) \
                           and "/ci/" not in "/" + rel_dir
+                      def add(host, path, ref, ln):
+                          images.add((host, path, ref, rel, ln))
+                          if inside_chart:
+                              runtime.add((host, path, ref, rel, ln))
+
+                      if fn != "Chart.yaml":               # its `repository:` lines are chart dependencies
+                          for ln, host, path, ref, why in image_mappings(lines):
+                              if why:
+                                  unchecked.append((rel, ln, why))
+                              elif not is_placeholder_ref(host, path):
+                                  add(host, path, ref, ln)
                       for i, line in enumerate(lines):
                           for m in OCI.finditer(line):
                               host, path = m.group(1), m.group(2).rstrip('"\'/,')
@@ -364,20 +447,21 @@ jobs:
                                   path = path + "/" + nm
                               if ver and not is_placeholder_ref(host, path):
                                   charts.add((host, path, ver, rel, i + 1))
-                          sp = split_image(lines, i)
-                          if sp and not is_placeholder_ref(sp[0], sp[1]):
-                              images.add((sp[0], sp[1], sp[2], rel, i + 1))
-                              if inside_chart:
-                                  runtime.add((sp[0], sp[1], sp[2], rel, i + 1))
-                          bm = BARE_IMG.match(line)
-                          if bm and not SKIP.search(bm.group(1) + ":" + bm.group(2)) \
-                                  and not ("/" not in bm.group(1) and bm.group(2) in LOCAL_TAGS) \
-                                  and not is_placeholder_ref("docker.io", bm.group(1)):
-                              images.add(("docker.io", bm.group(1), bm.group(2), rel, i + 1))
-                              if inside_chart:
-                                  runtime.add(("docker.io", bm.group(1), bm.group(2), rel, i + 1))
+                          bm = IMAGE_LINE.match(line)
+                          if bm:
+                              host, path, ref = bm.group(1), bm.group(2), bm.group(4) or bm.group(3)
+                              bare = host is None
+                              host = host or "docker.io"
+                              # Without a registry host only a Docker Hub name counts: `org/name`, no dots in the first part.
+                              if bare and ("." in path.split("/")[0] or path.count("/") > 1):
+                                  ref = None
+                              if ref and not SKIP.search(path + ":" + ref) and not is_placeholder_ref(host, path) \
+                                      and not (bare and "/" not in path and ref in LOCAL_TAGS):
+                                  add(host, path, ref, i + 1)
                           for m in IMG.finditer(line):
-                              host, path, tag = m.group(1), m.group(2), m.group(3)
+                              host, path, ref = m.group(1), m.group(2), m.group(4) or m.group(3)
+                              if not ref:
+                                  continue
                               if SKIP.search(m.group(0)) or host.endswith((".krateo.dev", ".svc")):
                                   continue
                               # A web link, not an image. `https://wiki.xen.org/wiki/Bus:Device.Function`
@@ -392,9 +476,7 @@ jobs:
                                   continue
                               if is_placeholder_ref(host, path):
                                   continue
-                              images.add((host, path, tag, rel, i + 1))
-                              if inside_chart:
-                                  runtime.add((host, path, tag, rel, i + 1))
+                              add(host, path, ref, i + 1)
               return charts, images, runtime
 
 
@@ -433,13 +515,14 @@ jobs:
               for host, path, tag, rel, ln in sorted(runtime):
                   full = "%s/%s" % (host, path)
                   if not any(full.startswith(o) for o in ours):
-                      out.setdefault("%s:%s" % (full, tag), []).append("%s:%d" % (rel, ln))
+                      out.setdefault(show(host, path, tag), []).append("%s:%d" % (rel, ln))
               return out
 
 
           def main():
               root = sys.argv[1] if len(sys.argv) > 1 else "."
-              charts, images, runtime = scan(root)
+              unchecked = []
+              charts, images, runtime = scan(root, unchecked)
               own = own_charts(root)
               codes = {}
 
@@ -453,7 +536,7 @@ jobs:
               bad, waiting = [], 0
               if not charts and not images:
                   # Not a failure (a repository may have none), but never silent: "all references resolve" over
-                  # nothing says nothing. Images with no literal tag (a chart's appVersion) are not seen here.
+                  # nothing says nothing. Images with no literal tag (a chart's appVersion) are listed above, not looked up.
                   print("::warning::preflight-refs found no chart or image reference to check, so it proves nothing")
 
               print("chart references (%d)" % len(charts))
@@ -470,13 +553,18 @@ jobs:
                       bad.append(("chart", "%s/%s:%s" % (host, path, ver), rel, ln, code))
 
               print()
+              print("image mappings not checked (%d)" % len(set(unchecked)))
+              for rel, ln, why in sorted(set(unchecked)):
+                  print("  %s:%d  %s" % (rel, ln, why))
+
+              print()
               print("image references (%d)" % len(images))
               for host, path, tag, rel, ln in sorted(images):
                   code = status(host, path, tag)
                   ok = code == 200
-                  print("  %-4s %s/%s:%s   (%s:%d)" % ("OK" if ok else "FAIL", host, path, tag, rel, ln))
+                  print("  %-4s %s   (%s:%d)" % ("OK" if ok else "FAIL", show(host, path, tag), rel, ln))
                   if not ok:
-                      bad.append(("image", "%s/%s:%s" % (host, path, tag), rel, ln, code))
+                      bad.append(("image", show(host, path, tag), rel, ln, code))
 
               # Registry rule, WARNING ONLY: it never changes the exit code. Charts should pull our
               # copy under ghcr.io/krateo-platformops/mirror/, not a publisher's registry.
