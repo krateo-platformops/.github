@@ -20,9 +20,15 @@ absent from the listing; cert-replay-hop appears once in the same listing, so th
 B\\A is a FINDING. A\\B is a NOTE (counted) when the package is linked to a readable repo, because the rule is
 still applied through the link; it is a FINDING when the package is unlinked (unauditable). No cause for the omission is asserted.
 
-AUTH: one short-lived GitHub App installation token per org (VISIBILITY_AUDIT_TOKEN_<ORG>), read-only
-(metadata + packages); the audit never writes. A missing, rejected (401: expired/revoked) or insufficiently
+AUTH: two credentials. One short-lived GitHub App installation token per org (VISIBILITY_AUDIT_TOKEN_<ORG>),
+read-only, for repositories and their contents. VISIBILITY_AUDIT_PACKAGES_TOKEN, a classic token, for
+/orgs/<org>/packages ONLY: GitHub refuses App tokens there with HTTP 400 (#177). The audit never writes. A missing, rejected (401: expired/revoked) or insufficiently
 scoped (403) credential is an AUTH failure: exit 2, named in the summary.
+
+PRIVATE NAMES. This audit runs in a PUBLIC repository, so its log, summary and map are public. A row that names a
+private package or repository is withheld and counted by kind; the map and the baseline identify every package
+by a keyed hash and carry a name only when the package is public. For the names, run it locally with
+--show-private-names (refused inside GitHub Actions).
 
 EXIT CODES: 0 clean, 1 findings (rule breaks), 2 broken measurement or invalid input. 2 wins over 1:
 a broken audit must never read as a clean estate, and an estate with findings it could not fully
@@ -31,7 +37,10 @@ an unreadable allowlist/window file, an allowlist entry with no reason, a window
 `changes`: a missing or unreadable baseline is "NO BASELINE" and exit 2, never "no changes".
 """
 import argparse
+import collections
 import datetime
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -57,6 +66,10 @@ class AuthBroken(Broken):
     authenticate must never look like a clean estate."""
 
 
+PACKAGES_TOKEN_ENV = "VISIBILITY_AUDIT_PACKAGES_TOKEN"
+PACKAGES_API = re.compile(r"/orgs/[^/?]+/packages(?:[/?]|$)")
+
+
 def token_env(org):
     return "VISIBILITY_AUDIT_TOKEN_" + org.upper().replace("-", "_")
 
@@ -65,8 +78,9 @@ def token_env(org):
 class Client:
     """The only thing that touches the network. Tests substitute a fake with the same four methods."""
 
-    def __init__(self, tokens, api="https://api.github.com", raw="https://raw.githubusercontent.com"):
+    def __init__(self, tokens, api="https://api.github.com", raw="https://raw.githubusercontent.com", packages_token=""):
         self.tokens, self.api, self.rawhost = tokens, api.rstrip("/"), raw.rstrip("/")
+        self.packages_token = packages_token
         self.calls = 0
 
     def token_for(self, org):
@@ -75,15 +89,23 @@ class Client:
             raise AuthBroken("AUTH: no credential for %s (%s is empty or unset; the App token for that org was not minted)" % (org, token_env(org)))
         return t
 
+    def credential(self, url, org):
+        """The packages token goes to the packages endpoint of the API host and nowhere else: it can also publish."""
+        if url.startswith(self.api + "/") and PACKAGES_API.match(url[len(self.api):]):
+            if not self.packages_token:
+                raise AuthBroken("AUTH: no packages credential for %s (%s is empty or unset)" % (org, PACKAGES_TOKEN_ENV))
+            return self.packages_token
+        return self.token_for(org)
+
     def _auth(self, org, st, body):
         """401 = the credential was REJECTED (expired or revoked); 403 'not accessible' = INSUFFICIENT SCOPE."""
         if st == 401:
             raise AuthBroken("AUTH: the credential for %s was REJECTED (HTTP 401: expired or revoked)" % org)
         if st == 403 and "rate limit" not in body.lower():
-            raise AuthBroken("AUTH: the credential for %s is INSUFFICIENTLY SCOPED (HTTP 403: %s)" % (org, body[:100]))
+            raise AuthBroken("AUTH: the credential for %s is INSUFFICIENTLY SCOPED (HTTP 403: %s)" % (org, body))
 
     def _req(self, url, org, data=None):
-        h = {"Authorization": "Bearer " + self.token_for(org), "Accept": "application/vnd.github+json",
+        h = {"Authorization": "Bearer " + self.credential(url, org), "Accept": "application/vnd.github+json",
              "User-Agent": "krateo-visibility-audit"}
         r = urllib.request.Request(url, data=data, headers=h)
         try:
@@ -101,7 +123,7 @@ class Client:
         st, body = self._req(self.api + path, org)
         self._auth(org, st, body)
         if st not in (200, 404):
-            raise Broken("GET %s -> HTTP %s (%s)" % (path, st, body[:120]))
+            raise Broken("GET %s -> HTTP %s (%s)" % (path, st, body))
         try:
             return st, json.loads(body)
         except ValueError:
@@ -129,7 +151,7 @@ class Client:
             raise Broken("graphql -> HTTP %s" % st)
         d = json.loads(body)
         if d.get("errors") or not d.get("data"):
-            raise Broken("graphql errors: %s" % str(d.get("errors"))[:200])
+            raise Broken("graphql errors: %s" % str(d.get("errors")))
         return d["data"]
 
     def raw(self, org, repo, path):
@@ -258,6 +280,12 @@ class Report:
     def __init__(self):
         self.findings, self.notes, self.failures = [], [], []
         self.counts = {}
+        # org -> names that must not be printed: anything not KNOWN to be public, recorded before it can reach a message.
+        self.private = {}
+
+    def hide(self, org, name):
+        if name:
+            self.private.setdefault(org, set()).add(name)
 
     def rc(self):
         return BROKEN if self.failures else (FINDINGS if self.findings else OK)
@@ -274,7 +302,10 @@ def audit_org(client, org, allow, windows, now, rep):
         if isinstance(r.get("private"), bool):
             rv[r["name"]] = "private" if r["private"] else "public"
         else:
+            rep.hide(org, r.get("name"))
             rep.failures.append("%s/%s: repository visibility is UNDETERMINABLE (no boolean `private`); not defaulted" % (org, r.get("name")))
+        if rv.get(r["name"]) != "public":
+            rep.hide(org, r["name"])
     c["repos"] = len(repos)
 
     listing = client.paginate("/orgs/%s/packages?package_type=container" % org)
@@ -283,6 +314,15 @@ def audit_org(client, org, allow, windows, now, rep):
         return {}
     A = {p["name"]: p for p in listing}
     c["A"] = len(A)
+
+    def hide_package(p):
+        if p.get("visibility") != "public":
+            rep.hide(org, p["name"])
+        link = (p.get("repository") or {}).get("name")
+        if link and rv.get(link) != "public":
+            rep.hide(org, link)
+    for p in listing:
+        hide_package(p)
 
     # Source B: candidates from repo names and Chart.yaml chart names.
     cand = {}  # package name -> (derived repo, chart version or None)
@@ -293,6 +333,8 @@ def audit_org(client, org, allow, windows, now, rep):
             name, ver = chart_fields(client.raw(org, r, p))
             if name:
                 cand["charts/" + name] = (r, ver)
+                if rv[r] != "public" and (A.get("charts/" + name) or {}).get("visibility") != "public":
+                    rep.hide(org, "charts/" + name)
     # B is probed only where A cannot vouch: a derived name the listing already holds exists by the listing's
     # own testimony, and the diff only needs a GET for a derived name the listing does NOT hold (that GET is
     # the whole point of B). This keeps a run to hundreds of calls, not one per chart.
@@ -301,6 +343,7 @@ def audit_org(client, org, allow, windows, now, rep):
         st, obj = client.get("/orgs/%s/packages/container/%s" % (org, urllib.parse.quote(name, safe="")))
         if st == 200:
             B[name] = obj
+            hide_package(dict(obj, name=name))
     c["B"] = len(B)
 
     a_minus_b, b_minus_a = sorted(set(A) - set(B)), sorted(set(B) - set(A))
@@ -394,7 +437,40 @@ def run_audit(client, orgs, allow, windows, now):
     return rep, full
 
 
-def summary(rep, calls=None):
+NAME = re.compile(r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*")
+# The only labels a withheld row may keep. Anything else is "failure": a label must not be able to carry a name.
+KIND = re.compile(r"SOURCE DIFF A\\B \(UNLINKED\)|SOURCE DIFF B\\A|A\\B \(linked\)|LEAK|MISMATCH|ALLOWED|EXPECTED")
+
+
+def names_private(rep, row):
+    """The org whose private name this row carries, or None. Whole path segments, percent-decoded (API URLs)."""
+    segs = [t.strip(".").split("/") for t in NAME.findall(urllib.parse.unquote(row))]
+    for org, names in rep.private.items():
+        if any(org in seg for seg in segs) and any("/".join(seg[i:j]) in names for seg in segs
+                                                  for i in range(len(seg)) for j in range(i + 1, len(seg) + 1)):
+            return org
+    return None
+
+
+def cut(row):
+    """Shorten only when printing: a name cut in half would no longer be recognised as private."""
+    return row if len(row) <= 600 else row[:600] + " ..."
+
+
+def public_rows(rep, rows):
+    out, held = [], collections.Counter()
+    for r in rows:
+        org = names_private(rep, r)
+        if org is None:
+            out.append(r)
+        else:
+            kind = KIND.match(r)
+            held[(kind.group(0) if kind else "failure", org)] += 1
+    return out + ["%s %s: %d private, names withheld (run the audit locally with --show-private-names)" % (k, o, n)
+                  for (k, o), n in sorted(held.items())]
+
+
+def summary(rep, calls=None, show_private=False):
     t = {k: sum(c[k] for c in rep.counts.values()) for k in ("repos", "A", "B", "A-B", "A-B unlinked", "B-A")}
     rc = rep.rc()
     head = {0: "PASS", 1: "FINDINGS (rule breaks)", 2: "MEASUREMENT FAILURE (exit 2: the audit itself is broken)"}[rc]
@@ -408,12 +484,30 @@ def summary(rep, calls=None):
         L.append("| %s | %d | %d | %d | %d | %d | %d |" % (o, c["repos"], c["A"], c["B"], c["A-B"], c["A-B unlinked"], c["B-A"]))
     for title, rows in (("Measurement failures (exit 2)", rep.failures), ("Findings (exit 1)", rep.findings), ("Notes", rep.notes)):
         if rows:
-            L += ["", "### " + title] + ["- " + r for r in rows]
+            L += ["", "### " + title] + ["- " + cut(r) for r in (rows if show_private else public_rows(rep, rows))]
     auth = [f for f in rep.failures if f.find("AUTH:") >= 0]
     L.insert(2, "Authentication: %s." % ("%d org(s) could NOT authenticate (no, rejected or insufficiently scoped credential); this is exit 2, not a clean estate" % len(auth)
                                          if auth else "every org authenticated"))
     L += ["", "RESULT: exit %d" % rc]
     return "\n".join(L)
+
+
+# ---------------------------------------------------------------- the map that leaves this process
+def public_map(full, secret):
+    """`full` without private names. Every package is identified by a keyed hash, so a visibility flip still lines up."""
+    if not secret:
+        raise Broken("no key to hash package names with (%s is empty); the map is not written" % PACKAGES_TOKEN_ENV)
+    key = hmac.new(secret.encode(), b"visibility-audit names v1", hashlib.sha256).digest()
+
+    def h(s):
+        return hmac.new(key, s.encode(), hashlib.sha256).hexdigest()[:20]
+    pk = {}
+    for name, v in full.items():
+        e = {"org": name.split("/", 1)[0], "visibility": v["visibility"], "version": v["version"]}
+        if v["visibility"] == "public":
+            e["name"] = name
+        pk[h(name)] = e
+    return {"schema": 2, "key": h("key id"), "packages": pk}
 
 
 # ---------------------------------------------------------------- change over time
@@ -424,28 +518,35 @@ def run_changes(baseline_path, current_path):
         m = d.get("packages") if isinstance(d, dict) else None
         if not isinstance(m, dict) or not m:
             raise Broken("%s %s has no packages" % (what, path))
-        return m
+        if d.get("schema") != 2 or not d.get("key"):
+            raise Broken("%s %s is not a schema 2 map" % (what, path))
+        return d["key"], m
     try:
-        base = load(baseline_path, "baseline")
+        bkey, base = load(baseline_path, "baseline")
     except Broken as e:
         return BROKEN, ["NO BASELINE: %s. This is NOT 'no changes'; seed one with the dispatch input." % e]
     try:
-        cur = load(current_path, "current map")
+        ckey, cur = load(current_path, "current map")
     except Broken as e:
         return BROKEN, ["MEASUREMENT FAILED: %s" % e]
+    if bkey != ckey:
+        return BROKEN, ["NOT COMPARABLE: PACKAGES_TOKEN changed since the baseline, so package hashes no longer match. "
+                        "This is NOT 'no changes'; seed the baseline again with the dispatch input."]
+
+    def shown(e):
+        return e["name"] if e.get("name") else "a private package in %s" % e["org"]
     lines, bad = [], 0
-    for k in sorted(set(base) & set(cur)):
+    for k in sorted(set(base) & set(cur), key=lambda k: (shown(cur[k]), k)):
         b, c = base[k], cur[k]
         if b["visibility"] != c["visibility"]:
             if b["version"] == c["version"]:
                 bad += 1
-                lines.append("FINDING %s: visibility %s -> %s while the chart version stayed %s" % (k, b["visibility"], c["visibility"], c["version"]))
+                lines.append("FINDING %s: visibility %s -> %s while the chart version stayed %s" % (shown(c), b["visibility"], c["visibility"], c["version"]))
             else:
-                lines.append("note %s: visibility %s -> %s with version %s -> %s" % (k, b["visibility"], c["visibility"], b["version"], c["version"]))
-    for k in sorted(set(cur) - set(base)):
-        lines.append("note %s: new since the baseline" % k)
-    for k in sorted(set(base) - set(cur)):
-        lines.append("note %s: gone since the baseline" % k)
+                lines.append("note %s: visibility %s -> %s with version %s -> %s" % (shown(c), b["visibility"], c["visibility"], b["version"], c["version"]))
+    for word, x, y in (("new", cur, base), ("gone", base, cur)):
+        for name, n in sorted(collections.Counter(shown(x[k]) for k in set(x) - set(y)).items()):
+            lines.append("note %s: %s since the baseline%s" % (name, word, " (%d)" % n if n > 1 else ""))
     lines.append("compared %d package(s) present in both; %d finding(s)" % (len(set(base) & set(cur)), bad))
     return (FINDINGS if bad else OK), lines
 
@@ -460,6 +561,7 @@ def main(argv=None, client=None):
     a.add_argument("--orgs", default=",".join(DEFAULT_ORGS))
     a.add_argument("--now", default=None, help="the instant the run decides windows against (ISO timestamp with a zone); default: the wall clock")
     a.add_argument("--today", default=None, help="a bare date YYYY-MM-DD: the run's clock is 00:00:00 UTC of that day; mutually exclusive with --now")
+    a.add_argument("--show-private-names", action="store_true", help="print private names; for a local run only")
     c = sub.add_parser("changes")
     c.add_argument("--baseline", required=True)
     c.add_argument("--current", required=True)
@@ -469,7 +571,11 @@ def main(argv=None, client=None):
         rc, lines = run_changes(args.baseline, args.current)
         text = "## Visibility change audit: exit %d\n\n" % rc + "\n".join("- " + l for l in lines)
     else:
+        show = args.show_private_names
         try:
+            if show and os.environ.get("GITHUB_ACTIONS"):
+                show = False
+                raise Broken("--show-private-names is refused inside GitHub Actions: the log there is public")
             allow, windows = load_allowlist(args.allowlist), load_windows(args.windows)
             if args.now and args.today:
                 raise Broken("--now and --today are mutually exclusive")
@@ -479,17 +585,23 @@ def main(argv=None, client=None):
                    else datetime.datetime.now(UTC).replace(microsecond=0))
             if client is None:
                 client = Client({o: os.environ.get(token_env(o), "") for o in DEFAULT_ORGS + [x for x in args.orgs.split(",") if x]},
-                                os.environ.get("GITHUB_API_URL", "https://api.github.com"))
+                                os.environ.get("GITHUB_API_URL", "https://api.github.com"),
+                                packages_token=os.environ.get(PACKAGES_TOKEN_ENV, ""))
             rep, full = run_audit(client, [o for o in args.orgs.split(",") if o], allow, windows, now)
         except Broken as e:
             rep = Report()
             rep.failures.append(str(e))
             full = {}
+        if full and rep.rc() != BROKEN:
+            try:
+                m = public_map(full, os.environ.get(PACKAGES_TOKEN_ENV, ""))
+                m["generated"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                with open(args.out_map, "w") as f:
+                    json.dump(m, f, indent=1, sort_keys=True)
+            except Broken as e:
+                rep.failures.append(str(e))
         rc = rep.rc()
-        if full and rc != BROKEN:
-            with open(args.out_map, "w") as f:
-                json.dump({"schema": 1, "generated": datetime.datetime.now(datetime.timezone.utc).isoformat(), "packages": full}, f, indent=1, sort_keys=True)
-        text = summary(rep, getattr(client, "calls", None))
+        text = summary(rep, getattr(client, "calls", None), show)
     print(text)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:

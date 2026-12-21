@@ -7,7 +7,11 @@
 #   exit 2  a BROKEN MEASUREMENT (zero repos, zero packages, undeterminable visibility, bad allowlist/window,
 #           no token, no baseline). A broken audit must never read as a clean estate.
 #
-# AUTH is a GitHub App, not a PAT: secrets PIN_CI_APP_ID + PIN_CI_APP_KEY (org secrets at visibility=all, the same
+# AUTH is two credentials. PACKAGES_TOKEN (a classic token) is used ONLY for /orgs/<org>/packages, because GitHub
+# answers App installation tokens there with HTTP 400: from 2026-12-01 this audit measured zero packages (#177). It
+# can also publish packages; reusing it instead of minting a read-only token is the repository owner's decision
+# (2026-12-21). The script sends it to that endpoint alone (visibility_audit.py, Client.credential) and only GETs.
+# EVERYTHING ELSE uses a GitHub App: secrets PIN_CI_APP_ID + PIN_CI_APP_KEY (org secrets at visibility=all, the same
 # credential krateo-platformops/installer's check-pin-ci.yaml uses), one create-github-app-token step per org,
 # continue-on-error, so a missing installation degrades ONE org to exit 2 instead of hiding it.
 # THE APP is `krateo-pin-ci`: owned by krateo-platformops, public, installed on krateo-platformops, krateo-blueprints
@@ -20,10 +24,8 @@
 # readable by workflows in the same repo. THE COST, stated plainly: the App's name no longer describes all its jobs
 # (pin checking, this visibility audit, and ref-audit.yaml).
 # contents: read is also what ref-audit.yaml needs (it clones repositories).
-# FIRST-RUN STATE: until packages: read is added to the App, authentication SUCCEEDS (the App exists and is
-# installed) but the packages call returns HTTP 403. That is exit 2 with INSUFFICIENTLY SCOPED named, never a finding
-# and never a pass (arm "AUTH: a 403 arriving from the PACKAGES endpoint ..."). If the App or an installation is
-# missing instead, the affected org's token mint fails and the run exits 2 as well.
+# A packages token that is missing, rejected or too narrow is exit 2 with AUTH named, never a finding and never a
+# pass. If the App or an installation is missing, the affected org's token mint fails and the run exits 2 as well.
 #
 # THE DAILY RUN NEVER WRITES. The baseline branch is written only by an explicit dispatch with seed_baseline:
 # an audit that advances its own baseline silently forgets what it flagged yesterday.
@@ -83,6 +85,7 @@ jobs:
           VISIBILITY_AUDIT_TOKEN_KRATEO_PLATFORMOPS: ${{ steps.app-token-platformops.outputs.token }}
           VISIBILITY_AUDIT_TOKEN_KRATEO_BLUEPRINTS: ${{ steps.app-token-blueprints.outputs.token }}
           VISIBILITY_AUDIT_TOKEN_KRATEO_AGENTIKO: ${{ steps.app-token-agentiko.outputs.token }}
+          VISIBILITY_AUDIT_PACKAGES_TOKEN: ${{ secrets.PACKAGES_TOKEN }}
         run: |
           set -uo pipefail
           export LC_ALL=C
