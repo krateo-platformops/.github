@@ -317,6 +317,7 @@ jobs:
                       continue
                   col, dash, kcol = e[0], e[1], e[2]
                   keys = {}
+                  parent = next((info[j][3] or "" for j in range(i - 1, -1, -1) if info[j] and info[j][0] < col), "")
 
                   def take(j):
                       keys.setdefault(info[j][3], []).append((scalar(info[j][4]), j + 1))
@@ -355,7 +356,14 @@ jobs:
                   else:
                       host, path = "docker.io", repo       # a bare name is Docker Hub (library/ is added later)
                   digests = [v for v, _ in keys.get("digest", []) if v]
-                  tags = [v for v, _ in keys.get("tag", []) if v] or [v for v, _ in keys.get("version", []) if v]
+                  tags = [v for v, _ in keys.get("tag", []) if v]
+                  versions = [v for v, _ in keys.get("version", []) if v]
+                  if versions and not tags and not digests and host == "docker.io" and not regs and "image" not in parent.lower():
+                      # `repository: org/name` + `version:` with no registry named, and not under an image key, is also how
+                      # a chart or a git source is written. Looking it up on Docker Hub would fail a file with nothing wrong.
+                      yield line, None, None, None, "repository and version with no registry: may not be an image"
+                      continue
+                  tags = tags or versions
                   if digests:
                       wanted, kind = digests, "digest"
                   elif tags:
@@ -536,7 +544,7 @@ jobs:
               bad, waiting = [], 0
               if not charts and not images:
                   # Not a failure (a repository may have none), but never silent: "all references resolve" over
-                  # nothing says nothing. Images with no literal tag (a chart's appVersion) are listed above, not looked up.
+                  # nothing says nothing. Images with no literal tag (a chart's appVersion) are listed below, not looked up.
                   print("::warning::preflight-refs found no chart or image reference to check, so it proves nothing")
 
               print("chart references (%d)" % len(charts))

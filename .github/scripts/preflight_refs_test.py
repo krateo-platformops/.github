@@ -30,7 +30,7 @@ import contextlib, io, os, re, shutil, sys, tempfile, textwrap
 
 ROOT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else ".")
 WF = os.environ.get("PREFLIGHT_WORKFLOW") or os.path.join(ROOT, ".github", "workflows", "preflight-refs.yaml")
-EXPECTED_ARMS = 80
+EXPECTED_ARMS = 82
 bad, ran = [], 0
 
 text = open(WF, encoding="utf-8").read()
@@ -477,6 +477,11 @@ code, seen = quay(401)
 arm("quay.io by digest: still 401 after the token (private) is a failure too", code == 401, "%s %s" % (code, seen))
 code, seen = quay(200, digest=False)
 arm("control: quay.io by tag still goes to the tag API, which does not need a token", code == 200 and len(seen) == 1 and "/api/v1/repository/acme/x/tag/" in seen[0], "%s %s" % (code, seen))
+
+code, out, asked = run({"chart/Chart.yaml": CHART, "chart/values.yaml": "source:\n  repository: acme/catalogue\n  version: 1.2.3\n"}, {"": 404})
+arm("repository + version with no registry may be a chart or a git source: listed, never looked up", code == 0 and asked == [] and "may not be an image" in out, out + str(asked))
+code, out, asked = run({"chart/Chart.yaml": CHART, "chart/values.yaml": "image:\n  registry: docker.io\n  repository: acme/catalogue\n  version: 1.2.3\n"}, {"": 404})
+arm("control: the same pair with its registry named is an image, and a missing one fails", code == 1 and "docker.io/acme/catalogue:1.2.3" in asked, out + str(asked))
 
 print("arms: %d of %d" % (ran, EXPECTED_ARMS))
 if ran != EXPECTED_ARMS:
