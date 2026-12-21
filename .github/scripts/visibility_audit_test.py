@@ -106,7 +106,7 @@ ARMS_RUN = 0
 # The number of arms this suite runs. A suite that silently stops running an arm looks exactly like a suite that
 # passed, so the count is declared here and compared with the number actually executed (arms_guard, at the end).
 # Adding or removing an arm means changing this number in the same commit, on purpose. Idea: oasgen-provider.
-EXPECTED_ARMS = 40
+EXPECTED_ARMS = 46
 
 
 def arms_guard(ran):
@@ -298,7 +298,7 @@ def _(ns):
 
 def _base(tmp, vis, ver, valid=True):
     p = os.path.join(tmp, "b.json")
-    json.dump({"schema": 1, "packages": {"o/a": {"visibility": vis, "version": ver}}}, open(p, "w"))
+    json.dump({"schema": 2, "key": "k", "packages": {"h1": {"org": "o", "name": "o/a", "visibility": vis, "version": ver}}}, open(p, "w"))
     return p
 
 
@@ -327,7 +327,7 @@ def _(ns):
     d = tempfile.mkdtemp()
     b = _base(d, "private", "1.0.0")
     c2 = os.path.join(d, "c2.json")
-    json.dump({"schema": 1, "packages": {"o/a": {"visibility": "public", "version": "1.0.0"}}}, open(c2, "w"))
+    json.dump({"schema": 2, "key": "k", "packages": {"h1": {"org": "o", "name": "o/a", "visibility": "public", "version": "1.0.0"}}}, open(c2, "w"))
     rc, lines = ns["run_changes"](b, c2)
     return rc == 1 and "FINDING o/a" in "\n".join(lines)
 
@@ -337,7 +337,7 @@ def _(ns):
     d = tempfile.mkdtemp()
     b = _base(d, "private", "1.0.0")
     c2 = os.path.join(d, "c2.json")
-    json.dump({"schema": 1, "packages": {"o/a": {"visibility": "public", "version": "1.1.0"}}}, open(c2, "w"))
+    json.dump({"schema": 2, "key": "k", "packages": {"h1": {"org": "o", "name": "o/a", "visibility": "public", "version": "1.1.0"}}}, open(c2, "w"))
     rc1, _l = ns["run_changes"](b, c2)
     rc2, l2 = ns["run_changes"](b, b)
     return rc1 == 0 and rc2 == 0 and "compared 1 package" in "\n".join(l2)
@@ -435,6 +435,92 @@ def _(ns):
     r = subprocess.run([sys.executable, "-I", SRC_PATH, "audit", "--allowlist", al, "--windows", wi, "--out-map", os.path.join(d, "m")],
                        capture_output=True, text=True, env=env)
     return r.returncode == 2 and "no credential for" in r.stdout and "could NOT authenticate" in r.stdout
+
+
+def _run_main(ns, client, env, extra=()):
+    """main() with a fake client -> (rc, stdout, the map as text or None)."""
+    import contextlib, io
+    d = tempfile.mkdtemp()
+    al, wi, mp = [os.path.join(d, n) for n in ("a.json", "w.json", "m.json")]
+    json.dump({"exceptions": ALLOW}, open(al, "w"))
+    json.dump({"windows": []}, open(wi, "w"))
+    drop = ("GITHUB_ACTIONS", "GITHUB_STEP_SUMMARY", "VISIBILITY_AUDIT_PACKAGES_TOKEN")
+    old = {k: os.environ.pop(k) for k in drop if k in os.environ}
+    os.environ.update(env)
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            rc = ns["main"](["audit", "--allowlist", al, "--windows", wi, "--out-map", mp, "--orgs", ",".join(client.orgs)] + list(extra), client=client)
+    finally:
+        for k in env:
+            os.environ.pop(k, None)
+        os.environ.update(old)
+    return rc, out.getvalue(), open(mp).read() if os.path.exists(mp) else None
+
+
+KEY = {"VISIBILITY_AUDIT_PACKAGES_TOKEN": "s3cret"}
+
+
+def _mixed():
+    """Org `o` holds private and public things in every row kind; org `q` has a PUBLIC repo named like a private one."""
+    f = Fake({"o": org([repo("hush", True), repo("open", False), repo("quiet", True)],
+                       [pkg("hush", "private", "hush"), pkg("open", "public", "open"), pkg("quiet", "private", "quiet"),
+                        pkg("linked-x", "private", "hush"), pkg("seen-y", "public", "open")], listing=["hush", "open"]),
+              "q": org([repo("hush", False)], [pkg("hush", "public", "hush"), pkg("hush-tool", "public", "hush")], listing=["hush"])})
+    f.orgs["o"]["listing"] += [pkg("linked-x", "private", "hush"), pkg("stray-z", "private", None), pkg("seen-y", "public", "open")]
+    f.orgs["q"]["listing"] += [pkg("hush-tool", "public", "hush")]
+    return f
+
+
+@arm("PRIVATE: no private package or repository name reaches the output or the map; counts and public rows do")
+def _(ns):
+    rc, out, mp = _run_main(ns, _mixed(), KEY)
+    o_part = out.replace("q/hush-tool -> repo hush", "")
+    return (rc == 1 and not any(n in o_part + mp.replace('"q/hush', "") for n in ("hush", "quiet", "linked-x", "stray-z"))
+            and "o/seen-y -> repo open" in out and "q/hush-tool -> repo hush" in out and '"o/open"' in mp
+            and "SOURCE DIFF A\\B (UNLINKED) o: 1 private, names withheld" in out and "SOURCE DIFF B\\A o: 1 private, names withheld" in out)
+
+
+@arm("PRIVATE: a LEAK is still a finding, counted by kind, without naming the private repository")
+def _(ns):
+    rc, out, _m = _run_main(ns, one([repo("hush", True)], [pkg("hush", "public", "hush")]), KEY)
+    return rc == 1 and "LEAK o: 1 private, names withheld" in out and "o/hush" not in out
+
+
+@arm("PRIVATE: an API error that quotes a private name is withheld, percent-encoded or long, and stays exit 2")
+def _(ns):
+    f = one([repo("hush", True), repo("open", False)], [pkg("open", "public", "open")],
+            charts={"hush": {"Chart.yaml": "name: veiled\nversion: 1.0.0\n"}})
+    f.get = lambda path: (_ for _ in ()).throw(ns["Broken"]("GET %s -> HTTP 500 (%s)" % (path, "x" * 700)))
+    rc, out, mp = _run_main(ns, f, KEY)
+    return rc == 2 and mp is None and "names withheld" in out and "hush" not in out and "veiled" not in out
+
+
+@arm("PRIVATE: --show-private-names prints them locally and is refused inside GitHub Actions")
+def _(ns):
+    _rc, local, _m = _run_main(ns, _mixed(), KEY, ["--show-private-names"])
+    rc, ci, mp = _run_main(ns, _mixed(), dict(KEY, GITHUB_ACTIONS="true"), ["--show-private-names"])
+    return "o/stray-z" in local and rc == 2 and mp is None and "refused inside GitHub Actions" in ci and "stray-z" not in ci
+
+
+@arm("PRIVATE: with no key to hash names, no map is written and the run is exit 2")
+def _(ns):
+    rc, out, mp = _run_main(ns, _mixed(), {})
+    return rc == 2 and mp is None and "no key to hash" in out
+
+
+@arm("PRIVATE: a private package turning public still lines up with the baseline and is named once public")
+def _(ns):
+    d = tempfile.mkdtemp()
+    def m(vis, secret="s"):
+        p = os.path.join(d, vis + secret)
+        json.dump(ns["public_map"]({"o/hush": {"visibility": vis, "version": "1", "repo": "hush", "repo_visibility": vis}}, secret), open(p, "w"))
+        return p
+    rc1, l1 = ns["run_changes"](m("private"), m("public"))
+    rc2, l2 = ns["run_changes"](m("public"), m("private"))
+    rc3, l3 = ns["run_changes"](m("private"), m("private", "rotated"))
+    return (rc1 == 1 and "FINDING o/hush" in l1[0] and rc2 == 1 and "FINDING a private package in o" in l2[0] and "hush" not in "".join(l2)
+            and rc3 == 2 and "NOT COMPARABLE" in l3[0])
 
 
 # ---- hour-granular windows (the audit runs at 03:47 UTC; a maintenance window is a few daytime hours)
@@ -546,6 +632,11 @@ for c in arms(SRC, report=True):
     bad.append("arm failed: " + c)
 
 MUTANTS = [
+    ("private rows are printed", "        if org is None:\n            out.append(r)", "        if True:\n            out.append(r)", "PRIVATE: no private package"),
+    ("the map names private packages", 'if v["visibility"] == "public":', 'if True:', "PRIVATE: no private package"),
+    ("API paths are not percent-decoded", "NAME.findall(urllib.parse.unquote(row))", "NAME.findall(row)", "PRIVATE: an API error"),
+    ("a rotated key is ignored", "if bkey != ckey:", "if False:", "PRIVATE: a private package turning public"),
+    ("private names can be shown in Actions", 'if show and os.environ.get("GITHUB_ACTIONS"):', "if False:", "PRIVATE: --show-private-names"),
     ("the packages token is sent everywhere", "if url.startswith(self.api + \"/\") and PACKAGES_API.match(url[len(self.api):]):", "if True:", "the packages token goes"),
     ("a missing packages token falls back to the App", "if not self.packages_token:\n                raise", "if not self.packages_token:\n                return self.token_for(org)\n                raise", "MISSING packages token"),
     ("an empty org passes", "if not repos:\n        rep.failures.append", "if False:\n        rep.failures.append", "ZERO repos"),
