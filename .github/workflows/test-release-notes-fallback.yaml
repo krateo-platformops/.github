@@ -11,6 +11,7 @@ on:
       - ".github/workflows/release-notes.yaml"
       - ".github/workflows/test-release-notes-fallback.yaml"
       - ".github/scripts/release_notes_fallback_test.py"
+      - ".github/scripts/release_notes_ovh_test.py"
   push:
     branches:
       - main
@@ -18,6 +19,7 @@ on:
       - ".github/workflows/release-notes.yaml"
       - ".github/workflows/test-release-notes-fallback.yaml"
       - ".github/scripts/release_notes_fallback_test.py"
+      - ".github/scripts/release_notes_ovh_test.py"
 
 permissions:
   contents: read
@@ -35,3 +37,5 @@ jobs:
           python3 -m venv /tmp/venv
           /tmp/venv/bin/pip install --quiet "pyyaml==6.0.2"
           PYTHONDONTWRITEBYTECODE=1 /tmp/venv/bin/python -I .github/scripts/release_notes_fallback_test.py .
+      - name: the OVH path publishes finished notes only, names its failures and never prints the key
+        run: python3 -I .github/scripts/release_notes_ovh_test.py .
