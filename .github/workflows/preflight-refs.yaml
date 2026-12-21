@@ -31,6 +31,13 @@ on:
         description: "Directory to scan for chart and image references."
         type: string
         default: "."
+      allowed-image-owners:
+        description: >-
+          Space- or comma-separated registry prefixes (for example `ghcr.io/some-org`) whose images
+          the registry-rule WARNING treats as ours, in addition to ghcr.io/krateo-platformops and
+          ghcr.io/krateo-blueprints. The warning never changes the exit code.
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -40,14 +47,17 @@ jobs:
     name: preflight
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       # No registry login, deliberately. See the header: authenticating here would defeat the point.
       - name: Resolve every chart and image reference
         env:
           PREFLIGHT_ROOT: ${{ inputs.root }}
+          PREFLIGHT_ALLOWED_OWNERS: ${{ inputs.allowed-image-owners }}
         run: |
           python3 - "$PREFLIGHT_ROOT" <<'PYEOF'
           #!/usr/bin/env python3
@@ -62,9 +72,10 @@ jobs:
           are not valid YAML, and the references live in printf blocks and doc comments as often as in
           values. Matching text finds them all.
 
-          Exit 1 if any reference is unresolvable.
+          Exit 1 if any reference is unresolvable. A third-party runtime image in a chart (outside our
+          registries) only prints a ::warning:: and never changes the exit code.
           """
-          import base64, json, os, re, sys, urllib.error, urllib.request
+          import base64, json, os, re, sys, urllib.error, urllib.parse, urllib.request
 
           TIMEOUT = 25
 
@@ -72,6 +83,16 @@ jobs:
           OCI = re.compile(r'oci://([a-z0-9.-]+)/([a-zA-Z0-9._/-]+)')
           # host/path:tag — an image. Requires a dot in the host so `foo/bar:baz` in prose is skipped.
           IMG = re.compile(r'\b([a-z0-9-]+(?:\.[a-z0-9-]+)+)/([a-zA-Z0-9._/-]+):([a-zA-Z0-9._-]+)\b')
+          # `image: name:tag` / `image: org/name:tag` with no registry host (Docker Hub). IMG needs a dot in
+          # the host, so these were skipped without a word. Anchored on a real `image:` key, never on prose,
+          # so `foo/bar:baz` in a description or comment is not a reference.
+          BARE_IMG = re.compile(r'^\s*(?:-\s+)?image:\s*["\']?([a-z0-9_-]+(?:/[a-z0-9._-]+)?):([a-zA-Z0-9._-]+)(?:@sha256:[a-f0-9]+)?["\']?\s*(?:#.*)?$')
+          # A whole Helm comment, open to close. An opener that is never closed, or that is followed by another
+          # opener, is prose about comments and hides nothing: treating it as open would skip the rest of the file.
+          HELM_COMMENT = re.compile(r'\{\{-?\s*/\*(?:(?!\{\{-?\s*/\*).)*?\*/\s*-?\}\}', re.S)
+          # A bare `name:tag` with one of these tags is an image built and loaded by the test itself
+          # (`authn:e2e`), which no registry holds.
+          LOCAL_TAGS = ("e2e", "dev", "local", "test", "ci")
           VERSION_NEAR = re.compile(r'version:\s*"?([0-9]+\.[0-9]+\.[0-9]+[^"\s]*)"?')
 
           # Anything templated, placeholder, or obviously not a literal.
@@ -85,7 +106,7 @@ jobs:
           # real deployment refs — they are documentation. Skipping them is not laxity: a check that
           # flags `kubernetes.example/hyperkube` in vendored k8s type defs, or `ghcr.io/example/x` in a
           # test fixture, cries wolf and gets disabled.
-          RESERVED_TLDS = (".example", ".invalid", ".test", ".localhost")
+          RESERVED_TLDS = (".example", ".invalid", ".test", ".localhost", ".local")
           PLACEHOLDER_ORGS = ("example", "test", "sample", "your-org", "myorg")
 
           def is_placeholder_ref(host, path):
@@ -100,12 +121,32 @@ jobs:
               try:
                   with urllib.request.urlopen(url, timeout=TIMEOUT) as r:
                       return json.load(r).get("token", "")
+              except urllib.error.HTTPError as e:
+                  # GHCR answers DENIED (403) for a path that holds NO package, and UNAUTHORIZED (401) for a private one.
+                  return None if e.code == 403 else ""
+              except Exception:
+                  return ""
+
+
+          def anonymous_token(challenge):
+              """The token a registry hands to anyone, from its own `WWW-Authenticate: Bearer` challenge. No credential is sent."""
+              if not challenge.lower().startswith("bearer "):
+                  return ""
+              p = dict(re.findall(r'(\w+)="([^"]*)"', challenge))
+              if not p.get("realm", "").startswith("https://"):
+                  return ""
+              q = urllib.parse.urlencode({k: p[k] for k in ("service", "scope") if k in p})
+              try:
+                  req = urllib.request.Request(p["realm"] + "?" + q, headers={"User-Agent": "preflight-refs"})
+                  with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+                      d = json.load(r)
+                  return d.get("token") or d.get("access_token") or ""
               except Exception:
                   return ""
 
 
           def registry_get(host, repo, ref):
-              """HEAD-ish GET of a manifest, ANONYMOUSLY. Returns HTTP status.
+              """HEAD of a manifest, ANONYMOUSLY (Docker Hub counts a GET as a pull, a HEAD not). Returns HTTP status.
 
               401 counts as a failure and that is deliberate: the child's kubelet and core-provider
               pull without credentials, so "exists but needs auth" is indistinguishable from "gone"
@@ -114,6 +155,8 @@ jobs:
               """
               if host == "ghcr.io":
                   tok = ghcr_token(repo)
+                  if tok is None:
+                      return 404
                   auth = {"Authorization": "Bearer " + tok} if tok else {}
                   base = "https://ghcr.io/v2"
               elif host in ("docker.io", "registry-1.docker.io"):
@@ -147,15 +190,28 @@ jobs:
                   base = "https://%s/v2" % host
 
               hdrs = dict(auth)
+              hdrs["User-Agent"] = "preflight-refs"  # some registries answer 403 to Python's default
               hdrs["Accept"] = ",".join([
                   "application/vnd.oci.image.manifest.v1+json",
                   "application/vnd.oci.image.index.v1+json",
                   "application/vnd.docker.distribution.manifest.v2+json",
                   "application/vnd.docker.distribution.manifest.list.v2+json",
               ])
-              req = urllib.request.Request("%s/%s/manifests/%s" % (base, repo, ref), headers=hdrs)
+              url = "%s/%s/manifests/%s" % (base, repo, ref)
               try:
-                  with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+                  with urllib.request.urlopen(urllib.request.Request(url, headers=hdrs, method="HEAD"), timeout=TIMEOUT) as r:
+                      return r.status
+              except urllib.error.HTTPError as e:
+                  # A public image can still need an ANONYMOUS token: the registry says where to get one. A kubelet
+                  # does this handshake too, so a 401 before it proves nothing. Only a 401 after it is a failure.
+                  tok = anonymous_token(e.headers.get("WWW-Authenticate", "")) if e.code == 401 and not auth else ""
+                  if not tok:
+                      return e.code
+              except Exception:
+                  return 0
+              hdrs["Authorization"] = "Bearer " + tok
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url, headers=hdrs, method="HEAD"), timeout=TIMEOUT) as r:
                       return r.status
               except urllib.error.HTTPError as e:
                   return e.code
@@ -248,9 +304,18 @@ jobs:
 
 
           def scan(root):
-              charts, images = set(), set()
+              """Returns (charts, images, runtime): `runtime` is the subset of `images` that sits inside a chart
+              (a directory tree rooted at a Chart.yaml) and outside its ci/ and test directories."""
+              charts, images, runtime = set(), set(), set()
+              chart_roots = []
               for dirpath, dirnames, filenames in os.walk(root):
-                  dirnames[:] = [d for d in dirnames if d not in (".git", "node_modules", "charts")]
+                  # `charts/` is skipped only INSIDE a chart, where it holds vendored dependencies. A
+                  # repository's own `charts/` (no Chart.yaml beside it) is its source and must be read.
+                  in_chart = "Chart.yaml" in filenames
+                  if in_chart:
+                      chart_roots.append(dirpath)
+                  skip = {".git", "node_modules"} | ({"charts"} if in_chart else set())
+                  dirnames[:] = [d for d in dirnames if d not in skip]
                   for fn in filenames:
                       if not fn.endswith((".yaml", ".yml", ".tpl", ".json")):
                           continue
@@ -262,10 +327,15 @@ jobs:
                           continue
                       p = os.path.join(dirpath, fn)
                       try:
-                          lines = open(p, encoding="utf-8", errors="replace").read().split("\n")
+                          text = open(p, encoding="utf-8", errors="replace").read()
                       except Exception:
                           continue
+                      # Helm comments are documentation (library charts show example values there, such as
+                      # `my-repo.io/apparmor-loader:1.0.0`). Blanked, not cut, so line numbers stay right.
+                      lines = HELM_COMMENT.sub(lambda c: "\n" * c.group(0).count("\n"), text).split("\n")
                       rel = os.path.relpath(p, root)
+                      inside_chart = any(dirpath == r or dirpath.startswith(r + os.sep) for r in chart_roots) \
+                          and "/ci/" not in "/" + rel_dir
                       for i, line in enumerate(lines):
                           for m in OCI.finditer(line):
                               host, path = m.group(1), m.group(2).rstrip('"\'/,')
@@ -280,11 +350,32 @@ jobs:
                                       path = path + "/" + nm
                                   else:
                                       continue  # repo root with no resolvable chart name — not a ref
+                              # A Chart.yaml dependency names its chart apart from its repository:
+                              # `repository: oci://host/org` + `name: chart` is host/org/chart.
+                              elif fn == "Chart.yaml" and re.match(r'\s*repository:', line):
+                                  nm = None
+                                  for back in range(1, 6):
+                                      dm = re.match(r'^\s*(?:-\s+)?name:\s*["\']?([a-z0-9][a-z0-9._-]*)["\']?\s*$', lines[i - back]) if i - back >= 0 else None
+                                      if dm:
+                                          nm = dm.group(1)
+                                          break
+                                  if not nm:
+                                      continue
+                                  path = path + "/" + nm
                               if ver and not is_placeholder_ref(host, path):
                                   charts.add((host, path, ver, rel, i + 1))
                           sp = split_image(lines, i)
                           if sp and not is_placeholder_ref(sp[0], sp[1]):
                               images.add((sp[0], sp[1], sp[2], rel, i + 1))
+                              if inside_chart:
+                                  runtime.add((sp[0], sp[1], sp[2], rel, i + 1))
+                          bm = BARE_IMG.match(line)
+                          if bm and not SKIP.search(bm.group(1) + ":" + bm.group(2)) \
+                                  and not ("/" not in bm.group(1) and bm.group(2) in LOCAL_TAGS) \
+                                  and not is_placeholder_ref("docker.io", bm.group(1)):
+                              images.add(("docker.io", bm.group(1), bm.group(2), rel, i + 1))
+                              if inside_chart:
+                                  runtime.add(("docker.io", bm.group(1), bm.group(2), rel, i + 1))
                           for m in IMG.finditer(line):
                               host, path, tag = m.group(1), m.group(2), m.group(3)
                               if SKIP.search(m.group(0)) or host.endswith((".krateo.dev", ".svc")):
@@ -302,30 +393,99 @@ jobs:
                               if is_placeholder_ref(host, path):
                                   continue
                               images.add((host, path, tag, rel, i + 1))
-              return charts, images
+                              if inside_chart:
+                                  runtime.add((host, path, tag, rel, i + 1))
+              return charts, images, runtime
+
+
+          def own_charts(root):
+              """(name, version) of every chart this repository itself holds, read from its Chart.yaml files.
+
+              A chart bundles a compositiondefinition.yaml that pins its OWN version, which exists in the
+              registry only once the release tag is pushed, so each version-bump PR would 404 on it.
+              Vendored dependencies (a `charts/` inside a chart) are not this repository's own.
+              """
+              out = set()
+              for dirpath, dirnames, filenames in os.walk(root):
+                  in_chart = "Chart.yaml" in filenames
+                  skip = {".git", "node_modules"} | ({"charts"} if in_chart else set())
+                  dirnames[:] = [d for d in dirnames if d not in skip]
+                  if not in_chart:
+                      continue
+                  try:
+                      text = open(os.path.join(dirpath, "Chart.yaml"), encoding="utf-8").read()
+                  except Exception:
+                      continue
+                  n = re.search(r'^name:\s*["\']?([^"\'\s#]+)', text, re.M)
+                  v = re.search(r'^version:\s*["\']?([^"\'\s#]+)', text, re.M)
+                  if n and v:
+                      out.add((n.group(1), v.group(1)))
+              return out
+
+
+          OURS = ("ghcr.io/krateo-platformops/", "ghcr.io/krateo-blueprints/")
+
+
+          def third_party(runtime, extra_owners):
+              """Runtime images in charts that are not ours. `extra_owners` is the caller's input."""
+              ours = OURS + tuple(o.strip("/") + "/" for o in re.split(r"[\s,]+", extra_owners or "") if o.strip("/"))
+              out = {}
+              for host, path, tag, rel, ln in sorted(runtime):
+                  full = "%s/%s" % (host, path)
+                  if not any(full.startswith(o) for o in ours):
+                      out.setdefault("%s:%s" % (full, tag), []).append("%s:%d" % (rel, ln))
+              return out
 
 
           def main():
               root = sys.argv[1] if len(sys.argv) > 1 else "."
-              charts, images = scan(root)
-              bad = []
+              charts, images, runtime = scan(root)
+              own = own_charts(root)
+              codes = {}
+
+              def status(host, path, ref):
+                  # Each reference is asked for once, however many files name it: one repository here names 75
+                  # images in 758 places, and asking 758 times runs into the registries' rate limits.
+                  if (host, path, ref) not in codes:
+                      codes[(host, path, ref)] = registry_get(host, path, ref)
+                  return codes[(host, path, ref)]
+
+              bad, waiting = [], 0
+              if not charts and not images:
+                  # Not a failure (a repository may have none), but never silent: "all references resolve" over
+                  # nothing says nothing. Images with no literal tag (a chart's appVersion) are not seen here.
+                  print("::warning::preflight-refs found no chart or image reference to check, so it proves nothing")
 
               print("chart references (%d)" % len(charts))
               for host, path, ver, rel, ln in sorted(charts):
-                  code = registry_get(host, path, ver)
+                  code = status(host, path, ver)
                   ok = code == 200
-                  print("  %-4s %s/%s:%s   (%s:%d)" % ("OK" if ok else "FAIL", host, path, ver, rel, ln))
-                  if not ok:
+                  # Only a 404, and only this repository's own chart name AND version: a version
+                  # that is not yet released. Any other status, or any other chart, still fails.
+                  pending = code == 404 and (path.rsplit("/", 1)[-1], ver) in own
+                  print("  %-4s %s/%s:%s   (%s:%d)%s" % ("OK" if ok else "PEND" if pending else "FAIL", host, path,
+                        ver, rel, ln, "  not published yet: this repository's own version" if pending else ""))
+                  waiting += pending
+                  if not ok and not pending:
                       bad.append(("chart", "%s/%s:%s" % (host, path, ver), rel, ln, code))
 
               print()
               print("image references (%d)" % len(images))
               for host, path, tag, rel, ln in sorted(images):
-                  code = registry_get(host, path, tag)
+                  code = status(host, path, tag)
                   ok = code == 200
                   print("  %-4s %s/%s:%s   (%s:%d)" % ("OK" if ok else "FAIL", host, path, tag, rel, ln))
                   if not ok:
                       bad.append(("image", "%s/%s:%s" % (host, path, tag), rel, ln, code))
+
+              # Registry rule, WARNING ONLY: it never changes the exit code. Charts should pull our
+              # copy under ghcr.io/krateo-platformops/mirror/, not a publisher's registry.
+              tp = third_party(runtime, os.environ.get("PREFLIGHT_ALLOWED_OWNERS", ""))
+              if tp:
+                  print()
+                  print("::warning::%d third-party runtime image(s) in charts are not from our registries" % len(tp))
+                  for ref, where in sorted(tp.items()):
+                      print("  third-party  %s   (%s)" % (ref, ", ".join(where)))
 
               print()
               if bad:
@@ -336,7 +496,7 @@ jobs:
                   print("A reference that does not resolve here fails at provisioning time instead,")
                   print("as an ImagePullBackOff or a composition that reports Ready=True and deploys nothing.")
                   return 1
-              print("all references resolve")
+              print("all references resolve" + (", except %d waiting for this repository's next release" % waiting if waiting else ""))
               return 0
 
 
