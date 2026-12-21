@@ -1,0 +1,32 @@
+# NOT reusable: this repo's own check of preflight-refs.yaml's inline checker, run as written over planted repositories
+# with the registry call stubbed (.github/scripts/preflight_refs_test.py). No network and no registry login: it covers a
+# missing bare Docker Hub image, a repository's own charts/ folder, vendored dependencies, the pending-release (PEND)
+# case, prose that is not an image, and the warning-only registry rule.
+name: test-preflight-refs
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/preflight-refs.yaml"
+      - ".github/workflows/test-preflight-refs.yaml"
+      - ".github/scripts/preflight_refs_test.py"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/preflight-refs.yaml"
+      - ".github/workflows/test-preflight-refs.yaml"
+      - ".github/scripts/preflight_refs_test.py"
+
+permissions:
+  contents: read
+
+jobs:
+  test-preflight-refs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The inline checker fails and passes where it must, offline
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -I .github/scripts/preflight_refs_test.py .
