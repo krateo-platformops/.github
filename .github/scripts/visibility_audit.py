@@ -20,8 +20,9 @@ absent from the listing; cert-replay-hop appears once in the same listing, so th
 B\\A is a FINDING. A\\B is a NOTE (counted) when the package is linked to a readable repo, because the rule is
 still applied through the link; it is a FINDING when the package is unlinked (unauditable). No cause for the omission is asserted.
 
-AUTH: one short-lived GitHub App installation token per org (VISIBILITY_AUDIT_TOKEN_<ORG>), read-only
-(metadata + packages); the audit never writes. A missing, rejected (401: expired/revoked) or insufficiently
+AUTH: two credentials. One short-lived GitHub App installation token per org (VISIBILITY_AUDIT_TOKEN_<ORG>),
+read-only, for repositories and their contents. VISIBILITY_AUDIT_PACKAGES_TOKEN, a classic token, for
+/orgs/<org>/packages ONLY: GitHub refuses App tokens there with HTTP 400 (#177). The audit never writes. A missing, rejected (401: expired/revoked) or insufficiently
 scoped (403) credential is an AUTH failure: exit 2, named in the summary.
 
 EXIT CODES: 0 clean, 1 findings (rule breaks), 2 broken measurement or invalid input. 2 wins over 1:
@@ -57,6 +58,10 @@ class AuthBroken(Broken):
     authenticate must never look like a clean estate."""
 
 
+PACKAGES_TOKEN_ENV = "VISIBILITY_AUDIT_PACKAGES_TOKEN"
+PACKAGES_API = re.compile(r"/orgs/[^/?]+/packages(?:[/?]|$)")
+
+
 def token_env(org):
     return "VISIBILITY_AUDIT_TOKEN_" + org.upper().replace("-", "_")
 
@@ -65,8 +70,9 @@ def token_env(org):
 class Client:
     """The only thing that touches the network. Tests substitute a fake with the same four methods."""
 
-    def __init__(self, tokens, api="https://api.github.com", raw="https://raw.githubusercontent.com"):
+    def __init__(self, tokens, api="https://api.github.com", raw="https://raw.githubusercontent.com", packages_token=""):
         self.tokens, self.api, self.rawhost = tokens, api.rstrip("/"), raw.rstrip("/")
+        self.packages_token = packages_token
         self.calls = 0
 
     def token_for(self, org):
@@ -74,6 +80,14 @@ class Client:
         if not t:
             raise AuthBroken("AUTH: no credential for %s (%s is empty or unset; the App token for that org was not minted)" % (org, token_env(org)))
         return t
+
+    def credential(self, url, org):
+        """The packages token goes to the packages endpoint of the API host and nowhere else: it can also publish."""
+        if url.startswith(self.api + "/") and PACKAGES_API.match(url[len(self.api):]):
+            if not self.packages_token:
+                raise AuthBroken("AUTH: no packages credential for %s (%s is empty or unset)" % (org, PACKAGES_TOKEN_ENV))
+            return self.packages_token
+        return self.token_for(org)
 
     def _auth(self, org, st, body):
         """401 = the credential was REJECTED (expired or revoked); 403 'not accessible' = INSUFFICIENT SCOPE."""
@@ -83,7 +97,7 @@ class Client:
             raise AuthBroken("AUTH: the credential for %s is INSUFFICIENTLY SCOPED (HTTP 403: %s)" % (org, body[:100]))
 
     def _req(self, url, org, data=None):
-        h = {"Authorization": "Bearer " + self.token_for(org), "Accept": "application/vnd.github+json",
+        h = {"Authorization": "Bearer " + self.credential(url, org), "Accept": "application/vnd.github+json",
              "User-Agent": "krateo-visibility-audit"}
         r = urllib.request.Request(url, data=data, headers=h)
         try:
@@ -479,7 +493,8 @@ def main(argv=None, client=None):
                    else datetime.datetime.now(UTC).replace(microsecond=0))
             if client is None:
                 client = Client({o: os.environ.get(token_env(o), "") for o in DEFAULT_ORGS + [x for x in args.orgs.split(",") if x]},
-                                os.environ.get("GITHUB_API_URL", "https://api.github.com"))
+                                os.environ.get("GITHUB_API_URL", "https://api.github.com"),
+                                packages_token=os.environ.get(PACKAGES_TOKEN_ENV, ""))
             rep, full = run_audit(client, [o for o in args.orgs.split(",") if o], allow, windows, now)
         except Broken as e:
             rep = Report()

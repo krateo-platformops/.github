@@ -106,7 +106,7 @@ ARMS_RUN = 0
 # The number of arms this suite runs. A suite that silently stops running an arm looks exactly like a suite that
 # passed, so the count is declared here and compared with the number actually executed (arms_guard, at the end).
 # Adding or removing an arm means changing this number in the same commit, on purpose. Idea: oasgen-provider.
-EXPECTED_ARMS = 38
+EXPECTED_ARMS = 40
 
 
 def arms_guard(ran):
@@ -405,13 +405,33 @@ def _(ns):
     return rc == 0 and "every org authenticated" in ns["summary"](rep)
 
 
+@arm("AUTH: the packages token goes to the packages endpoint and nowhere else")
+def _(ns):
+    c = ns["Client"]({"o": "app"}, packages_token="pkgs")
+    api, raw = c.api, c.rawhost
+    use_pkgs = [api + "/orgs/o/packages?package_type=container&per_page=100&page=1", api + "/orgs/o/packages/container/charts%2Fx"]
+    use_app = [api + "/orgs/o/repos?per_page=100&page=1", api + "/graphql", api + "/repos/o/packages/contents/x",
+               raw + "/o/r/HEAD/chart/Chart.yaml", raw + "/orgs/o/packages/HEAD/Chart.yaml"]
+    return all(c.credential(u, "o") == "pkgs" for u in use_pkgs) and all(c.credential(u, "o") == "app" for u in use_app)
+
+
+@arm("AUTH: a MISSING packages token is exit 2 naming it, and never falls back to the App token")
+def _(ns):
+    class C(ns["Client"]):
+        def _req(self, url, org, data=None):
+            self.credential(url, org)
+            return 200, json.dumps([repo("a", False)])
+    rep, s = _auth_run(ns, C({"o": "app"}))
+    return rep.rc() == 2 and "VISIBILITY_AUDIT_PACKAGES_TOKEN" in text(rep) and "could NOT authenticate" in s
+
+
 @arm("CLI: no credential in the environment is exit 2, never a pass")
 def _(ns):
     d = tempfile.mkdtemp()
     al, wi = os.path.join(d, "a.json"), os.path.join(d, "w.json")
     json.dump({"exceptions": ALLOW}, open(al, "w"))
     json.dump({"windows": []}, open(wi, "w"))
-    env = {k: v for k, v in os.environ.items() if not k.startswith("VISIBILITY_AUDIT_TOKEN") and k != "GITHUB_STEP_SUMMARY"}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("VISIBILITY_AUDIT_") and k != "GITHUB_STEP_SUMMARY"}
     r = subprocess.run([sys.executable, "-I", SRC_PATH, "audit", "--allowlist", al, "--windows", wi, "--out-map", os.path.join(d, "m")],
                        capture_output=True, text=True, env=env)
     return r.returncode == 2 and "no credential for" in r.stdout and "could NOT authenticate" in r.stdout
@@ -526,6 +546,8 @@ for c in arms(SRC, report=True):
     bad.append("arm failed: " + c)
 
 MUTANTS = [
+    ("the packages token is sent everywhere", "if url.startswith(self.api + \"/\") and PACKAGES_API.match(url[len(self.api):]):", "if True:", "the packages token goes"),
+    ("a missing packages token falls back to the App", "if not self.packages_token:\n                raise", "if not self.packages_token:\n                return self.token_for(org)\n                raise", "MISSING packages token"),
     ("an empty org passes", "if not repos:\n        rep.failures.append", "if False:\n        rep.failures.append", "ZERO repos"),
     ("a missing baseline reads as no changes", 'return BROKEN, ["NO BASELINE', 'return OK, ["NO BASELINE', "MISSING baseline"),
     ("the A\\B diff is deleted", "for name in a_minus_b:", "for name in []:", "A\\B + UNLINKED"),
