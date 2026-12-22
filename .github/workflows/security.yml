@@ -307,8 +307,8 @@ jobs:
           # and krateo-keycloak-theme's main on 2026-12-22. Each change is scanned where it is proposed:
           # a pull request scans its own commits (base..head, so a secret added and removed again inside it
           # is still found), a merge-queue group its own, and every other event (push, schedule, dispatch)
-          # the FULL history of the commit it checked out. Nothing goes unscanned: a branch is scanned in
-          # its pull request, and main in full on every push. A sha the event names but the clone lacks is
+          # the FULL history of the commit it checked out, so main is scanned in full on every push. NOT
+          # scanned: a branch with no pull request, until one is opened from it. A sha the event names but the clone lacks is
           # a failed measurement, never a silent fall-back to a narrower or wider scan.
           # BEGIN scan
           case "$EVENT" in
