@@ -26,15 +26,15 @@ if len(m) != 1:
     print("FAILED MEASUREMENT: the ovh block is not marked exactly once")
     sys.exit(2)
 BLOCK = textwrap.dedent(m[0])
-EXPECTED_ARMS = 12
+EXPECTED_ARMS = 14
 KEY = "sk-very-secret-value"
 NOTES = "### Fixed\n\n- The operator no longer drops the last subnet when two are created together.\n"
 LEAK = "RESPONSE-BODY-MARKER"
 
 
-def ok(content, finish="stop"):
+def ok(content, finish="stop", usage=None):
     return 200, {"choices": [{"finish_reason": finish, "message": {"content": content}}],
-                 "usage": {"prompt_tokens": 5, "completion_tokens": 7}}
+                 "usage": usage or {"prompt_tokens": 5, "completion_tokens": 7}}
 
 
 def run(block, replies, key=KEY, log="=== abc fix\nbody\n", url=None):
@@ -88,7 +88,8 @@ def a_success(b):
     r = run(b, [ok("\n\n" + NOTES)])
     auth, req = r["seen"][0]
     return (r["rc"] == 0 and r["notes"].strip() == NOTES.strip() and r["notes"].startswith("###") and auth == "Bearer " + KEY
-            and req["model"] == "the-model" and KEY not in r["out"] and "CLAUDE-PATH" not in r["out"] and len(r["seen"]) == 1)
+            and req["model"] == "the-model" and req["max_tokens"] == 16000 and '"reasoning_tokens":' in r["out"]
+            and KEY not in r["out"] and "CLAUDE-PATH" not in r["out"] and len(r["seen"]) == 1)
 
 
 def a_fence(b):
@@ -114,12 +115,22 @@ ARMS = {
     "rate limit": lambda b: failed(run(b, [(429, ERR)]), "rate limiting"),
     "unreachable": lambda b: failed(run(b, [ok(NOTES)], url="http://127.0.0.1:9/"), "could not be reached"),
     "not json": lambda b: failed(run(b, [(200, "<html>" + LEAK)]), "not JSON"),
-    "truncated": lambda b: failed(run(b, [ok(NOTES, "length")]), "stopped before finishing"),
+    "truncated": lambda b: failed(run(b, [ok(NOTES, "length")]),
+                                  "stopped before finishing the notes (finish_reason length, 7 output tokens, ? of them reasoning, limit 16000)"),
+    # The measured failure: the budget went on reasoning. The numbers must reach the annotation.
+    "reasoning": lambda b: failed(run(b, [ok("", "length", {"prompt_tokens": 9, "completion_tokens": 16000,
+                                                            "completion_tokens_details": {"reasoning_tokens": 15990}})]),
+                                  "16000 output tokens, 15990 of them reasoning"),
+    # finish_reason and usage come from the response, so they are reduced before reaching gen.reason.
+    "hostile stop": lambda b: (lambda r: failed(r, "finish_reason scriptxb") and "<" not in r["reason"] and LEAK not in r["reason"])(
+        run(b, [ok(NOTES, "<script>x</b>" + LEAK, {"completion_tokens": LEAK})])),
     "empty": lambda b: failed(run(b, [ok(" \n\n")]), "returned no notes"),
     "repeats": lambda b: failed(run(b, [ok(REPEAT * 3)]), "repeated itself"),
 }
 MUTANTS = [
-    ("a truncated answer is accepted", '[ "$FINISH" = stop ]', "true", "truncated"),
+    ("a truncated answer is accepted", '[ "$FINISH" != stop ]', "false", "truncated"),
+    ("the stop reason reaches the annotation unreduced", "tr -cd 'a-z_'", "cat", "hostile stop"),
+    ("usage text reaches the annotation", 'def n: (numbers | floor | tostring) // "?";', 'def n: tostring;', "hostile stop"),
     ("an empty answer is accepted", "grep -q '[^[:space:]]' \"$RUNNER_TEMP/notes.md\"", "true", "empty"),
     ("a looping answer is accepted", '[ "$DUP" -le 3 ]', "true", "repeats"),
     ("a refused key falls through", "401|403)", "499)", "bad key"),
