@@ -155,6 +155,13 @@ jobs:
           asset: gitleaks_${{ steps.gitleaks-ver.outputs.version }}_linux_x64.tar.gz
           checksums: gitleaks_${{ steps.gitleaks-ver.outputs.version }}_checksums.txt
       - name: Gitleaks (secret scan)
+        # The event's shas arrive through env, never interpolated into the script.
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          MQ_BASE: ${{ github.event.merge_group.base_sha }}
+          MQ_HEAD: ${{ github.event.merge_group.head_sha }}
         run: |
           tar -xzf "${{ steps.gitleaks-dl.outputs.path }}" gitleaks
           # Shared allowlist: documentation, generated API specs, vendored subcharts, sample
@@ -294,11 +301,45 @@ jobs:
           # recurrence cannot be diagnosed from CI at all (#32). The JSON report carries the
           # identifying fields while the value stays redacted: we can name the finding without
           # ever printing it.
+          # WHICH HISTORY IS SCANNED. With no --log-opts gitleaks runs `git log --all`, and the checkout above
+          # (fetch-depth 0) brings every branch, so a test string on ONE unmerged branch failed every pull
+          # request and main in that repository -- krateo-blueprints/krateo-selfservice-blueprint #298/#300
+          # and krateo-keycloak-theme's main on 2026-12-22. Each change is scanned where it is proposed:
+          # a pull request scans its own commits (base..head, so a secret added and removed again inside it
+          # is still found), a merge-queue group its own, and every other event (push, schedule, dispatch)
+          # the FULL history of the commit it checked out. Nothing goes unscanned: a branch is scanned in
+          # its pull request, and main in full on every push. A sha the event names but the clone lacks is
+          # a failed measurement, never a silent fall-back to a narrower or wider scan.
+          # BEGIN scan
+          case "$EVENT" in
+            pull_request|pull_request_target) BASE="$PR_BASE"; HEAD_SHA="$PR_HEAD" ;;
+            merge_group) BASE="$MQ_BASE"; HEAD_SHA="$MQ_HEAD" ;;
+            *) BASE=""; HEAD_SHA="" ;;
+          esac
+          if [ -n "$BASE$HEAD_SHA" ]; then
+            for s in "$BASE" "$HEAD_SHA"; do
+              if ! [[ "$s" =~ ^[0-9a-f]{40}$ ]] || ! git cat-file -e "$s^{commit}" 2>/dev/null; then
+                echo "::error::the $EVENT event names commit '$s', which this clone does not have, so the scan range cannot be formed. This is a failed MEASUREMENT, not a clean result."
+                exit 1
+              fi
+            done
+            RANGE="$BASE..$HEAD_SHA"
+          else
+            RANGE="HEAD"
+          fi
+          # --log-opts REPLACES gitleaks' default (`--full-history --all`), so --full-history is passed here too.
+          N=$(git rev-list --count --full-history "$RANGE")
+          if [ "$N" -eq 0 ]; then
+            echo "::notice::gitleaks scans 0 commits ($RANGE): this $EVENT adds no commits, so there is nothing to scan."
+          else
+            echo "gitleaks scans $N commit(s): git log --full-history $RANGE"
+          fi
           set +e
-          ./gitleaks detect --source=. --config=/tmp/krateo-gitleaks.toml --redact --no-banner \
+          ./gitleaks detect --source=. --log-opts="--full-history $RANGE" --config=/tmp/krateo-gitleaks.toml --redact --no-banner \
             --exit-code=1 --report-format json --report-path /tmp/gitleaks.json
           rc=$?
           set -e
+          # END scan
           if [ "$rc" -ne 0 ]; then
             if [ -s /tmp/gitleaks.json ]; then
               echo "::error::gitleaks found $(jq -r 'length' /tmp/gitleaks.json) finding(s); identifying fields only, values stay redacted:"
