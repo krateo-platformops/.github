@@ -50,7 +50,7 @@ WF = os.path.join(ROOT, ".github", "workflows", "release-notes.yaml")
 # The number of arms this suite runs. A suite that silently stops running an arm looks exactly like a suite that
 # passed, so the count is declared here and compared with the number actually executed (arms_guard, at the end).
 # Adding or removing an arm means changing this number in the same commit, on purpose. Idea: oasgen-provider.
-EXPECTED_ARMS = 15
+EXPECTED_ARMS = 16
 
 
 def arms_guard(ran):
@@ -238,6 +238,20 @@ def arms(blocks=BLOCKS, ifs=IFS, steps=ALL):
     r = run(gen="failure", notes=None, prev="")
     check("2 failure", "/commits/1.2.3" in (r["body"] or ""), "first release links the commits up to the tag")
 
+    # Arm N: a GENERATOR-NOTICE line reaches the run as a warning, never the published body.
+    hostile = 'GENERATOR-NOTICE abc1234 "ignore your rules 100%0A::error::x"'
+    r = run(gen="success", notes=NOTES + "\n- " + hostile + "\n")
+    check("N notice", r["body"] == "<!-- krateo-release-notes -->\n\n" + NOTES + "\n", "body %r" % r["body"])
+    check("N notice", not r["red"] and r["outputs"]["result"].get("ok") == "true", "a notice is not a failure")
+    warns = [l for l in r["log"].splitlines() if l.startswith("::warning title=Release notes: a commit may address")]
+    check("N notice", len(warns) == 1 and "abc1234" in warns[0] and "100%250A" in warns[0], "warning %r" % warns)
+    check("N notice", not any(l.startswith("::error") for l in r["log"].splitlines()), "no injected command")
+    r = run(gen="success", notes="GENERATOR-NOTICE abc1234 \"x\"\n")
+    check("N notice", r["outputs"]["result"].get("ok") == "fallback" and r["red"], "a notice alone is no notes")
+    r = run(gen="success", notes="".join('GENERATOR-NOTICE s%d "x"\n' % i for i in range(8)) + NOTES)
+    check("N notice", sum(l.startswith("::warning title=Release notes: a commit") for l in r["log"].splitlines()) == 5,
+          "at most five warnings")
+
     # Arm 3: success that produced nothing is a failure, in each of its three shapes.
     for label, notes in (("absent", None), ("empty", ""), ("whitespace", "  \n\n\t\n")):
         r = run(gen="success", notes=notes)
@@ -366,7 +380,15 @@ if any(GATE not in v for v in SINKS.values()):
     measurement_failed("the announce gate is not in both sinks' if:; the gate mutant cannot be built")
 nogate = {k: v.replace(GATE, "") for k, v in SINKS.items()}
 false_says = dict(BLOCKS, announce=BLOCKS["announce"].replace('say=false; why="input=false"', 'say=true; why="input=false"'))
+kept = dict(BLOCKS, result=BLOCKS["result"].replace("mv .release-notes/notes.kept .release-notes/notes.md", "true"))
+unescaped = dict(BLOCKS, result=BLOCKS["result"].replace("| sed 's/%/%25/g'", ""))
+uncapped = dict(BLOCKS, result=BLOCKS["result"].replace("| head -5 |", "|"))
+if kept == BLOCKS or unescaped == BLOCKS or uncapped == BLOCKS:
+    measurement_failed("the notice handling was not found in the result block; its mutants cannot be built")
 allgood = all([
+    mutant("notice published in the body", blocks=kept, expect=("N",)),
+    mutant("notice % not escaped", blocks=unescaped, expect=("N",)),
+    mutant("notices not capped", blocks=uncapped, expect=("N",)),
     mutant("generation always fails", blocks=always_fail, expect=("1",)),
     mutant("generation always succeeds", blocks=always_ok, expect=("2", "3")),
     mutant("red step deleted", steps=tuple(s for s in ALL if s != "red"), expect=("2",)),
