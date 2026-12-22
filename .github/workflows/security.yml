@@ -24,6 +24,11 @@ on:
         description: "CodeQL languages whose ANALYSIS may fail without reddening this check, comma-separated (spaces and case ignored). A language analysed and not named here fails the check if its analysis does not complete. Empty = every analysed language must analyse cleanly. NOTE: this does NOT control whether FINDINGS block -- nothing in this workflow fails on a finding, for any language (see the codeql job)."
         type: string
         default: "python"
+      runner:
+        description: "Label of the runner for every job in this workflow. Public repositories should keep the default; a private caller may pass its own runner label, for example from a repository variable with ubuntu-latest as the fallback."
+        type: string
+        required: false
+        default: "ubuntu-latest"
 
 permissions:
   contents: read
@@ -33,7 +38,7 @@ permissions:
 
 jobs:
   detect:
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner }}
     outputs:
       go: ${{ steps.d.outputs.go }}
       gomods: ${{ steps.d.outputs.gomods }}
@@ -84,7 +89,7 @@ jobs:
 
   # --- Repo-wide: dependency + IaC + secret scanning (all repos) ---
   filesystem:
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner }}
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
@@ -336,7 +341,7 @@ jobs:
   codeql:
     needs: detect
     if: needs.detect.outputs.codeql_langs != '[]'
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner }}
     continue-on-error: ${{ contains(fromJSON(needs.detect.outputs.codeql_advisory), matrix.language) }}
     strategy:
       fail-fast: false
@@ -357,7 +362,7 @@ jobs:
   go:
     needs: detect
     if: needs.detect.outputs.go == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner }}
     strategy:
       fail-fast: false
       matrix:
@@ -454,7 +459,7 @@ jobs:
   node:
     needs: detect
     if: needs.detect.outputs.node == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -473,7 +478,7 @@ jobs:
   chart:
     needs: detect
     if: needs.detect.outputs.chart == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: azure/setup-helm@v4
@@ -492,7 +497,7 @@ jobs:
 
   # --- SBOM (always) + optional image scan ---
   sbom:
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner }}
     steps:
       - uses: actions/checkout@v4
       # syft is installed here rather than by anchore/sbom-action, which downloads it anonymously

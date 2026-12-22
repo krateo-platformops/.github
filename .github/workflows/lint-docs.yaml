@@ -13,13 +13,18 @@ on:
         description: "Docs bundle directory (the standard says docs/; override only for transition PRs)."
         type: string
         default: "docs"
+      runner:
+        description: "Label of the runner for every job in this workflow. Public repositories should keep the default; a private caller may pass its own runner label, for example from a repository variable with ubuntu-latest as the fallback."
+        type: string
+        required: false
+        default: "ubuntu-latest"
 
 permissions:
   contents: read
 
 jobs:
   lint-docs:
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner }}
     steps:
       - uses: actions/checkout@v5
         with:

@@ -45,13 +45,18 @@ on:
         description: Space-separated packages to pip install first. Empty string skips the install.
         type: string
         default: "pyyaml"
+      runner:
+        description: "Label of the runner for every job in this workflow. Public repositories should keep the default; a private caller may pass its own runner label, for example from a repository variable with ubuntu-latest as the fallback."
+        type: string
+        required: false
+        default: "ubuntu-latest"
 
 permissions:
   contents: read
 
 jobs:
   self-test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
