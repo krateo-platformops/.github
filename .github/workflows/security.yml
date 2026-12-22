@@ -273,6 +273,22 @@ jobs:
           paths = [
             '''(^|/)go/(core/)?(internal/)?controller/(internal/autogen|translator(/agent)?)/testdata/inputs/[^/]+\.ya?ml$''',
           ]
+          [[allowlists]]
+          description = "AWS's documented example values in the ACK definitions (krateo-aws-blueprint)"
+          # operator/krateo-aws-ack-<service>-crds/files/crds/ holds AWS's published ACK CRDs, unchanged. Their field descriptions
+          # quote AWS's API documentation: the example KMS key ID and the example WAF header names. Neither is a credential.
+          # They recur with every ACK update, so a fingerprint would break. Scoped to those files AND those exact lines:
+          # another key ID or a key in the same file, and the example key ID in any other file, are still caught. Tested with
+          # gitleaks 8.30.1 in git mode on krateo-aws-blueprint#11 (16 findings -> 0) (Diego 2026-12-22).
+          condition = "AND"
+          regexTarget = "line"
+          paths = [
+            '''(^|/)operator/krateo-aws-ack-(kms|sagemaker|wafv2)-crds/files/crds/[^/]+\.yaml$''',
+          ]
+          regexes = [
+            '''^\s*\* Key ID: 1234abcd-12ab-34cd-56ef-1234567890ab\s*$''',
+            '''^\s*Example JSON: "MatchPattern": \{ "ExcludedHeaders": \[ "KeyToExclude1", "KeyToExclude2"\s*$''',
+          ]
           TOML
           # --redact keeps the secret out of the log and must stay. But on its own the job prints
           # "leaks found: N" and nothing else -- not the rule, the file, or the fingerprint -- so a
