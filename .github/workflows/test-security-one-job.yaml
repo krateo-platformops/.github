@@ -8,6 +8,7 @@ on:
       - ".github/workflows/security.yml"
       - ".github/workflows/test-security-one-job.yaml"
       - ".github/scripts/security_one_job_test.py"
+      - ".github/scripts/otel_scan_once_test.py"
   push:
     branches:
       - main
@@ -15,6 +16,7 @@ on:
       - ".github/workflows/security.yml"
       - ".github/workflows/test-security-one-job.yaml"
       - ".github/scripts/security_one_job_test.py"
+      - ".github/scripts/otel_scan_once_test.py"
 
 permissions:
   contents: read
@@ -28,3 +30,5 @@ jobs:
           persist-credentials: false
       - name: both forms run the same checks
         run: PYTHONDONTWRITEBYTECODE=1 python3 .github/scripts/security_one_job_test.py .
+      - name: otel-audit reads the scan before it, its exit code included
+        run: PYTHONDONTWRITEBYTECODE=1 python3 .github/scripts/otel_scan_once_test.py .
