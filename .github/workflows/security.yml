@@ -455,7 +455,7 @@ jobs:
           export GOMEMLIMIT="$(( mem_kib * 7 / 10 ))KiB"
           echo "runner MemTotal ${mem_kib} KiB, nproc $(nproc); GOMEMLIMIT=${GOMEMLIMIT}"
           # Report first; exit with $rc to gate. The result is kept: otel-audit below reads it instead of scanning again.
-          rc=0; govulncheck ./... 2>&1 | tee "$RUNNER_TEMP/govulncheck.txt" || rc="${PIPESTATUS[0]}"
+          set +e; govulncheck ./... 2>&1 | tee "$RUNNER_TEMP/govulncheck.txt"; rc="${PIPESTATUS[0]}"; set -e
           echo "$rc" > "$RUNNER_TEMP/govulncheck.rc"
       - name: gosec (SARIF)
         # v2.30.0's PEELED commit. The tag is ANNOTATED, so `refs/tags/v2.30.0` resolves to a
