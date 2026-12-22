@@ -179,9 +179,30 @@ def py_problems(value):
     return p.stdout.strip()
 
 
+GROUPS = ["apps", "core", "rbac.authorization.k8s.io", "networking.k8s.io", "x.example.io"]
+KINDS = ["Deployment", "Service", "Role", "NetworkPolicy", "Thing"]
+SEPARATORS = ["\n", "\n", "\n", "\r", "\u2028", "\u0085", "\x0b", "\x1c"]
+
+
+def random_value():
+    """Mostly well formed: a sorted list of '<count> <group>/<Kind>' lines, joined by a line break, then corrupted."""
+    keys = sorted({"%s/%s" % (random.choice(GROUPS), random.choice(KINDS)) for _ in range(random.randint(1, 4))},
+                  key=lambda k: k.encode())
+    parts = ["%d %s" % (random.randint(1, 12), k) for k in keys]
+    if random.random() < 0.5:
+        # the join may be a break the checker cuts at and the portal does not
+        sep = random.choice(SEPARATORS)
+        return sep.join(parts)
+    value = "\n".join(parts)
+    for _ in range(random.randint(0, 2)):
+        i = random.randint(0, len(value))
+        value = value[:i] + random.choice(alphabet) + value[i:]
+    return value
+
+
 accepted = 0
 for _ in range(400):
-    value = "".join(random.choice(alphabet) for _ in range(random.randint(1, 14)))
+    value = random_value()
     if not value.strip():
         continue
     if py_problems(value) == "":
@@ -219,7 +240,7 @@ mutant("a missing key refused when enforcing",
        GATE.replace('if [ "${problems}" = MISSING ]; then', 'if false; then'),
        {"missing"})
 mutant("a non-outcome checked too",
-       GATE.replace("!= outcome ]; then", "!= nothing-matches ]; then"),
+       GATE.replace("!= outcome ]; then", "!= outcome ] && false; then"),
        {"not an outcome, old form", "page-set, malformed"})
 mutant("the fetch failure silent",
        re.sub(r'echo "::warning::\$\{cname\}: could not fetch', 'echo "${cname}: could not fetch', GATE),
