@@ -371,7 +371,9 @@ jobs:
             - State only what the log or the file list shows. Never infer a change from the title, summary
               or description of a document or page that a commit touched.
             - Leave out changes that only touch this repository's own CI, tests, linting or documentation
-              wording. If several such changes are all there is, say so in one line.
+              wording. If several such changes are all there is, say so in one line. A change to what a chart
+              or a config accepts (its values schema, a validation pattern, a default) is never housekeeping,
+              however small its diff: say what it now accepts or refuses and what a user must change.
             - When a dependency bump's commit says what changes for users, say that change, not only the
               new version.
             - If a change fixes a defect, say what was broken from the reader's point of view.
