@@ -1,0 +1,36 @@
+# NOT reusable: this repo's own check of release-oci.yaml's `creates form gate`
+# (.github/scripts/release_oci_creates_form_test.py): the block run as written over fixture charts, in the warning
+# mode it ships in and the enforcing mode, with the checker fetched from krateo-blueprints/charts at the pinned
+# commit, a direction test (what the gate accepts the portal accepts) and mutants.
+name: test-release-oci-creates-form
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/release-oci.yaml"
+      - ".github/workflows/test-release-oci-creates-form.yaml"
+      - ".github/scripts/release_oci_creates_form_test.py"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/release-oci.yaml"
+      - ".github/workflows/test-release-oci-creates-form.yaml"
+      - ".github/scripts/release_oci_creates_form_test.py"
+
+permissions:
+  contents: read
+
+jobs:
+  release-oci-creates-form:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: an outcome's krateo.io/creates is in the form the Marketplace reads
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install --quiet "pyyaml==6.0.2"
+          PYTHONDONTWRITEBYTECODE=1 /tmp/venv/bin/python -I .github/scripts/release_oci_creates_form_test.py .

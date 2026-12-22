@@ -1408,6 +1408,132 @@ jobs:
           fi
           # END app-version input gate
 
+          # BEGIN creates form gate (.github/scripts/release_oci_creates_form_test.py runs it)
+          # krateo.io/creates of every chart with `krateo.io/kind: outcome` (krateo-blueprints/charts PUBLISHING.md
+          # rule 20): present, and in the count form `<count> <group>/<Kind>`, one per line, sorted, no repeats. The
+          # Marketplace reads ONLY that form; a line in another shape (an old `group/Kind: some text` list, say) is
+          # dropped by the portal, which then shows "unknown" for what the blueprint creates. This gate looks at
+          # FORM only. Whether the list equals what the chart renders is the chart repository's own lint (the common
+          # checker is the same file), because a render with every input set needs the chart's own fixtures.
+          #
+          # ONE SOURCE FOR THE FORM. The grammar is not written a third time here: it is the `declared()` function of
+          # krateo-blueprints/charts templates/check_creates.py, fetched at a pinned commit and checked against a
+          # pinned sha256, so what the gate accepts is what rule 20 and every chart repository's lint accept. Moving
+          # the pin is a change to these two lines, reviewed. A chart that is not an outcome is not looked at.
+          #
+          # THE SECOND DIRECTION, in this block: everything the checker accepts must also be accepted by the portal,
+          # which cuts the value at "\n" only and keeps a line matching ^[0-9]+ [^ ]+$ (portal helm/marketplace-page
+          # marketplace-detail.yaml, helm/blueprint-onboarding-page restaction.blueprint-install-formdef.yaml, and
+          # compositions-page restaction.composition-detail-catalog.yaml, which also names the two parts). The
+          # checker's own line splitting also cuts at other line breaks (\r, \u2028 ...), so a value it reads as two
+          # good lines can be one line the portal drops; every "\n"-cut line is held to the portal's expression here.
+          #
+          # A MISSING VALUE IS A WARNING FOR GOOD. Rule 20: absent means unknown, and a list is declared only when the
+          # chart's lint can hold it to a render (a wrong list is worse than none). So an outcome without the key is
+          # warned about, never refused, in either mode.
+          #
+          # A MALFORMED VALUE (a line the portal cannot read, a duplicate, an unsorted list) is a WARNING FIRST, THEN AN
+          # ERROR, SWITCHED BY A CHANGED LINE and not by the date. From 22 January 2027 it fails the release (the message
+          # says so); until then it is a warning that names the chart, the line and the remedy. The switch is the single line `creates_form_enforced=` below. A check that turns
+          # red by itself one morning surprises every caller on the day it first runs, and callers move to a newer
+          # workflow by their own pin bumps, so a date inside the workflow would fire on whichever day each caller
+          # bumps, not on the day announced. A changed line is reviewed, announced and tagged like any other change.
+          creates_form_enforced=false
+          creates_checker_commit="8f2676df2d6962815d8a489f5c9ca27871baab29"
+          creates_checker_sha256="b69b87dc15b7eb2e16536f2420549ff353ff49f2cdd1c8f6610f5e48770a6c16"
+          creates_enforce_date="22 January 2027"
+          # A workflow command's text: `%`, CR and LF are escaped as the runner requires, so that text taken from a
+          # chart (its name, a line of its list) can neither end the message early nor start another command.
+          creates_emit() {
+            local t="${2//%/%25}"
+            t="${t//$'\r'/%0D}"
+            t="${t//$'\n'/%0A}"
+            echo "::${1}::${t}"
+          }
+          creates_failed=0
+          creates_fetch=""
+          creates_py=""
+          for d in "${charts[@]}"; do
+            if [ "$(yq -r '.annotations."krateo.io/kind" // ""' "${d}/Chart.yaml")" != outcome ]; then
+              continue
+            fi
+            cname="$(yq -r '.name // ""' "${d}/Chart.yaml")"
+            # THE CHECKER NEEDS NO DOWNLOAD BUT ITSELF. It is fetched once, at the pinned commit, and compared with the
+            # pinned sha256 before anything runs; no package is installed in this step, which holds the registry login.
+            # check_creates.py imports PyYAML only to parse a Chart.yaml; `declared()` calls nothing of it but
+            # `yaml.safe_load(text)`. The gate hands it the one annotation as JSON, read by the yq this workflow already
+            # pins, and a stand-in `yaml` module whose safe_load is json.loads. A different use of yaml in a newer
+            # checker is a changed pin, which is reviewed, and the tests below run this very path.
+            if [ -z "${creates_fetch}" ]; then
+              creates_dir="$(mktemp -d)"
+              creates_py="${creates_dir}/check_creates.py"
+              if ! curl -fsSL --retry 3 --max-time 60 -o "${creates_py}" \
+                   "https://raw.githubusercontent.com/krateo-blueprints/charts/${creates_checker_commit}/templates/check_creates.py"; then
+                creates_fetch="could not fetch krateo-blueprints/charts templates/check_creates.py at ${creates_checker_commit}"
+              elif [ "$(sha256sum "${creates_py}" | cut -d' ' -f1)" != "${creates_checker_sha256}" ]; then
+                creates_fetch="the sha256 of krateo-blueprints/charts templates/check_creates.py at ${creates_checker_commit} differs from the pinned one"
+              else
+                creates_fetch=ok
+              fi
+            fi
+            if [ "${creates_fetch}" != ok ]; then
+              if [ "${creates_form_enforced}" = true ]; then
+                creates_emit error "${cname}: ${creates_fetch}, so krateo.io/creates could not be checked. Nothing is pushed."
+                exit 1
+              fi
+              creates_emit warning "${cname}: ${creates_fetch}, so krateo.io/creates was not checked. This is a warning until ${creates_enforce_date}."
+              continue
+            fi
+            chart_json="$(yq -o=json '{"annotations": {"krateo.io/creates": .annotations."krateo.io/creates"}}' "${d}/Chart.yaml")"
+            problems="$(python3 -I - "${creates_py}" "${chart_json}" <<'PY'
+          import importlib.util
+          import json
+          import re
+          import sys
+          import types
+
+          # check_creates.py reads a Chart.yaml with PyYAML; the gate gives it JSON and this stand-in (see the gate's comment).
+          sys.modules["yaml"] = types.SimpleNamespace(safe_load=json.loads)
+          spec = importlib.util.spec_from_file_location("check_creates", sys.argv[1])
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+          text = sys.argv[2]
+          raw = (json.loads(text).get("annotations") or {}).get("krateo.io/creates")
+          if not raw:
+              print("MISSING")
+              sys.exit(0)
+          _, errs = mod.declared(text)
+          out = list(errs)
+          portal = re.compile(r"^[0-9]+ [^ ]+$")
+          for line in str(raw).split("\n"):
+              if line.strip() and not portal.match(line):
+                  out.append("the portal drops this line (it keeps only '<count> <group>/<Kind>'): %r" % line)
+              if re.match(r"^[^ ]+/[^ ]+: ", line):
+                  out.append("this is the old 'group/Kind: description' form; descriptions belong in the README: %r" % line)
+          seen = []
+          for e in out:
+              if e not in seen:
+                  seen.append(e)
+          print("\n".join(seen))
+          PY
+          )"
+            if [ "${problems}" = MISSING ]; then
+              creates_emit warning "${cname}: krateo.io/creates is not declared, so the portal shows 'unknown' for what it creates. Declare it if your lint can hold it to a render (krateo-blueprints/charts PUBLISHING.md rule 20: absent means unknown; a wrong list is worse than none). This is a warning and stays one."
+            elif [ -n "${problems}" ]; then
+              creates_failed=1
+              msg="${cname}: krateo.io/creates is not in the form the Marketplace reads (krateo-blueprints/charts PUBLISHING.md rule 20; krateo.io/kind is outcome): ${problems//$'\n'/; }. Write it as one '<count> <group>/<Kind>' per line, sorted, and hold it to the render with the common check templates/check_creates.py."
+              if [ "${creates_form_enforced}" = true ]; then
+                creates_emit error "${msg} Nothing is pushed."
+              else
+                creates_emit warning "${msg} This is a warning now; from ${creates_enforce_date} it fails the release."
+              fi
+            fi
+          done
+          if [ "${creates_failed}" -eq 1 ] && [ "${creates_form_enforced}" = true ]; then
+            exit 1
+          fi
+          # END creates form gate
+
           # BEGIN index selection (.github/scripts/release_oci_index_channel_test.py runs it)
           # Which channel each chart is indexed in ('' = not indexed), decided ONCE, before anything is pushed, and
           # read again after the push (the `index_charts` output) so the gate and the publisher cannot disagree.
