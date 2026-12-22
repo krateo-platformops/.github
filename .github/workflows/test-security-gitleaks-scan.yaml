@@ -1,0 +1,56 @@
+# NOT reusable: this repo's own check of WHICH history security.yml's gitleaks step scans
+# (.github/scripts/gitleaks_scan_test.py: the step's `scan` block runs as written, with the real gitleaks,
+# on throwaway repositories). A pull request scans its own commits only, so a value on an unrelated branch
+# never fails it, while one added and removed again inside it does; a push scans main's full history; a
+# fork's head and a merge-queue group are handled; a missing or non-sha event field fails as a measurement.
+# Plus mutants, each of which must make an arm fail.
+name: test-security-gitleaks-scan
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/security.yml"
+      - ".github/workflows/test-security-gitleaks-scan.yaml"
+      - ".github/scripts/gitleaks_scan_test.py"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/security.yml"
+      - ".github/workflows/test-security-gitleaks-scan.yaml"
+      - ".github/scripts/gitleaks_scan_test.py"
+
+permissions:
+  contents: read
+
+jobs:
+  gitleaks-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The same gitleaks the shared step runs: its latest release, else v8.30.1.
+      - name: Gitleaks version
+        id: gitleaks-ver
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          ver="$(gh release view --repo gitleaks/gitleaks --json tagName -q .tagName 2>/dev/null || true)"
+          case "$ver" in v[0-9]*.[0-9]*.[0-9]*) ;; *) ver=v8.30.1 ;; esac
+          echo "tag=$ver" >> "$GITHUB_OUTPUT"
+          echo "version=${ver#v}" >> "$GITHUB_OUTPUT"
+      - name: Download gitleaks
+        id: gitleaks-dl
+        uses: krateo-platformops/.github/.github/actions/release-download@88eaff13555233606da5ff3ff3bfed8f534436ce # main 2026-11-18
+        with:
+          repo: gitleaks/gitleaks
+          tag: ${{ steps.gitleaks-ver.outputs.tag }}
+          asset: gitleaks_${{ steps.gitleaks-ver.outputs.version }}_linux_x64.tar.gz
+          checksums: gitleaks_${{ steps.gitleaks-ver.outputs.version }}_checksums.txt
+      - name: a pull request scans its own commits, a push the full history, never every branch
+        env:
+          ARCHIVE: ${{ steps.gitleaks-dl.outputs.path }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/gl" && tar -xzf "$ARCHIVE" -C "$RUNNER_TEMP/gl" gitleaks
+          PYTHONDONTWRITEBYTECODE=1 GITLEAKS="$RUNNER_TEMP/gl/gitleaks" python3 -I .github/scripts/gitleaks_scan_test.py .
