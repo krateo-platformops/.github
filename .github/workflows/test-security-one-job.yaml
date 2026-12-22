@@ -1,0 +1,30 @@
+# NOT reusable: this repo's own check that security.yml runs the same steps in both of its forms, four parallel jobs on
+# ubuntu-latest or one job on a caller's own runner (.github/scripts/security_one_job_test.py), plus mutants.
+name: test-security-one-job
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/security.yml"
+      - ".github/workflows/test-security-one-job.yaml"
+      - ".github/scripts/security_one_job_test.py"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/security.yml"
+      - ".github/workflows/test-security-one-job.yaml"
+      - ".github/scripts/security_one_job_test.py"
+
+permissions:
+  contents: read
+
+jobs:
+  same-steps:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: both forms run the same checks
+        run: PYTHONDONTWRITEBYTECODE=1 python3 .github/scripts/security_one_job_test.py .

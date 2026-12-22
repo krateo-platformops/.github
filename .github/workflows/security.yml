@@ -37,63 +37,29 @@ permissions:
   pull-requests: read      # gitleaks-action lists PR commits on pull_request events
 
 jobs:
-  detect:
-    runs-on: ${{ inputs.runner }}
-    outputs:
-      go: ${{ steps.d.outputs.go }}
-      gomods: ${{ steps.d.outputs.gomods }}
-      node: ${{ steps.d.outputs.node }}
-      python: ${{ steps.d.outputs.python }}
-      codeql_langs: ${{ steps.d.outputs.codeql_langs }}
-      codeql_advisory: ${{ steps.d.outputs.codeql_advisory }}
-      chart: ${{ steps.d.outputs.chart }}
-    steps:
-      - uses: actions/checkout@v4
-      - id: d
-        shell: bash
-        env:
-          # Through env, never interpolated into the script body: a `${{ }}` inside `run:` is pasted as
-          # source before bash sees it, so a caller's value would be executed rather than read.
-          CODEQL_ADVISORY_LANGUAGES: ${{ inputs.codeql-advisory-languages }}
-        run: |
-          mods=$(find . -maxdepth 3 -name go.mod -not -path "*/vendor/*" -not -path "*/.git/*" | xargs -r -n1 dirname | sed "s#^\./##" | sort -u | jq -R . | jq -sc .)
-          [ -z "$mods" ] && mods="[]"
-          [ "$mods" = "[]" ] && echo "go=false" >> "$GITHUB_OUTPUT" || echo "go=true" >> "$GITHUB_OUTPUT"
-          echo "gomods=$mods" >> "$GITHUB_OUTPUT"
-          echo "node=$([ -f package.json ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
-          # Python = a TRACKED *.py outside vendored/dependency trees. Captured into a variable (not
-          # `grep -q` on a pipe) so an early-exiting reader cannot SIGPIPE the producer under pipefail.
-          pyfiles=$(git ls-files '*.py' | grep -Ev '(^|/)(vendor|node_modules|third_party|site-packages|\.venv|venv)/' || true)
-          py=false; [ -n "$pyfiles" ] && py=true
-          echo "python=$py" >> "$GITHUB_OUTPUT"
-          # The CodeQL language matrix, built by jq so it is always a valid JSON array for any
-          # combination of the three flags ([] when none). It replaces a hand-assembled format()
-          # string with conditional commas, which does not scale past two languages.
-          gohas=false; [ "$mods" != "[]" ] && gohas=true
-          nodehas=false; [ -f package.json ] && nodehas=true
-          langs=$(jq -nc --arg go "$gohas" --arg node "$nodehas" --arg py "$py" \
-            '[ (if $go == "true" then "go" else empty end),
-               (if $node == "true" then "javascript-typescript" else empty end),
-               (if $py == "true" then "python" else empty end) ]')
-          echo "codeql_langs=$langs" >> "$GITHUB_OUTPUT"
-          # Which of those languages are ADVISORY. Normalised to a JSON ARRAY here, in shell, instead of
-          # being matched as a CSV in the job expression: `contains()` on a string is a SUBSTRING test, so
-          # "typescript" would match "javascript-typescript" and silently stop blocking on it. On an array
-          # it is an exact element test. Spaces trimmed and case folded so "Python, go" is not a typo trap;
-          # an empty input yields [], which blocks on every analysed language.
-          adv=$(jq -Rc 'split(",") | map(ascii_downcase | gsub("^[[:space:]]+|[[:space:]]+$"; ""))
-                        | map(select(length > 0))' <<<"$CODEQL_ADVISORY_LANGUAGES")
-          echo "codeql_advisory=$adv" >> "$GITHUB_OUTPUT"
-          if [ -n "$(git ls-files 'Chart.yaml' '**/Chart.yaml')" ]; then
-            echo "chart=true" >> "$GITHUB_OUTPUT"; else echo "chart=false" >> "$GITHUB_OUTPUT"; fi
-
+  # TWO FORMS OF THE SAME CHECKS, chosen by the `runner` input.
+  #   * ubuntu-latest (every public repository): detect, filesystem, chart and sbom are four parallel jobs.
+  #   * any other runner: a caller's own runners give every job a whole machine and then delete it, so four short jobs
+  #     cost four machines. There `detect`, at the end of this file, runs all of these steps in ONE job, and the
+  #     other three jobs are skipped. A job skipped by its own `if:` counts as passed for a required check, and
+  #     `security / detect` turns red if any of the checks does. SO A REPOSITORY THAT PASSES ITS OWN RUNNER MUST REQUIRE
+  #     `security / detect`: requiring only `filesystem` or `sbom` would let a finding through. On 2026-12-22 all 32
+  #     private repositories that require one of them require `detect` too (organisation rule require-security-pipeline).
+  # Each step is written once, where it carries an &anchor, and `detect` reuses it by *alias*. Its `if:` serves both:
+  # in a job of its own it runs as any step does; in the combined job it also runs after an earlier check failed.
+  # test-security-one-job.yaml refuses a step that is in only one of the two forms.
   # --- Repo-wide: dependency + IaC + secret scanning (all repos) ---
   filesystem:
+    if: inputs.runner == 'ubuntu-latest'
+    env:
+      OWN_JOB: "true"
     runs-on: ${{ inputs.runner }}
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
-      - name: Repo's scoped Trivy exceptions (.trivyignore.yaml), if any
+      - &trivy_exceptions
+        name: Repo's scoped Trivy exceptions (.trivyignore.yaml), if any
+        if: ${{ env.OWN_JOB == 'true' && success() || inputs.runner != 'ubuntu-latest' && !cancelled() }}
         # A repo may scope an exception to specific files only with Trivy's YAML ignore format
         # (`misconfigurations: [{id, paths, statement}]`); the plain `.trivyignore` Trivy reads by default
         # can only silence a finding repo-wide. trivy-action reads YAML only when passed `trivyignores`
@@ -102,7 +68,9 @@ jobs:
         # packages, never the repo's files these exceptions name.
         id: trivyignore
         run: if [ -f .trivyignore.yaml ]; then echo "file=.trivyignore.yaml" >> "$GITHUB_OUTPUT"; fi
-      - name: Trivy (vuln + misconfig + secrets)
+      - &trivy
+        name: Trivy (vuln + misconfig + secrets)
+        if: ${{ env.OWN_JOB == 'true' && success() || inputs.runner != 'ubuntu-latest' && !cancelled() }}
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: fs
@@ -113,11 +81,15 @@ jobs:
           severity: CRITICAL,HIGH
           exit-code: "0"        # REPORT-ONLY: uploads every CRITICAL+HIGH finding to code-scanning for
                                 # visibility, never fails. Enforcement is the gate step below.
-      - name: Upload Trivy SARIF
+      - &trivy_upload
+        name: Upload Trivy SARIF
+        if: ${{ env.OWN_JOB == 'true' && success() || inputs.runner != 'ubuntu-latest' && !cancelled() }}
         uses: github/codeql-action/upload-sarif@v3
         continue-on-error: true   # code-scanning upload unavailable on private repos without GHAS
         with: { sarif_file: trivy-fs.sarif, category: trivy-fs }
-      - name: Trivy gate (CRITICAL — enforced)
+      - &trivy_gate
+        name: Trivy gate (CRITICAL — enforced)
+        if: ${{ env.OWN_JOB == 'true' && success() || inputs.runner != 'ubuntu-latest' && !cancelled() }}
         # ENFORCEMENT: fails the (required) `security / filesystem` check on any CRITICAL vuln/secret/
         # misconfig, so a critical cannot merge (org admins bypass). Scoped to CRITICAL first — HIGH
         # stays report-only above until the fleet is baselined, then bump `severity` here to
@@ -135,7 +107,9 @@ jobs:
       # gitleaks-action@v2 charges ORG-owned repos; the gitleaks TOOL is MIT/free. Install the binary
       # and scan in GIT mode (commit history). NOTE: --no-git wrongly scans .git/ pack files as plain
       # data (slow + false positives); git mode on the runner-owned checkout is correct + fast.
-      - name: Gitleaks version (latest release, else v8.30.1)
+      - &gitleaks_version
+        name: Gitleaks version (latest release, else v8.30.1)
+        if: ${{ env.OWN_JOB == 'true' && success() || inputs.runner != 'ubuntu-latest' && !cancelled() }}
         id: gitleaks-ver
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
@@ -146,7 +120,9 @@ jobs:
       # Downloaded with the job's token and retried on transient errors only, then checked against
       # the release's sha256 file: anonymous downloads 504ed under GitHub's 2026-11-09 incident and
       # failed this job in authn and installer until re-run by hand.
-      - name: Download gitleaks
+      - &download_gitleaks
+        name: Download gitleaks
+        if: ${{ env.OWN_JOB == 'true' && success() || inputs.runner != 'ubuntu-latest' && !cancelled() }}
         id: gitleaks-dl
         uses: krateo-platformops/.github/.github/actions/release-download@88eaff13555233606da5ff3ff3bfed8f534436ce # main 2026-11-18
         with:
@@ -154,7 +130,9 @@ jobs:
           tag: ${{ steps.gitleaks-ver.outputs.tag }}
           asset: gitleaks_${{ steps.gitleaks-ver.outputs.version }}_linux_x64.tar.gz
           checksums: gitleaks_${{ steps.gitleaks-ver.outputs.version }}_checksums.txt
-      - name: Gitleaks (secret scan)
+      - &gitleaks
+        name: Gitleaks (secret scan)
+        if: ${{ env.OWN_JOB == 'true' && success() || inputs.runner != 'ubuntu-latest' && !cancelled() }}
         # The event's shas arrive through env, never interpolated into the script.
         env:
           EVENT: ${{ github.event_name }}
@@ -381,7 +359,8 @@ jobs:
   # `codeql: skipping`, and a job skipped by its own `if:` reports success.
   codeql:
     needs: detect
-    if: needs.detect.outputs.codeql_langs != '[]'
+    # `!cancelled()`: in the combined form `detect` may be red because a check failed, and these must run all the same.
+    if: ${{ !cancelled() && needs.detect.outputs.codeql_langs != '' && needs.detect.outputs.codeql_langs != '[]' }}
     runs-on: ${{ inputs.runner }}
     continue-on-error: ${{ contains(fromJSON(needs.detect.outputs.codeql_advisory), matrix.language) }}
     strategy:
@@ -402,7 +381,7 @@ jobs:
   # --- Go: vulnerable-deps + gosec ---
   go:
     needs: detect
-    if: needs.detect.outputs.go == 'true'
+    if: ${{ !cancelled() && needs.detect.outputs.go == 'true' }}
     runs-on: ${{ inputs.runner }}
     strategy:
       fail-fast: false
@@ -499,7 +478,7 @@ jobs:
   # --- Node/TS: dependency audit ---
   node:
     needs: detect
-    if: needs.detect.outputs.node == 'true'
+    if: ${{ !cancelled() && needs.detect.outputs.node == 'true' }}
     runs-on: ${{ inputs.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -518,26 +497,37 @@ jobs:
   # --- Helm charts: lint + policy + IaC ---
   chart:
     needs: detect
-    if: needs.detect.outputs.chart == 'true'
+    if: inputs.runner == 'ubuntu-latest' && needs.detect.outputs.chart == 'true'
+    env:
+      OWN_JOB: "true"
     runs-on: ${{ inputs.runner }}
     steps:
       - uses: actions/checkout@v4
-      - uses: azure/setup-helm@v4
+      - &setup_helm
+        uses: azure/setup-helm@v4
+        if: ${{ env.OWN_JOB == 'true' && success() || inputs.runner != 'ubuntu-latest' && !cancelled() && env.HAS_CHART == 'true' }}
         with:
           # The helm every chart workflow here pins (release-oci, chart-images). Unset, setup-helm installs "latest".
           version: v3.19.0
-      - name: helm lint
+      - &helm_lint
+        name: helm lint
+        if: ${{ env.OWN_JOB == 'true' && success() || inputs.runner != 'ubuntu-latest' && !cancelled() && env.HAS_CHART == 'true' }}
         run: |
           for c in $(git ls-files '**/Chart.yaml' 'Chart.yaml' | xargs -n1 dirname | sort -u); do
             echo "== helm lint $c =="; helm lint "$c" || true
           done
-      - name: kube-linter
+      - &kube_linter
+        name: kube-linter
+        if: ${{ env.OWN_JOB == 'true' && success() || inputs.runner != 'ubuntu-latest' && !cancelled() && env.HAS_CHART == 'true' }}
         uses: stackrox/kube-linter-action@v1
         with: { directory: . }
         continue-on-error: true
 
   # --- SBOM (always) + optional image scan ---
   sbom:
+    if: inputs.runner == 'ubuntu-latest'
+    env:
+      OWN_JOB: "true"
     runs-on: ${{ inputs.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -545,7 +535,9 @@ jobs:
       # with no retry and so failed this job under GitHub's 2026-11-09 incident. Same tool and
       # version the action used (v1.42.3), fetched with the job's token, retried on transient
       # errors only, and checked against the release's sha256 file.
-      - name: Download syft
+      - &download_syft
+        name: Download syft
+        if: ${{ env.OWN_JOB == 'true' && success() || inputs.runner != 'ubuntu-latest' && !cancelled() }}
         id: syft
         uses: krateo-platformops/.github/.github/actions/release-download@88eaff13555233606da5ff3ff3bfed8f534436ce # main 2026-11-18
         with:
@@ -553,14 +545,19 @@ jobs:
           tag: v1.42.3
           asset: syft_1.42.3_linux_amd64.tar.gz
           checksums: syft_1.42.3_checksums.txt
-      - name: Generate SBOM (SPDX)
+      - &generate_sbom
+        name: Generate SBOM (SPDX)
+        if: ${{ env.OWN_JOB == 'true' && success() || inputs.runner != 'ubuntu-latest' && !cancelled() }}
         run: |
           tar -xzf "${{ steps.syft.outputs.path }}" -C "$RUNNER_TEMP" syft
           "$RUNNER_TEMP/syft" scan dir:. -o spdx-json=sbom.spdx.json
-      - uses: actions/upload-artifact@v4
+      - &sbom_upload
+        uses: actions/upload-artifact@v4
+        if: ${{ env.OWN_JOB == 'true' && success() || inputs.runner != 'ubuntu-latest' && !cancelled() }}
         with: { name: sbom, path: sbom.spdx.json }
-      - name: Trivy image scan (optional)
-        if: inputs.image-ref != ''
+      - &image_scan
+        name: Trivy image scan (optional)
+        if: ${{ inputs.image-ref != '' && (env.OWN_JOB == 'true' && success() || inputs.runner != 'ubuntu-latest' && !cancelled()) }}
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: image
@@ -569,11 +566,88 @@ jobs:
           output: trivy-image.sarif
           severity: CRITICAL,HIGH
           exit-code: "0"
-      - name: Upload image SARIF
-        if: inputs.image-ref != ''
+      - &image_scan_upload
+        name: Upload image SARIF
+        if: ${{ inputs.image-ref != '' && (env.OWN_JOB == 'true' && success() || inputs.runner != 'ubuntu-latest' && !cancelled()) }}
         uses: github/codeql-action/upload-sarif@v3
         continue-on-error: true   # code-scanning upload unavailable on private repos without GHAS
         with: { sarif_file: trivy-image.sarif, category: trivy-image }
+
+  # --- What the repo contains; on a caller's own runner also every check above but CodeQL, go and node ---
+  detect:
+    runs-on: ${{ inputs.runner }}
+    outputs:
+      go: ${{ steps.d.outputs.go }}
+      gomods: ${{ steps.d.outputs.gomods }}
+      node: ${{ steps.d.outputs.node }}
+      python: ${{ steps.d.outputs.python }}
+      codeql_langs: ${{ steps.d.outputs.codeql_langs }}
+      codeql_advisory: ${{ steps.d.outputs.codeql_advisory }}
+      chart: ${{ steps.d.outputs.chart }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ inputs.runner == 'ubuntu-latest' && 1 || 0 }}   # the combined form also scans the history
+      - id: d
+        shell: bash
+        env:
+          # Through env, never interpolated into the script body: a `${{ }}` inside `run:` is pasted as
+          # source before bash sees it, so a caller's value would be executed rather than read.
+          CODEQL_ADVISORY_LANGUAGES: ${{ inputs.codeql-advisory-languages }}
+        run: |
+          mods=$(find . -maxdepth 3 -name go.mod -not -path "*/vendor/*" -not -path "*/.git/*" | xargs -r -n1 dirname | sed "s#^\./##" | sort -u | jq -R . | jq -sc .)
+          [ -z "$mods" ] && mods="[]"
+          [ "$mods" = "[]" ] && echo "go=false" >> "$GITHUB_OUTPUT" || echo "go=true" >> "$GITHUB_OUTPUT"
+          echo "gomods=$mods" >> "$GITHUB_OUTPUT"
+          echo "node=$([ -f package.json ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          # Python = a TRACKED *.py outside vendored/dependency trees. Captured into a variable (not
+          # `grep -q` on a pipe) so an early-exiting reader cannot SIGPIPE the producer under pipefail.
+          pyfiles=$(git ls-files '*.py' | grep -Ev '(^|/)(vendor|node_modules|third_party|site-packages|\.venv|venv)/' || true)
+          py=false; [ -n "$pyfiles" ] && py=true
+          echo "python=$py" >> "$GITHUB_OUTPUT"
+          # The CodeQL language matrix, built by jq so it is always a valid JSON array for any
+          # combination of the three flags ([] when none). It replaces a hand-assembled format()
+          # string with conditional commas, which does not scale past two languages.
+          gohas=false; [ "$mods" != "[]" ] && gohas=true
+          nodehas=false; [ -f package.json ] && nodehas=true
+          langs=$(jq -nc --arg go "$gohas" --arg node "$nodehas" --arg py "$py" \
+            '[ (if $go == "true" then "go" else empty end),
+               (if $node == "true" then "javascript-typescript" else empty end),
+               (if $py == "true" then "python" else empty end) ]')
+          echo "codeql_langs=$langs" >> "$GITHUB_OUTPUT"
+          # Which of those languages are ADVISORY. Normalised to a JSON ARRAY here, in shell, instead of
+          # being matched as a CSV in the job expression: `contains()` on a string is a SUBSTRING test, so
+          # "typescript" would match "javascript-typescript" and silently stop blocking on it. On an array
+          # it is an exact element test. Spaces trimmed and case folded so "Python, go" is not a typo trap;
+          # an empty input yields [], which blocks on every analysed language.
+          adv=$(jq -Rc 'split(",") | map(ascii_downcase | gsub("^[[:space:]]+|[[:space:]]+$"; ""))
+                        | map(select(length > 0))' <<<"$CODEQL_ADVISORY_LANGUAGES")
+          echo "codeql_advisory=$adv" >> "$GITHUB_OUTPUT"
+          if [ -n "$(git ls-files 'Chart.yaml' '**/Chart.yaml')" ]; then
+            echo "chart=true" >> "$GITHUB_OUTPUT"; echo "HAS_CHART=true" >> "$GITHUB_ENV"   # the latter for the chart steps below
+          else echo "chart=false" >> "$GITHUB_OUTPUT"; fi
+      # On a caller's own runner only: the steps of filesystem, chart and sbom, written there. Each check starts from a clean checkout.
+      - *trivy_exceptions
+      - *trivy
+      - *trivy_upload
+      - *trivy_gate
+      - *gitleaks_version
+      - *download_gitleaks
+      - *gitleaks
+      - name: Back to the files as checked out
+        if: ${{ inputs.runner != 'ubuntu-latest' && !cancelled() }}
+        run: git clean -ffdxq   # the scan above leaves its report and the gitleaks program here
+      - *setup_helm
+      - *helm_lint
+      - *kube_linter
+      - name: Back to the files as checked out
+        if: ${{ inputs.runner != 'ubuntu-latest' && !cancelled() }}
+        run: git clean -ffdxq   # or the SBOM would list what the checks left here
+      - *download_syft
+      - *generate_sbom
+      - *sbom_upload
+      - *image_scan
+      - *image_scan_upload
 
   # --- cosign keyless signing: enable per repo that publishes images (see README) ---
   # sign:
