@@ -10,6 +10,11 @@ on:
       x:
         type: string
         required: false
+      runner:
+        description: "Label of the runner for every job in this workflow. Public repositories should keep the default; a private caller may pass its own runner label, for example from a repository variable with ubuntu-latest as the fallback."
+        type: string
+        required: false
+        default: "ubuntu-latest"
     outputs:
       received:
         description: "[<value>] (the delimited value)"
@@ -22,7 +27,7 @@ permissions: {}
 
 jobs:
   probe:
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner }}
     outputs:
       received: ${{ steps.p.outputs.received }}
       bytes: ${{ steps.p.outputs.bytes }}

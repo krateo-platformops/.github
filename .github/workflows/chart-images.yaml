@@ -87,6 +87,11 @@ on:
         description: "true: the repository vendors its Helm subcharts (charts/<name>-<version>.tgz next to a Chart.lock). The gate then runs NO `helm dependency build/update`, and FAILS naming the chart and the archive if any Chart.lock dependency has no archive, or a chart declares dependencies but has no Chart.lock. false (default): unchanged, every chart is built with `helm dependency build || update` as before. See `vendored_dependencies` in the header."
         type: boolean
         default: false
+      runner:
+        description: "Label of the runner for every job in this workflow. Public repositories should keep the default; a private caller may pass its own runner label, for example from a repository variable with ubuntu-latest as the fallback."
+        type: string
+        required: false
+        default: "ubuntu-latest"
     outputs:
       missing_count:
         description: "Images the registry positively reported absent (HTTP 404 / MANIFEST_UNKNOWN). Any non-zero value fails the job. Observation only: there is no input that lets a caller publish past it."
@@ -121,7 +126,7 @@ permissions:
 
 jobs:
   chart-images:
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner }}
     # A finite ceiling, so the gate always REPORTS instead of being cancelled by the platform's 360-minute default
     # (which reads as infrastructure flakiness rather than as a finding). A caller cannot set this: `timeout-minutes`
     # is not an allowed key on a job that `uses:` a reusable workflow. The number is sized against the probe budget
@@ -329,8 +334,9 @@ jobs:
           # detail. Measured cost to weigh against that: ~50s per world on this runner, node-image pull
           # included (test-chart-images: 21-35s before these arms, 136s with two clusters).
           # (An earlier draft of this comment justified envtest by self-hosted runners having no
-          # container runtime. That was FALSE -- this job is `runs-on: ubuntu-latest`, which always has
-          # Docker -- and the reasoning above replaces it.)
+          # container runtime. That was FALSE -- the default runner, ubuntu-latest, always has Docker, and a
+          # caller that passes its own `runner` must provide Docker too -- and the reasoning above
+          # replaces it.)
           #
           # The node image pins Kubernetes to helm 3.19.0's OWN built-in KubeVersion. Under
           # --dry-run=server helm may take the server's version in place of --kube-version, which is how

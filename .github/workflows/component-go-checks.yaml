@@ -36,6 +36,11 @@ on:
           invalidates a sibling's go.sum.
         type: boolean
         default: false
+      runner:
+        description: "Label of the runner for every job in this workflow. Public repositories should keep the default; a private caller may pass its own runner label, for example from a repository variable with ubuntu-latest as the fallback."
+        type: string
+        required: false
+        default: "ubuntu-latest"
     secrets:
       CODECOV_TOKEN:
         required: false
@@ -55,7 +60,7 @@ jobs:
   static:
     name: static analysis
     if: ${{ inputs.vet || inputs.fmt_check }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -163,7 +168,7 @@ jobs:
 
   test:
     name: test
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -244,7 +249,7 @@ jobs:
   crds-drift:
     name: CRDs drift guard
     if: ${{ inputs.crd_drift }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5

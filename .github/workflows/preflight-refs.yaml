@@ -38,6 +38,11 @@ on:
           ghcr.io/krateo-blueprints. The warning never changes the exit code.
         type: string
         default: ""
+      runner:
+        description: "Label of the runner for every job in this workflow. Public repositories should keep the default; a private caller may pass its own runner label, for example from a repository variable with ubuntu-latest as the fallback."
+        type: string
+        required: false
+        default: "ubuntu-latest"
 
 permissions:
   contents: read
@@ -45,7 +50,7 @@ permissions:
 jobs:
   preflight:
     name: preflight
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

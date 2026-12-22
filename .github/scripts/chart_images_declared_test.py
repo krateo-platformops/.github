@@ -565,9 +565,9 @@ mut = mutate(UNV, UNV.replace('if [ "$unverified" -gt 0 ]; then', 'if false; the
 rc_m, out_m, _ = gate(multi(A1, A2), [], curl_default="429", step=mut)
 check("classify, negative control: with the unverified exit removed the same run is GREEN (rc 0), so the arm above would catch a green result",
       rc_m == 0 and "OK: every chart-referenced image exists" in out_m, out_m)
-check("classify: no input lets a caller publish past it (the workflow still takes exactly its five inputs, none an opt-out)",
+check("classify: no input lets a caller publish past it (the workflow still takes exactly its six inputs, none an opt-out)",
       set(yaml.safe_load(open(WF))[True]["workflow_call"]["inputs"])
-      == {"chart_version", "app_version", "chart_root", "ref", "vendored_dependencies"}, "")
+      == {"chart_version", "app_version", "chart_root", "ref", "vendored_dependencies", "runner"}, "")
 
 # a clean run is still silent about all of this
 rc, out, probes = gate(multi(A1, A2), [A1, A2])
