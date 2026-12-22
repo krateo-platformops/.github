@@ -73,6 +73,10 @@ PY_BODY = re.search(r"<<'PY'\n(.*?)\nPY\n", GATE, re.S)
 if not PY_BODY:
     measurement_failed("the block has no python heredoc")
 
+if re.search(r"\bpip\b|\bvenv\b", GATE):
+    FAILS.append("the block installs a package: it holds the registry login")
+    print("FAIL: the block must not pip install or create a venv")
+
 GOOD = "1 apps/Deployment\n1 core/Service\n2 rbac.authorization.k8s.io/Role"
 
 
@@ -140,7 +144,11 @@ def arm(gate, label_prefix="", only=None):
     check("not an outcome, missing", chart("", None), False, 0)
     check("page-set, malformed", chart("page-set", "nonsense"), False, 0)
     check("checker cannot be fetched", chart("outcome", GOOD), True, 1, "could not fetch", commit="0" * 40)
-    check("checker sha256 differs", chart("outcome", GOOD), True, 1, "could not fetch", sha="0" * 64)
+    check("checker sha256 differs", chart("outcome", GOOD), True, 1, "differs from the pinned one", sha="0" * 64)
+    pc = run(gate, chart("outcome", None, name="100%done"))
+    res.append((label_prefix + "a % in a chart name is escaped in the message", "100%25done" in pc[1] and "::warning::" in pc[1]))
+    ml = run(gate, chart("outcome", "1 apps/Deployment\nbad%0Aline"))
+    res.append((label_prefix + "a % and a line break in the list cannot start a command", "bad%250Aline" in ml[1] and ml[1].count("::warning::") == 1))
     return res
 
 
@@ -160,6 +168,7 @@ url = "https://raw.githubusercontent.com/krateo-blueprints/charts/%s/templates/c
 if subprocess.run(["curl", "-fsSL", "--retry", "3", "-o", cpy, url]).returncode != 0:
     measurement_failed("cannot fetch the pinned checker from " + url)
 import hashlib  # noqa: E402
+import json  # noqa: E402
 
 if hashlib.sha256(open(cpy, "rb").read()).hexdigest() != PINS["sha256"].group(1):
     measurement_failed("the pinned checker's sha256 is not the one the block pins")
@@ -171,9 +180,9 @@ alphabet = ["1", "2", "0", "10", " ", " ", "/", "a", "b", "apps", "core", "Deplo
 
 def py_problems(value):
     with tempfile.TemporaryDirectory() as w:
-        cp = os.path.join(w, "Chart.yaml")
-        open(cp, "w").write(chart("outcome", value))
-        p = subprocess.run([sys.executable, "-I", "-", cpy, cp], input=PY_BODY.group(1), capture_output=True, text=True)
+        # What the block hands the checker: the one annotation as JSON (yq's output), no Chart.yaml and no PyYAML.
+        text = json.dumps({"annotations": {"krateo.io/creates": value}})
+        p = subprocess.run([sys.executable, "-I", "-", cpy, text], input=PY_BODY.group(1), capture_output=True, text=True)
     if p.returncode != 0:
         measurement_failed("the block's python failed: " + p.stderr)
     return p.stdout.strip()
@@ -243,11 +252,14 @@ mutant("a non-outcome checked too",
        GATE.replace("!= outcome ]; then", "!= outcome ] && false; then"),
        {"not an outcome, old form", "page-set, malformed"})
 mutant("the fetch failure silent",
-       re.sub(r'echo "::warning::\$\{cname\}: could not fetch', 'echo "${cname}: could not fetch', GATE),
+       re.sub(r'creates_emit warning "\$\{cname\}: \$\{creates_fetch\}', 'echo "${cname}: ${creates_fetch}', GATE),
        {"checker cannot be fetched"})
 mutant("the sha256 not compared",
-       re.sub(r'\|\| \[ "\$\(sha256sum[^\n]*\\\n\s*', '', GATE),
+       re.sub(r'elif \[ "\$\(sha256sum[^\n]*; then', 'elif false; then', GATE),
        {"checker sha256 differs"})
+mutant("the % not escaped",
+       GATE.replace('local t="${2//%/%25}"', 'local t="${2}"'),
+       set())
 
 if FAILS:
     print("\n%d failed:" % len(FAILS))

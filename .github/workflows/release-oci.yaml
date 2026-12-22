@@ -1442,57 +1442,74 @@ jobs:
           creates_checker_commit="8f2676df2d6962815d8a489f5c9ca27871baab29"
           creates_checker_sha256="b69b87dc15b7eb2e16536f2420549ff353ff49f2cdd1c8f6610f5e48770a6c16"
           creates_enforce_date="22 January 2027"
+          # A workflow command's text: `%`, CR and LF are escaped as the runner requires, so that text taken from a
+          # chart (its name, a line of its list) can neither end the message early nor start another command.
+          creates_emit() {
+            local t="${2//%/%25}"
+            t="${t//$'\r'/%0D}"
+            t="${t//$'\n'/%0A}"
+            echo "::${1}::${t}"
+          }
           creates_failed=0
+          creates_fetch=""
           creates_py=""
-          creates_venv=""
           for d in "${charts[@]}"; do
             if [ "$(yq -r '.annotations."krateo.io/kind" // ""' "${d}/Chart.yaml")" != outcome ]; then
               continue
             fi
             cname="$(yq -r '.name // ""' "${d}/Chart.yaml")"
-            if [ -z "${creates_py}" ]; then
+            # THE CHECKER NEEDS NO DOWNLOAD BUT ITSELF. It is fetched once, at the pinned commit, and compared with the
+            # pinned sha256 before anything runs; no package is installed in this step, which holds the registry login.
+            # check_creates.py imports PyYAML only to parse a Chart.yaml; `declared()` calls nothing of it but
+            # `yaml.safe_load(text)`. The gate hands it the one annotation as JSON, read by the yq this workflow already
+            # pins, and a stand-in `yaml` module whose safe_load is json.loads. A different use of yaml in a newer
+            # checker is a changed pin, which is reviewed, and the tests below run this very path.
+            if [ -z "${creates_fetch}" ]; then
               creates_dir="$(mktemp -d)"
               creates_py="${creates_dir}/check_creates.py"
               if ! curl -fsSL --retry 3 --max-time 60 -o "${creates_py}" \
-                   "https://raw.githubusercontent.com/krateo-blueprints/charts/${creates_checker_commit}/templates/check_creates.py" \
-                 || [ "$(sha256sum "${creates_py}" | cut -d' ' -f1)" != "${creates_checker_sha256}" ] \
-                 || ! python3 -m venv "${creates_dir}/venv" \
-                 || ! "${creates_dir}/venv/bin/pip" install --quiet "pyyaml==6.0.2"; then
-                if [ "${creates_form_enforced}" = true ]; then
-                  echo "::error::${cname}: could not fetch krateo-blueprints/charts templates/check_creates.py at ${creates_checker_commit} (or its sha256 differs), so krateo.io/creates could not be checked. Nothing is pushed."
-                  exit 1
-                fi
-                echo "::warning::${cname}: could not fetch krateo-blueprints/charts templates/check_creates.py at ${creates_checker_commit} (or its sha256 differs), so krateo.io/creates was not checked. This is a warning until ${creates_enforce_date}."
-                creates_py="skip"
-                continue
+                   "https://raw.githubusercontent.com/krateo-blueprints/charts/${creates_checker_commit}/templates/check_creates.py"; then
+                creates_fetch="could not fetch krateo-blueprints/charts templates/check_creates.py at ${creates_checker_commit}"
+              elif [ "$(sha256sum "${creates_py}" | cut -d' ' -f1)" != "${creates_checker_sha256}" ]; then
+                creates_fetch="the sha256 of krateo-blueprints/charts templates/check_creates.py at ${creates_checker_commit} differs from the pinned one"
+              else
+                creates_fetch=ok
               fi
-              creates_venv="${creates_dir}/venv"
             fi
-            if [ "${creates_py}" = skip ]; then
+            if [ "${creates_fetch}" != ok ]; then
+              if [ "${creates_form_enforced}" = true ]; then
+                creates_emit error "${cname}: ${creates_fetch}, so krateo.io/creates could not be checked. Nothing is pushed."
+                exit 1
+              fi
+              creates_emit warning "${cname}: ${creates_fetch}, so krateo.io/creates was not checked. This is a warning until ${creates_enforce_date}."
               continue
             fi
-            problems="$("${creates_venv}/bin/python" -I - "${creates_py}" "${d}/Chart.yaml" <<'PY'
+            chart_json="$(yq -o=json '{"annotations": {"krateo.io/creates": .annotations."krateo.io/creates"}}' "${d}/Chart.yaml")"
+            problems="$(python3 -I - "${creates_py}" "${chart_json}" <<'PY'
           import importlib.util
+          import json
           import re
           import sys
+          import types
 
+          # check_creates.py reads a Chart.yaml with PyYAML; the gate gives it JSON and this stand-in (see the gate's comment).
+          sys.modules["yaml"] = types.SimpleNamespace(safe_load=json.loads)
           spec = importlib.util.spec_from_file_location("check_creates", sys.argv[1])
           mod = importlib.util.module_from_spec(spec)
           spec.loader.exec_module(mod)
-          text = open(sys.argv[2]).read()
-          raw = (mod.yaml.safe_load(text).get("annotations") or {}).get("krateo.io/creates")
+          text = sys.argv[2]
+          raw = (json.loads(text).get("annotations") or {}).get("krateo.io/creates")
           if not raw:
               print("MISSING")
               sys.exit(0)
           _, errs = mod.declared(text)
           out = list(errs)
-          if raw:
-              portal = re.compile(r"^[0-9]+ [^ ]+$")
-              for line in str(raw).split("\n"):
-                  if line.strip() and not portal.match(line):
-                      out.append("the portal drops this line (it keeps only '<count> <group>/<Kind>'): %r" % line)
-                  if re.match(r"^[^ ]+/[^ ]+: ", line):
-                      out.append("this is the old 'group/Kind: description' form; descriptions belong in the README: %r" % line)
+          portal = re.compile(r"^[0-9]+ [^ ]+$")
+          for line in str(raw).split("\n"):
+              if line.strip() and not portal.match(line):
+                  out.append("the portal drops this line (it keeps only '<count> <group>/<Kind>'): %r" % line)
+              if re.match(r"^[^ ]+/[^ ]+: ", line):
+                  out.append("this is the old 'group/Kind: description' form; descriptions belong in the README: %r" % line)
           seen = []
           for e in out:
               if e not in seen:
@@ -1501,14 +1518,14 @@ jobs:
           PY
           )"
             if [ "${problems}" = MISSING ]; then
-              echo "::warning::${cname}: krateo.io/creates is not declared, so the portal shows 'unknown' for what it creates. Declare it if your lint can hold it to a render (krateo-blueprints/charts PUBLISHING.md rule 20: absent means unknown; a wrong list is worse than none). This is a warning and stays one."
+              creates_emit warning "${cname}: krateo.io/creates is not declared, so the portal shows 'unknown' for what it creates. Declare it if your lint can hold it to a render (krateo-blueprints/charts PUBLISHING.md rule 20: absent means unknown; a wrong list is worse than none). This is a warning and stays one."
             elif [ -n "${problems}" ]; then
               creates_failed=1
               msg="${cname}: krateo.io/creates is not in the form the Marketplace reads (krateo-blueprints/charts PUBLISHING.md rule 20; krateo.io/kind is outcome): ${problems//$'\n'/; }. Write it as one '<count> <group>/<Kind>' per line, sorted, and hold it to the render with the common check templates/check_creates.py."
               if [ "${creates_form_enforced}" = true ]; then
-                echo "::error::${msg} Nothing is pushed."
+                creates_emit error "${msg} Nothing is pushed."
               else
-                echo "::warning::${msg} This is a warning now; from ${creates_enforce_date} it fails the release."
+                creates_emit warning "${msg} This is a warning now; from ${creates_enforce_date} it fails the release."
               fi
             fi
           done
