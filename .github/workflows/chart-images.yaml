@@ -167,7 +167,7 @@ jobs:
           ref: ${{ inputs.ref }} # empty: the checkout action's default, the caller's commit
 
       - name: Install Helm
-        uses: azure/setup-helm@v4
+        uses: azure/setup-helm@v5
         with:
           version: v3.19.0
 

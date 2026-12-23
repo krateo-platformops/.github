@@ -529,7 +529,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - &setup_helm
-        uses: azure/setup-helm@v4
+        uses: azure/setup-helm@v5
         if: ${{ env.OWN_JOB == 'true' && success() || inputs.runner != 'ubuntu-latest' && !cancelled() && env.HAS_CHART == 'true' }}
         with:
           # The helm every chart workflow here pins (release-oci, chart-images). Unset, setup-helm installs "latest".
