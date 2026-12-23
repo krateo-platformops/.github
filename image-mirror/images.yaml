@@ -1,0 +1,1070 @@
+# Third-party runtime images that our charts run, and what may be copied to our own registry.
+# Read image-mirror/README.md first. Nothing in this file is approved yet: every entry is either
+# `waiting-licence` or `exception`, so the copy workflow plans nothing.
+#
+# What is listed
+#   Runtime images only: images a pod of the host platform or of a tenant cluster runs (or that a chart
+#   names as its default). Order: host platform on by default, host platform behind a feature, tenant
+#   clusters, then the exceptions.
+# What is left out on purpose
+#   * Build stages (Dockerfile bases), CI-only images and test images.
+#   * Images that carry our own names (ghcr.io/krateo-*): they are not third-party.
+#   * Names that appear only in the default values of an upstream sub-chart and that no default render
+#     starts (for example the database images of the Kyverno reports server).
+#   * The MongoDB operator's other enterprise-path names (database, init and Ops Manager init images).
+#   * Blueprint charts and some optional components are not scanned yet and will be added.
+# Where the values come from (read 2026-12-23)
+#   Tags: the chart versions pinned by the installer on its main branch, and the charts and repositories
+#   named in `used_by`. Where the pin of a component had not moved since the installer was rendered on
+#   2026-12-21, that render was used. `digest_from: chart-pin` means a chart names the digest and the
+#   registry still serves it; `registry` means the digest was read from the registry on `digest_read`
+#   for the tag (the chart names no digest). A digest is the digest of the index, or of the single
+#   manifest when the image is not an index.
+# Fields
+#   source, tag, digest      the image as the chart names it, and what it is today; tag is null when the
+#                            chart names a digest only (the target then carries the tag sha256-<hex>)
+#   copy_from                another repository that serves the SAME digest, checked on 2026-12-23;
+#                            used for the copy instead of the source when set
+#   also_named_as            other names the same image has in charts (same digest, same target)
+#   target                   where the copy goes; null for exceptions
+#   licence                  SPDX id, only where the project states it; otherwise null
+#   contents                 base system and GPL software inside, from published SBOMs and image build
+#                            history; `reviewed: false` until a person qualified in licensing has looked
+#   used_by, scope, runs     public charts or components; host or tenant; default, feature or named-only
+#   status, reason           waiting-licence | approved | exception; why, when it needs saying
+schema: 1
+target_prefix: ghcr.io/krateo-platformops/mirror/
+images:
+
+  # === Host platform, installed by default ===
+  - source: docker.hyperdx.io/hyperdx/hyperdx
+    tag: 2.46.0
+    digest: sha256:3002ce9ea2c0c9032f27e6541eb7485884bc9b8f9263faf0c8b80973b6c58c6e
+    digest_from: registry
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/hyperdx/hyperdx:2.46.0
+    licence: null
+    contents:
+      base: Alpine plus Node
+      gpl: 'yes'
+      summary: '1164 packages (23 unknown); GPL software inside: busybox, apk-tools'
+      reviewed: false
+    used_by:
+    - krateo-observability
+    scope:
+    - host
+    runs: default
+    status: waiting-licence
+
+  - source: docker.clickhouse.com/clickhouse/clickstack-otel-collector
+    tag: 2.46.0
+    digest: sha256:759e2136311a6c9343a1b31e0494dd7e623958f70fdcf8a50fca08be33e4aaee
+    digest_from: registry
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/clickhouse/clickstack-otel-collector:2.46.0
+    licence: null
+    contents: null
+    used_by:
+    - krateo-observability
+    scope:
+    - host
+    runs: default
+    status: waiting-licence
+
+  - source: docker.io/clickhouse/clickhouse-server
+    tag: 26.10.3.7
+    digest: sha256:739e099abd1157390960a59e4532d21781d8fde57e6e4151cb920ea02c30b1ce
+    digest_from: registry
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/clickhouse/clickhouse-server:26.10.3.7
+    licence: Apache-2.0
+    contents:
+      base: Ubuntu family
+      gpl: 'yes'
+      summary: '112 packages (11 without a licence); GPL software inside: bash, coreutils, dpkg, busybox and others'
+      reviewed: false
+    used_by:
+    - krateo-observability
+    scope:
+    - host
+    runs: default
+    status: waiting-licence
+
+  - source: docker.io/clickhouse/clickhouse-keeper
+    tag: 26.10.3.7
+    digest: sha256:f6e6c8e64d44358179f5ab33f4f925cc365bd02d1907d60183e57bb0c27f4bf1
+    digest_from: registry
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/clickhouse/clickhouse-keeper:26.10.3.7
+    licence: Apache-2.0
+    contents:
+      base: Alpine
+      gpl: 'yes'
+      summary: '23 packages (1 unknown); GPL software inside: busybox, apk-tools, bash, readline'
+      reviewed: false
+    used_by:
+    - krateo-observability
+    scope:
+    - host
+    runs: default
+    status: waiting-licence
+
+  - source: quay.io/kiwigrid/k8s-sidecar
+    tag: 2.10.1
+    digest: sha256:7eac5c4fed714a18d038fc9fea57d8744d113367935dac0ea4eb6a87cef704a3
+    digest_from: registry
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/kiwigrid/k8s-sidecar:2.10.1
+    licence: null
+    contents:
+      base: Alpine 3.22.4 plus Python
+      gpl: 'yes'
+      summary: no SBOM published; GPL by its base system (busybox, apk-tools)
+      reviewed: false
+    used_by:
+    - krateo-observability
+    scope:
+    - host
+    runs: default
+    status: waiting-licence
+
+  - source: docker.io/library/busybox
+    tag: null
+    digest: sha256:1fcf5df59121b92d61e066df1788e8df0cc35623f5d62d9679a41e163b6a0cdb
+    digest_from: chart-pin
+    digest_read: '2026-12-23'
+    copy_from: public.ecr.aws/docker/library/busybox
+    target: ghcr.io/krateo-platformops/mirror/library/busybox:sha256-1fcf5df59121b92d61e066df1788e8df0cc35623f5d62d9679a41e163b6a0cdb
+    licence: null
+    contents:
+      base: BusyBox plus glibc
+      gpl: 'yes'
+      summary: BusyBox is GPL-2.0, glibc is LGPL; this review was of busybox 1.37, the version behind this digest was not checked
+      reviewed: false
+    used_by:
+    - krateo-observability
+    scope:
+    - host
+    runs: default
+    status: waiting-licence
+    reason: The chart names the image by digest only, without a tag.
+
+  - source: ghcr.io/clickhouse/clickhouse-operator
+    tag: v0.0.7
+    digest: sha256:d51ca53f09677ebf46ac78bddf8d2dc5e0e412bd2062be3e596bed5879748886
+    digest_from: registry
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/clickhouse/clickhouse-operator:v0.0.7
+    licence: null
+    contents: null
+    used_by:
+    - clickhouse-operator
+    scope:
+    - host
+    runs: default
+    status: waiting-licence
+
+  - source: ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib
+    tag: 0.158.0
+    digest: sha256:c5918f78992ee73b0d6f0e599423ac5ec52dd5d9726733114d6eca53d5a32ed5
+    digest_from: registry
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.158.0
+    licence: null
+    contents:
+      base: one Go binary, CA certificates, config
+      gpl: 'yes'
+      summary: 'release SBOM lists 1061 packages: 19 copyleft, mostly MPL-2.0; 3 list GPL-2.0 files among other licences (ebpf-profiler, obi, modernc libc); 3 unknown'
+      reviewed: false
+    used_by:
+    - otel-collector-daemonset
+    - otel-collector-tailsampling
+    - otel-collector-gateway
+    - otel-collector-export
+    scope:
+    - host
+    runs: default
+    status: waiting-licence
+
+  - source: quay.io/mongodb/mongodb-kubernetes
+    tag: 1.10.0
+    digest: sha256:e49504301cbda4bb6640d5437b686b03e21d966806ab3c92e5206f76a170a733
+    digest_from: registry
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/mongodb/mongodb-kubernetes:1.10.0
+    licence: Apache-2.0
+    contents: null
+    used_by:
+    - mongodb-operator
+    scope:
+    - host
+    runs: default
+    status: waiting-licence
+    reason: Apache-2.0 applies to managing MongoDB Community clusters, which is the only use here.
+
+  - source: quay.io/mongodb/mongodb-agent
+    tag: 108.0.25.9029-1
+    digest: sha256:c9b4f0aea474501ea6a271e31e56d77b4c690000895fe64661723e480892f729
+    digest_from: registry
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/mongodb/mongodb-agent:108.0.25.9029-1
+    licence: null
+    contents: null
+    used_by:
+    - mongodb-operator
+    scope:
+    - host
+    runs: default
+    status: waiting-licence
+    reason: No licence found for this image. Waiting for an answer from the person who reviews licences.
+
+  - source: quay.io/mongodb/mongodb-kubernetes-readinessprobe
+    tag: 1.0.24
+    digest: sha256:f64d4c85ea6397bb5f092bba23e60b389f286f07b5fe7e84a748d1227d444504
+    digest_from: registry
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/mongodb/mongodb-kubernetes-readinessprobe:1.0.24
+    licence: null
+    contents: null
+    used_by:
+    - mongodb-operator
+    scope:
+    - host
+    runs: default
+    status: waiting-licence
+
+  - source: quay.io/mongodb/mongodb-kubernetes-operator-version-upgrade-post-start-hook
+    tag: 1.0.10
+    digest: sha256:1aa0938caab95f55e95b9727ef652e38c182af4d713d0d4b325e0d44aae9ea59
+    digest_from: registry
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/mongodb/mongodb-kubernetes-operator-version-upgrade-post-start-hook:1.0.10
+    licence: null
+    contents: null
+    used_by:
+    - mongodb-operator
+    scope:
+    - host
+    runs: default
+    status: waiting-licence
+
+  - source: quay.io/mongodb/mongodb-community-server
+    tag: 5.0.32-ubi8
+    digest: sha256:abf4f4595edd835e6e015f0b00d5de88aba07cb8ee5659e610428f7c1b98fb66
+    digest_from: registry
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/mongodb/mongodb-community-server:5.0.32-ubi8
+    licence: SSPL-1.0
+    contents: null
+    used_by:
+    - mongodb-operator
+    - krateo-observability
+    scope:
+    - host
+    runs: default
+    status: waiting-licence
+    reason: 'Server is SSPL v1: section 6 allows binaries only together with the matching source. Waiting for an answer from the person who reviews licences.'
+
+  - source: docker.io/alpine/k8s
+    tag: 1.37.4
+    digest: sha256:cab28545efcaa712d0493994d01040683f625ee4db65aa43c37d8e666a65a887
+    digest_from: chart-pin
+    digest_read: '2026-12-23'
+    also_named_as:
+    - mirror.gcr.io/alpine/k8s:1.37.4
+    target: ghcr.io/krateo-platformops/mirror/alpine/k8s:1.37.4
+    licence: MIT
+    contents: null
+    used_by:
+    - break-glass
+    - trial-reaper
+    - child-platform-profile
+    - restore-check
+    - openbao
+    scope:
+    - host
+    - tenant
+    runs: default
+    status: waiting-licence
+
+  - source: docker.io/alpine/k8s
+    tag: 1.36.8
+    digest: sha256:b8b23ddaa464e75889d71fcd8581d19bcad4d0b84d42ee7532afe2806031c034
+    digest_from: chart-pin
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/alpine/k8s:1.36.8
+    licence: MIT
+    contents:
+      base: Alpine plus command-line tools
+      gpl: 'yes'
+      summary: '1350 packages (1259 without a licence in the SBOM); GPL software inside: busybox, bash, git, gettext'
+      reviewed: false
+    used_by:
+    - portal
+    scope:
+    - host
+    runs: default
+    status: waiting-licence
+
+  - source: docker.io/curlimages/curl
+    tag: 8.24.0
+    digest: sha256:7e4453d5b75226300a567e6b7b865d8c0da503d1550bbf5cd57849d69c8d9d4c
+    digest_from: chart-pin
+    digest_read: '2026-12-23'
+    copy_from: quay.io/curl/curl
+    target: ghcr.io/krateo-platformops/mirror/curlimages/curl:8.24.0
+    licence: null
+    contents: null
+    used_by:
+    - blueprint-sandbox
+    - showback
+    scope:
+    - host
+    runs: default
+    status: waiting-licence
+
+  - source: quay.io/curl/curl
+    tag: 8.24.0
+    digest: sha256:7e4453d5b75226300a567e6b7b865d8c0da503d1550bbf5cd57849d69c8d9d4c
+    digest_from: chart-pin
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/curl/curl:8.24.0
+    licence: null
+    contents: null
+    used_by:
+    - krateo-scheduled-export
+    scope:
+    - host
+    runs: default
+    status: waiting-licence
+
+  - source: ghcr.io/jqlang/jq
+    tag: 1.8.2
+    digest: sha256:b9c68867e5766576263a222e91db3de422d802069c7af70440e667a95344e486
+    digest_from: chart-pin
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/jqlang/jq:1.8.2
+    licence: null
+    contents: null
+    used_by:
+    - krateo-scheduled-export
+    scope:
+    - host
+    runs: default
+    status: waiting-licence
+
+  - source: ghcr.io/openbao/openbao-snapshot-agent
+    tag: 0.4.5
+    digest: sha256:ef2c80770e30bba3fcf4d7911cb829607efcea7e7c1a917210c9fa1ba55a8249
+    digest_from: chart-pin
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/openbao/openbao-snapshot-agent:0.4.5
+    licence: null
+    contents: null
+    used_by:
+    - openbao
+    scope:
+    - host
+    runs: feature
+    status: waiting-licence
+
+  - source: quay.io/openbao/openbao
+    tag: 2.7.4
+    digest: sha256:6e7c059d654591ae0bc342e9d86d7f8e8c63ecc3353d1b7ea9087da302969908
+    digest_from: chart-pin
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/openbao/openbao:2.7.4
+    licence: MPL-2.0
+    contents: null
+    used_by:
+    - openbao
+    scope:
+    - host
+    runs: default
+    status: waiting-licence
+
+  - source: ghcr.io/cloudnative-pg/cloudnative-pg
+    tag: 1.30.1
+    digest: sha256:923c267ec29636db3bee20f993d0ec4973fa22998e1adad37da79e4d32b5bc07
+    digest_from: registry
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/cloudnative-pg/cloudnative-pg:1.30.1
+    licence: null
+    contents: null
+    used_by:
+    - cloudnative-pg
+    scope:
+    - host
+    runs: default
+    status: waiting-licence
+
+  - source: ghcr.io/cloudnative-pg/postgresql
+    tag: 18.6-system-trixie
+    digest: sha256:48a0038fdd9672d12853d5300666b2592f97f9d34a993ea42e3ecb5a9a5e43e3
+    digest_from: registry
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/cloudnative-pg/postgresql:18.6-system-trixie
+    licence: null
+    contents: null
+    used_by:
+    - cloudnative-pg
+    - keycloak
+    scope:
+    - host
+    runs: default
+    status: waiting-licence
+    reason: 'Not named in any chart: it is the default image of the CloudNativePG operator, read from a running cluster by the installer''s lock.'
+
+  - source: ghcr.io/external-secrets/external-secrets
+    tag: v2.15.0
+    digest: sha256:6888f243e5f8f7592c6d7fae2a5547c9e33531441b47b53807b9093b25a00e31
+    digest_from: registry
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/external-secrets/external-secrets:v2.15.0
+    licence: null
+    contents: null
+    used_by:
+    - external-secrets
+    - child-platform-profile
+    scope:
+    - host
+    - tenant
+    runs: default
+    status: waiting-licence
+
+  - source: quay.io/keycloak/keycloak-operator
+    tag: 26.8.3
+    digest: sha256:911d7a9f5616f9a5556fe61eb43e99f7de67159eafae849830827b73882f7906
+    digest_from: registry
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/keycloak/keycloak-operator:26.8.3
+    licence: Apache-2.0
+    contents: null
+    used_by:
+    - keycloak-operator
+    scope:
+    - host
+    runs: default
+    status: waiting-licence
+
+  - source: quay.io/keycloak/keycloak
+    tag: 26.8.3
+    digest: sha256:d4b6ba7b426d96b94d4b47d631d6eaa435c86a4857785491522aec92c51bc222
+    digest_from: registry
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/keycloak/keycloak:26.8.3
+    licence: Apache-2.0
+    contents: null
+    used_by:
+    - keycloak-operator
+    scope:
+    - host
+    runs: default
+    status: waiting-licence
+    reason: Default server image of the operator; the keycloak chart's own Keycloak resource names another image.
+
+
+  # === Host platform, behind a feature ===
+  - source: docker.io/clickhouse/clickhouse-server
+    tag: 24.8.14.39-alpine
+    digest: sha256:b002e56ed5c16e224c312527f6fcba7e77216fec5d7a88a7828f59efc614feb5
+    digest_from: registry
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/clickhouse/clickhouse-server:24.8.14.39-alpine
+    licence: Apache-2.0
+    contents: null
+    used_by:
+    - krateo-audit-worm
+    scope:
+    - host
+    runs: feature
+    status: waiting-licence
+
+  - source: docker.io/clickhouse/clickhouse-server
+    tag: null
+    digest: sha256:f5443f9ffa48f0154cdd50cab39fed732201762574a27f04f1f564bbba81832d
+    digest_from: chart-pin
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/clickhouse/clickhouse-server:sha256-f5443f9ffa48f0154cdd50cab39fed732201762574a27f04f1f564bbba81832d
+    licence: Apache-2.0
+    contents: null
+    used_by:
+    - krateo-portal-rollup
+    - krateo-slo-rollup
+    scope:
+    - host
+    runs: feature
+    status: waiting-licence
+    reason: The charts name 26.8-alpine with this digest; the tag has since moved to another digest, so only the digest is recorded.
+
+  - source: docker.io/alpine/openssl
+    tag: 3.5.10
+    digest: sha256:72ac6c059a033219aa3360ed623af5f77e875f03e8ed652c6a122b40c940e272
+    digest_from: chart-pin
+    digest_read: '2026-12-23'
+    also_named_as:
+    - mirror.gcr.io/alpine/openssl:3.5.10
+    target: ghcr.io/krateo-platformops/mirror/alpine/openssl:3.5.10
+    licence: null
+    contents: null
+    used_by:
+    - openbao
+    scope:
+    - host
+    runs: feature
+    status: waiting-licence
+    reason: Only for the optional KMIP certificate request.
+
+  - source: ghcr.io/falcosuessgott/vault-kubernetes-kms
+    tag: v1.4.0
+    digest: sha256:7d39d1ab5b72559f6963aa1b65ea62647144c68e1e79f5d276c8717391fb34d9
+    digest_from: chart-pin
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/falcosuessgott/vault-kubernetes-kms:v1.4.0
+    licence: MIT
+    contents: null
+    used_by:
+    - openbao
+    scope:
+    - host
+    runs: feature
+    status: waiting-licence
+
+  - source: ghcr.io/cloudnative-pg/plugin-barman-cloud
+    tag: v0.16.0
+    digest: sha256:6404a416718bd7aad943c67a25a7bb20d0558b43edfeab0bf167f013ca435882
+    digest_from: registry
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/cloudnative-pg/plugin-barman-cloud:v0.16.0
+    licence: null
+    contents: null
+    used_by:
+    - plugin-barman-cloud
+    scope:
+    - host
+    runs: feature
+    status: waiting-licence
+
+  - source: ghcr.io/cloudnative-pg/plugin-barman-cloud-sidecar
+    tag: v0.16.0
+    digest: sha256:c669259e20ed1e11fad821f735c396c19d929985aa05b9544b13ecc8b5a386d0
+    digest_from: registry
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/cloudnative-pg/plugin-barman-cloud-sidecar:v0.16.0
+    licence: null
+    contents: null
+    used_by:
+    - plugin-barman-cloud
+    scope:
+    - host
+    runs: feature
+    status: waiting-licence
+
+  - source: reg.kyverno.io/kyverno/background-controller
+    tag: v1.19.2
+    digest: sha256:c46e124f21ef8a6bb4b48de57106808b1007edcd5ddd4ff7df5d23b9efa60ce2
+    digest_from: registry
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/kyverno/background-controller:v1.19.2
+    licence: null
+    contents: null
+    used_by:
+    - kyverno
+    scope:
+    - host
+    runs: feature
+    status: waiting-licence
+
+  - source: reg.kyverno.io/kyverno/cleanup-controller
+    tag: v1.19.2
+    digest: sha256:d7340aa7c9315080c3dafa7b765d090ced37353e89e5cd7a3f9ac69e8fb532b2
+    digest_from: registry
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/kyverno/cleanup-controller:v1.19.2
+    licence: null
+    contents: null
+    used_by:
+    - kyverno
+    scope:
+    - host
+    runs: feature
+    status: waiting-licence
+
+  - source: reg.kyverno.io/kyverno/kyverno-cli
+    tag: v1.19.2
+    digest: sha256:322ec5044d600930cb3af0e56dc33154a2d1d1fba58f4cadad3f47be7e78b11c
+    digest_from: registry
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/kyverno/kyverno-cli:v1.19.2
+    licence: null
+    contents: null
+    used_by:
+    - kyverno
+    scope:
+    - host
+    runs: feature
+    status: waiting-licence
+
+  - source: reg.kyverno.io/kyverno/kyverno
+    tag: v1.19.2
+    digest: sha256:c8c4dd09e720d2cd7fd24ca73ac28e46651001372f988e0cba3f2f612f04b955
+    digest_from: registry
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/kyverno/kyverno:v1.19.2
+    licence: null
+    contents: null
+    used_by:
+    - kyverno
+    scope:
+    - host
+    runs: feature
+    status: waiting-licence
+
+  - source: reg.kyverno.io/kyverno/kyvernopre
+    tag: v1.19.2
+    digest: sha256:27f3cc52e628559b56d08363b85316819802086c9808606914f7805a244148f4
+    digest_from: registry
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/kyverno/kyvernopre:v1.19.2
+    licence: null
+    contents: null
+    used_by:
+    - kyverno
+    scope:
+    - host
+    runs: feature
+    status: waiting-licence
+
+  - source: reg.kyverno.io/kyverno/reports-controller
+    tag: v1.19.2
+    digest: sha256:5fb6d3e738050dbce84f60ecabaede7665fbe0578d07c1e8c912443b035e79c3
+    digest_from: registry
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/kyverno/reports-controller:v1.19.2
+    licence: null
+    contents: null
+    used_by:
+    - kyverno
+    scope:
+    - host
+    runs: feature
+    status: waiting-licence
+
+  - source: ghcr.io/kyverno/readiness-checker
+    tag: v1.19.2
+    digest: sha256:02600428e7c956e222f4376413525866ed9fec28e6bcb1222774ce6bf5fc904a
+    digest_from: registry
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/kyverno/readiness-checker:v1.19.2
+    licence: null
+    contents: null
+    used_by:
+    - kyverno
+    scope:
+    - host
+    runs: feature
+    status: waiting-licence
+
+  - source: quay.io/jetstack/cert-manager-acmesolver
+    tag: v1.21.1
+    digest: sha256:dbc7cc1354f603918e7c5af7f55a0a620537394452c93a565bde75c6f48e8837
+    digest_from: registry
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/jetstack/cert-manager-acmesolver:v1.21.1
+    licence: null
+    contents: null
+    used_by:
+    - cert-manager
+    scope:
+    - host
+    runs: feature
+    status: waiting-licence
+
+  - source: quay.io/jetstack/cert-manager-cainjector
+    tag: v1.21.1
+    digest: sha256:ccf6b919ec0500745a47a910118f834f9636d0aac1ff221245cd2557ed8c7c98
+    digest_from: registry
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/jetstack/cert-manager-cainjector:v1.21.1
+    licence: null
+    contents: null
+    used_by:
+    - cert-manager
+    scope:
+    - host
+    runs: feature
+    status: waiting-licence
+
+  - source: quay.io/jetstack/cert-manager-controller
+    tag: v1.21.1
+    digest: sha256:416a2d76870d996460e62bd7f521bf14fa017be9e3e904aab92163a331fcb61a
+    digest_from: registry
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/jetstack/cert-manager-controller:v1.21.1
+    licence: null
+    contents: null
+    used_by:
+    - cert-manager
+    scope:
+    - host
+    runs: feature
+    status: waiting-licence
+
+  - source: quay.io/jetstack/cert-manager-startupapicheck
+    tag: v1.21.1
+    digest: sha256:d8ab6416e6e7303a86fa0a8daa82c94a8001f21c9d78eb2e7db20534e5d07ae8
+    digest_from: registry
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/jetstack/cert-manager-startupapicheck:v1.21.1
+    licence: null
+    contents: null
+    used_by:
+    - cert-manager
+    scope:
+    - host
+    runs: feature
+    status: waiting-licence
+
+  - source: quay.io/jetstack/cert-manager-webhook
+    tag: v1.21.1
+    digest: sha256:d8b3961b51c8c7320633f8208dc46bf88aa13804d0f7cbe48a096b2c523cee42
+    digest_from: registry
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/jetstack/cert-manager-webhook:v1.21.1
+    licence: null
+    contents: null
+    used_by:
+    - cert-manager
+    scope:
+    - host
+    runs: feature
+    status: waiting-licence
+
+  - source: quay.io/jetstack/trust-manager
+    tag: v0.20.0
+    digest: sha256:de4b046e141225d5461c54226f83f60d06b9308aecc905a04440ccbb68227dee
+    digest_from: registry
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/jetstack/trust-manager:v0.20.0
+    licence: null
+    contents: null
+    used_by:
+    - trust-manager
+    scope:
+    - host
+    runs: feature
+    status: waiting-licence
+
+  - source: quay.io/jetstack/trust-pkg-debian-bookworm
+    tag: 20230311-deb12u1.1
+    digest: sha256:f30f21806f25a5309d2cdc30c664688cf364f3df99038f3241f100f9126e401a
+    digest_from: registry
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/jetstack/trust-pkg-debian-bookworm:20230311-deb12u1.1
+    licence: null
+    contents: null
+    used_by:
+    - trust-manager
+    scope:
+    - host
+    runs: feature
+    status: waiting-licence
+
+  - source: registry.k8s.io/external-dns/external-dns
+    tag: v0.21.0
+    digest: sha256:f53faaf71cb270d1ca9dce6ea0c94bfebf1a18696263487f0fbc74b9bf2bd7ff
+    digest_from: registry
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/external-dns/external-dns:v0.21.0
+    licence: null
+    contents: null
+    used_by:
+    - external-dns
+    scope:
+    - host
+    runs: feature
+    status: waiting-licence
+
+  - source: cr.agentgateway.dev/controller
+    tag: v1.4.1
+    digest: null
+    target: ghcr.io/krateo-platformops/mirror/controller:v1.4.1
+    licence: null
+    contents: null
+    used_by:
+    - agentgateway
+    scope:
+    - host
+    runs: feature
+    status: waiting-licence
+    reason: 'The digest could not be read: this registry refused an anonymous request (HTTP 403) on 2026-12-23.'
+
+  - source: gcr.io/gke-release/cnrm/operator
+    tag: 1.158.0
+    digest: sha256:0abd1324ad09a287307aadc73006271e6b4c1511fe74a0e96e4bae088fd92331
+    digest_from: registry
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/gke-release/cnrm/operator:1.158.0
+    licence: null
+    contents: null
+    used_by:
+    - gcp-configconnector
+    scope:
+    - host
+    runs: feature
+    status: waiting-licence
+    reason: The Config Connector source repository is Apache-2.0; no terms were found for this image. Waiting for an answer from the person who reviews licences.
+
+  - source: docker.io/envoyproxy/envoy
+    tag: v1.37-latest
+    digest: sha256:7765ad61185fca9c9a770c9e2cad640d085d708ae9c22f3741345e88331472a4
+    digest_from: registry
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/envoyproxy/envoy:v1.37-latest
+    licence: Apache-2.0
+    contents: null
+    used_by:
+    - mongodb-operator
+    scope:
+    - host
+    runs: named-only
+    status: waiting-licence
+    reason: Named by the MongoDB operator chart as its Search default; our charts do not enable that feature. The tag floats.
+
+  - source: docker.io/otel/opentelemetry-collector-contrib
+    tag: 0.152.0
+    digest: sha256:f41d7995565df3733b7568702073a9c490792f9c6ac60684fe6a4da21a313f8d
+    digest_from: registry
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/otel/opentelemetry-collector-contrib:0.152.0
+    licence: null
+    contents: null
+    used_by:
+    - mongodb-operator
+    scope:
+    - host
+    runs: named-only
+    status: waiting-licence
+    reason: Named by the MongoDB operator chart as its Search metrics default; our charts do not enable that feature. The copy at ghcr.io serves a different digest for this tag, so it is not used as a source.
+
+
+  # === Tenant clusters (every child unless stated) ===
+  - source: ghcr.io/loft-sh/kubernetes
+    tag: v1.36.8
+    digest: sha256:1be6869612bb3d3a1965b61b29753a4fba8465f739a841743b1854c9f88c6ce7
+    digest_from: chart-pin
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/loft-sh/kubernetes:v1.36.8
+    licence: Apache-2.0
+    contents: null
+    used_by:
+    - child-platform-profile
+    scope:
+    - tenant
+    runs: default
+    status: waiting-licence
+    reason: The licence is that of the loft-sh/kubernetes source repository.
+
+  - source: ghcr.io/loft-sh/vcluster-oss
+    tag: 0.37.9
+    digest: sha256:ebcffd354e9ad2ca02f9a089a4dbd20401207c22453397b2350ed68fda4fd8e4
+    digest_from: chart-pin
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/loft-sh/vcluster-oss:0.37.9
+    licence: Apache-2.0
+    contents: null
+    used_by:
+    - child-platform-profile
+    scope:
+    - tenant
+    runs: default
+    status: waiting-licence
+
+  - source: mirror.gcr.io/coredns/coredns
+    tag: 1.15.0
+    digest: sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26
+    digest_from: chart-pin
+    digest_read: '2026-12-23'
+    copy_from: registry.k8s.io/coredns/coredns
+    target: ghcr.io/krateo-platformops/mirror/coredns/coredns:1.15.0
+    licence: null
+    contents: null
+    used_by:
+    - child-platform-profile
+    scope:
+    - tenant
+    runs: default
+    status: waiting-licence
+
+  - source: registry.k8s.io/etcd
+    tag: 3.6.18-0
+    digest: sha256:476376559da943bafe3b507f7066837a7d8e056bac011e81ccea36b1629055e3
+    digest_from: chart-pin
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/etcd:3.6.18-0
+    licence: null
+    contents: null
+    used_by:
+    - child-platform-profile
+    scope:
+    - tenant
+    runs: feature
+    status: waiting-licence
+    reason: Only for children whose datastore is etcd.
+
+  - source: ghcr.io/cloudnative-pg/cloudnative-pg
+    tag: 1.26.0
+    digest: sha256:927d7a8a1f32fe4c1e19665dc36d988f26207d7b7fce81b5e5af2ee0cd18aeef
+    digest_from: chart-pin
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/cloudnative-pg/cloudnative-pg:1.26.0
+    licence: null
+    contents: null
+    used_by:
+    - child-platform-profile
+    scope:
+    - tenant
+    runs: feature
+    status: waiting-licence
+    reason: Single-sign-on feature of a child; its source of operators is expected to change.
+
+  - source: ghcr.io/cloudnative-pg/postgresql
+    tag: '17.5'
+    digest: sha256:b1deeed2aa998b2f381e39c5cadb9ec06127708c8bd62965743af19abf21628f
+    digest_from: chart-pin
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/cloudnative-pg/postgresql:17.5
+    licence: null
+    contents: null
+    used_by:
+    - child-platform-profile
+    scope:
+    - tenant
+    runs: feature
+    status: waiting-licence
+    reason: Default PostgreSQL image of CloudNativePG 1.26.0, not named in any chart.
+
+  - source: quay.io/keycloak/keycloak-operator
+    tag: 26.6.3
+    digest: sha256:40301d2bb0eeb6eb5c6c47b2ee8bc28f156c3c5626db21dbf6b7b37c0110696c
+    digest_from: chart-pin
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/keycloak/keycloak-operator:26.6.3
+    licence: Apache-2.0
+    contents: null
+    used_by:
+    - child-platform-profile
+    scope:
+    - tenant
+    runs: feature
+    status: waiting-licence
+
+  - source: quay.io/keycloak/keycloak
+    tag: 26.6.3
+    digest: sha256:9b0330756022422149aa6502eb2def8cd47c6e1b000c7c65cdb13e7c0133e992
+    digest_from: chart-pin
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/keycloak/keycloak:26.6.3
+    licence: Apache-2.0
+    contents: null
+    used_by:
+    - child-platform-profile
+    scope:
+    - tenant
+    runs: feature
+    status: waiting-licence
+
+  - source: docker.io/alpine/k8s
+    tag: 1.31.1
+    digest: sha256:dfe8c7a06c41d0b6e8757da99531f8f302e9a2687fa0155af4c4087df585c9c8
+    digest_from: chart-pin
+    digest_read: '2026-12-23'
+    target: ghcr.io/krateo-platformops/mirror/alpine/k8s:1.31.1
+    licence: MIT
+    contents: null
+    used_by:
+    - child-sso-federation
+    scope:
+    - tenant
+    runs: feature
+    status: waiting-licence
+
+  - source: docker.io/library/python
+    tag: 3.12-alpine
+    digest: sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc
+    digest_from: chart-pin
+    digest_read: '2026-12-23'
+    copy_from: public.ecr.aws/docker/library/python
+    target: ghcr.io/krateo-platformops/mirror/library/python:3.12-alpine
+    licence: null
+    contents: null
+    used_by:
+    - child-sso-federation
+    scope:
+    - tenant
+    runs: feature
+    status: waiting-licence
+
+  - source: public.ecr.aws/nginx/nginx-unprivileged
+    tag: null
+    digest: sha256:2f4941bde3c236817a85477f838e0a327cca4f221a20d01bcd49d5b34153636f
+    digest_from: chart-pin
+    digest_read: '2026-12-23'
+    copy_from: ghcr.io/nginx/nginx-unprivileged
+    target: ghcr.io/krateo-platformops/mirror/nginx/nginx-unprivileged:sha256-2f4941bde3c236817a85477f838e0a327cca4f221a20d01bcd49d5b34153636f
+    licence: null
+    contents: null
+    used_by:
+    - app-with-repo-blueprint
+    scope:
+    - tenant
+    runs: default
+    status: waiting-licence
+    reason: The chart names the image by digest only, without a tag. This is the default application of the blueprint a tenant deploys.
+
+
+  # === Exceptions: not copied, the charts keep using the publisher's registry ===
+  - source: ghcr.io/loft-sh/vcluster-pro
+    tag: 0.37.9
+    digest: sha256:2d297d1c0f6a5ac0b3f3ce8cb66dbeb14cf63edc0dca81de1e8caf4fda7ef445
+    digest_from: chart-pin
+    digest_read: '2026-12-23'
+    target: null
+    licence: null
+    contents: null
+    used_by:
+    - child-platform-profile
+    scope:
+    - tenant
+    runs: named-only
+    status: exception
+    reason: Contains code of paid features; the vCluster chart names it by default. Our tenant clusters use the free vcluster-oss, which is copied instead.
+
+  - source: quay.io/mongodb/mongodb-enterprise-server
+    tag: null
+    digest: null
+    target: null
+    licence: null
+    contents: null
+    used_by:
+    - mongodb-operator
+    scope:
+    - host
+    runs: named-only
+    status: exception
+    reason: Needs a MongoDB subscription. Named only as a default of the operator chart; our charts run the community server.
+
+  - source: quay.io/mongodb/mongodb-enterprise-ops-manager-ubi
+    tag: null
+    digest: null
+    target: null
+    licence: null
+    contents: null
+    used_by:
+    - mongodb-operator
+    scope:
+    - host
+    runs: named-only
+    status: exception
+    reason: Needs a MongoDB subscription. Named only as a default of the operator chart; our charts do not run Ops Manager.
+
