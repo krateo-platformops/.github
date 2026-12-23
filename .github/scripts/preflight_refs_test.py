@@ -24,13 +24,19 @@ pass: every "must fail" arm has a control that must pass over the same layout.
                           sibling mappings are not mixed up; no literal tag, or a templated one -> listed as not checked, exit 0
   image: with a digest    `host/path:tag@sha256:...` and `host/path@sha256:...` (with or without a host) look up the digest
   chart references        `repository: oci://...` and https:// are not images
+  registry silent         429, 5xx or no response is retried (4 attempts, Retry-After or backoff, each wait <= 60 s, 600 s per host), on
+                          every request incl. the token services; 401/403/404 are not; time.sleep is replaced, nothing waits
+  body breaks off         a 200 whose body times out or is not JSON is no answer (quay and each token service), not an empty token
+  host budget             counts the seconds the unanswered attempts took, too (time.monotonic replaced)
+  not checked             a reference still unanswered: SKIP and its own section, exit 2, never UNRESOLVABLE; with a real 404, exit 1
+  minimums                min-charts / min-images (distinct references): below -> exit 1 before any registry call
   quay.io digest          the /v2 manifest path with the anonymous token; an absent digest fails; a tag still uses the tag API
 """
-import contextlib, io, os, re, shutil, sys, tempfile, textwrap
+import contextlib, email.utils, io, os, re, shutil, sys, tempfile, textwrap, time
 
 ROOT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else ".")
 WF = os.environ.get("PREFLIGHT_WORKFLOW") or os.path.join(ROOT, ".github", "workflows", "preflight-refs.yaml")
-EXPECTED_ARMS = 82
+EXPECTED_ARMS = 133
 bad, ran = [], 0
 
 text = open(WF, encoding="utf-8").read()
@@ -51,7 +57,7 @@ def arm(name, ok, detail=""):
             print("      " + detail.replace("\n", "\n      "))
 
 
-def run(files, status=None, owners=None):
+def run(files, status=None, owners=None, env=None):
     """Plant {path: text}, run the checker over it. Returns (exit code, stdout, [refs asked of the registry])."""
     d = tempfile.mkdtemp(prefix="preflight-")
     try:
@@ -73,6 +79,8 @@ def run(files, status=None, owners=None):
         ns["registry_get"] = stub
         old_argv, old_env = sys.argv, os.environ.get("PREFLIGHT_ALLOWED_OWNERS")
         sys.argv = ["preflight", d]
+        saved = {k: os.environ.pop(k, None) for k in ("PREFLIGHT_MIN_CHARTS", "PREFLIGHT_MIN_IMAGES")}
+        os.environ.update(env or {})
         if owners is None:
             os.environ.pop("PREFLIGHT_ALLOWED_OWNERS", None)
         else:
@@ -83,6 +91,10 @@ def run(files, status=None, owners=None):
                 code = ns["main"]()
         finally:
             sys.argv = old_argv
+            for k, v in saved.items():
+                os.environ.pop(k, None)
+                if v is not None:
+                    os.environ[k] = v
             if old_env is None:
                 os.environ.pop("PREFLIGHT_ALLOWED_OWNERS", None)
             else:
@@ -147,7 +159,11 @@ arm("the same 404 with a non-matching version fails", code == 1 and "FAIL" in ou
 code, out, asked = pend("1.2.3", name="y")
 arm("the same 404 with a non-matching chart name fails", code == 1 and "PEND" not in out, out)
 code, out, asked = pend("1.2.3", status=500)
-arm("a matching chart and version answering 500 (not 404) fails", code == 1 and "PEND" not in out, out)
+arm("a matching chart and version that keeps answering 500 is not checked: SKIP, exit 2, no PEND, no UNRESOLVABLE",
+    code == 2 and "SKIP" in out and "PEND" not in out and "UNRESOLVABLE" not in out, out)
+code, out, asked = pend("1.2.3", status=401)
+arm("a matching chart and version answering 401 (a real answer, not a 404) fails: exit 1, UNRESOLVABLE, no PEND",
+    code == 1 and "FAIL" in out and "UNRESOLVABLE REFERENCES: 1" in out and "PEND" not in out, out)
 code, out, asked = pend("1.2.3", status=200)
 arm("control: the matching chart once published passes as OK", code == 0 and "PEND" not in out and "  OK " in out, out)
 
@@ -482,6 +498,241 @@ code, out, asked = run({"chart/Chart.yaml": CHART, "chart/values.yaml": "source:
 arm("repository + version with no registry may be a chart or a git source: listed, never looked up", code == 0 and asked == [] and "may not be an image" in out, out + str(asked))
 code, out, asked = run({"chart/Chart.yaml": CHART, "chart/values.yaml": "image:\n  registry: docker.io\n  repository: acme/catalogue\n  version: 1.2.3\n"}, {"": 404})
 arm("control: the same pair with its registry named is an image, and a missing one fails", code == 1 and "docker.io/acme/catalogue:1.2.3" in asked, out + str(asked))
+
+# a registry that does not answer: the real registry_get, with urlopen AND time.sleep replaced ------------------------
+import socket
+
+
+def live(behave, refs=(("reg.acme.io", "a/b", "1.0"),)):
+    """registry_get for each of `refs`; behave(url, n) answers the n-th request or raises. Returns (codes, urls, slept).
+    time.sleep is replaced too: nothing here waits."""
+    ns = {"__name__": "preflight_under_test"}
+    exec(compile(SRC, WF, "exec"), ns)
+    urls, slept = [], []
+
+    def fake(req, timeout=None):
+        url = req if isinstance(req, str) else req.full_url
+        urls.append(url)
+        return behave(url, len(urls))
+
+    real_open, real_sleep = urllib.request.urlopen, time.sleep
+    urllib.request.urlopen, time.sleep = fake, slept.append
+    try:
+        return [ns["registry_get"](*r) for r in refs], urls, slept
+    finally:
+        urllib.request.urlopen, time.sleep = real_open, real_sleep
+
+
+class OK(_io.BytesIO):
+    status = 200
+
+
+def http(url, code, **hdrs):
+    raise urllib.error.HTTPError(url, code, "x", {k.replace("_", "-"): v for k, v in hdrs.items()}, None)
+
+
+def manifests(urls):
+    return [u for u in urls if "/manifests/" in u]
+
+
+def ok_json(url, doc):
+    return OK(_json.dumps(doc).encode())
+
+
+# 429 then 200, waiting what Retry-After said
+codes, urls, slept = live(lambda u, n: http(u, 429, Retry_After="7") if n == 1 else OK(b"{}"))
+arm("429 then 200 is OK, and slept exactly what Retry-After said", codes == [200] and slept == [7] and len(urls) == 2, "%s %s %s" % (codes, slept, urls))
+codes, urls, slept = live(lambda u, n: http(u, 429, Retry_After="99999") if n == 1 else OK(b"{}"))
+arm("a huge Retry-After is capped at 60 seconds", codes == [200] and slept == [60], "%s %s" % (codes, slept))
+when = email.utils.formatdate(time.time() + 30, usegmt=True)
+codes, urls, slept = live(lambda u, n: http(u, 429, Retry_After=when) if n == 1 else OK(b"{}"))
+arm("an HTTP-date Retry-After is waited as the seconds until then", codes == [200] and len(slept) == 1 and 25 <= slept[0] <= 30, "%s %s" % (codes, slept))
+codes, urls, slept = live(lambda u, n: http(u, 429, Retry_After="Wed, 21 Oct 2015 07:28:00 GMT") if n == 1 else OK(b"{}"))
+arm("an HTTP-date in the past is not a negative wait", codes == [200] and slept == [0], "%s %s" % (codes, slept))
+codes, urls, slept = live(lambda u, n: http(u, 429))
+arm("a persistent 429 is asked 4 times in all, with a growing backoff between, and returns 429",
+    codes == [429] and len(urls) == 4 and slept == [3, 8, 15], "%s %s %s" % (codes, len(urls), slept))
+codes, urls, slept = live(lambda u, n: http(u, 503))
+arm("a persistent 503 is retried the same way and returns 503", codes == [503] and len(urls) == 4 and len(slept) == 3, "%s %s %s" % (codes, len(urls), slept))
+codes, urls, slept = live(lambda u, n: http(u, 502) if n < 3 else OK(b"{}"))
+arm("502, 502, then 200 is OK on the third attempt", codes == [200] and len(urls) == 3, "%s %s" % (codes, len(urls)))
+codes, urls, slept = live(lambda u, n: (_ for _ in ()).throw(urllib.error.URLError("reset")))
+arm("no HTTP response at all (URLError) is retried 4 times and returns 0", codes == [0] and len(urls) == 4 and len(slept) == 3, "%s %s" % (codes, len(urls)))
+codes, urls, slept = live(lambda u, n: (_ for _ in ()).throw(socket.timeout("timed out")) if n == 1 else OK(b"{}"))
+arm("a timeout then 200 is OK", codes == [200] and len(urls) == 2, "%s %s" % (codes, len(urls)))
+codes, urls, slept = live(lambda u, n: http(u, 404))
+arm("a 404 is an answer: asked once, never slept", codes == [404] and len(urls) == 1 and slept == [], "%s %s %s" % (codes, len(urls), slept))
+codes, urls, slept = live(lambda u, n: http(u, 401))
+arm("a 401 with no challenge is an answer: asked once, never slept", codes == [401] and len(urls) == 1 and slept == [], "%s %s %s" % (codes, len(urls), slept))
+codes, urls, slept = live(lambda u, n: http(u, 403))
+arm("a 403 is an answer: asked once, never slept", codes == [403] and len(urls) == 1 and slept == [], "%s %s %s" % (codes, len(urls), slept))
+
+# every token service
+ghcr_ref = (("ghcr.io", "acme/x", "1.0"),)
+codes, urls, slept = live(lambda u, n: http(u, 429, Retry_After="2") if n == 1 else ok_json(u, {"token": "t"}) if "/token" in u else OK(b"{}"), ghcr_ref)
+arm("GHCR token: 429 then a token, then the manifest answers 200", codes == [200] and slept == [2], "%s %s" % (codes, urls))
+codes, urls, slept = live(lambda u, n: http(u, 429) if "/token" in u else http(u, 401), ghcr_ref)
+arm("GHCR token: a persistent 429 gives 429, not a later 401 and not 404, and no manifest is asked",
+    codes == [429] and manifests(urls) == [] and len(urls) == 4, "%s %s" % (codes, urls))
+codes, urls, slept = live(lambda u, n: http(u, 503) if "/token" in u else http(u, 401), ghcr_ref)
+arm("GHCR token: a persistent 503 gives 503", codes == [503], str(codes))
+docker_ref = (("docker.io", "acme/x", "1.0"),)
+codes, urls, slept = live(lambda u, n: http(u, 429) if "auth.docker.io" in u else http(u, 401), docker_ref)
+arm("Docker Hub token: a persistent 429 gives 429, not a later 401, and no manifest is asked",
+    codes == [429] and manifests(urls) == [] and len(urls) == 4, "%s %s" % (codes, urls))
+codes, urls, slept = live(lambda u, n: http(u, 429) if n == 1 else ok_json(u, {"token": "t"}) if "auth.docker.io" in u else OK(b"{}"), docker_ref)
+arm("Docker Hub token: 429 then a token, then 200", codes == [200] and len(slept) == 1, "%s %s" % (codes, urls))
+codes, urls, slept = live(lambda u, n: http(u, 429) if "auth.acme.io" in u else http(u, 401, WWW_Authenticate=BEARER))
+arm("WWW-Authenticate token: a persistent 429 from the realm gives 429, not the 401 that led there",
+    codes == [429] and len(manifests(urls)) == 4 and len(urls) == 8, "%s %s" % (codes, urls))
+codes, urls, slept = live(lambda u, n: http(u, 429) if n == 2 else ok_json(u, {"token": "anon"}) if n == 4 else OK(b"{}") if n == 5
+                          else http(u, 401, WWW_Authenticate=BEARER))
+arm("WWW-Authenticate token: 429 from the realm once, then the handshake completes with 200", codes == [200], "%s %s" % (codes, urls))
+quay_ref = (("quay.io", "acme/x", "1.0"),)
+codes, urls, slept = live(lambda u, n: http(u, 429) if n == 1 else ok_json(u, {"tags": [{"name": "1.0"}]}), quay_ref)
+arm("quay tag API: 429 then the tag list is OK", codes == [200] and len(urls) == 2, "%s %s" % (codes, urls))
+codes, urls, slept = live(lambda u, n: http(u, 429), quay_ref)
+arm("quay tag API: a persistent 429 gives 429, not 404", codes == [429] and len(urls) == 4, "%s %s" % (codes, urls))
+codes, urls, slept = live(lambda u, n: ok_json(u, {"tags": []}), quay_ref)
+arm("control: quay tag API answering an empty list is still 404, asked once", codes == [404] and len(urls) == 1, "%s %s" % (codes, urls))
+
+# the per-host waiting budget: 60 s waits, 600 s in all
+state = {}
+
+
+def budget(u, n):
+    if "other.acme.io" in u:
+        state["b"] = state.get("b", 0) + 1
+        return http(u, 429, Retry_After="60") if state["b"] == 1 else OK(b"{}")
+    return http(u, 429, Retry_After="60")
+
+
+refs = tuple(("slow.acme.io", "a/r%d" % i, "1.0") for i in range(6)) + (("other.acme.io", "a/b", "1.0"),)
+codes, urls, slept = live(budget, refs)
+per = [sum(1 for u in urls if "/a/r%d/" % i in u) for i in range(6)]
+arm("the waiting budget of one host runs out at 600 s: the waits add up to 600 and no more", sum(slept[:-1]) == 600 and slept[-1] == 60, str(slept))
+arm("once spent, each later reference on that host gets one attempt and no wait", per == [4, 4, 4, 2, 1, 1] and codes[:6] == [429] * 6, "%s %s" % (per, codes))
+arm("control: another host still waits and retries, and answers 200", codes[6] == 200, "%s %s" % (codes, slept))
+
+# a body that breaks off after the HTTP answer is "no answer" too, never an empty token or a crash
+class Broken(_io.BytesIO):
+    status = 200
+
+    def read(self, *a):
+        raise socket.timeout("read timed out")
+
+
+class Garbled(_io.BytesIO):
+    status = 200
+
+
+def body_breaks(on, times, doc):
+    """Requests whose url holds `on` get a Broken body the first `times` times, then `doc` as JSON; the rest answer 200/401."""
+    seen = {"n": 0}
+
+    def behave(u, n):
+        if on in u:
+            seen["n"] += 1
+            return Broken(b"{") if seen["n"] <= times else ok_json(u, doc)
+        return OK(b"{}") if "/manifests/" in u else ok_json(u, doc)
+    return behave
+
+
+codes, urls, slept = live(body_breaks("quay.io/api", 1, {"tags": [{"name": "1.0"}]}), quay_ref)
+arm("quay tag API: a body that breaks off once, then succeeds, is OK", codes == [200] and len(urls) == 2, "%s %s" % (codes, urls))
+codes, urls, slept = live(body_breaks("quay.io/api", 99, {}), quay_ref)
+arm("quay tag API: a body that always breaks off is 0 (no response), asked 4 times, no crash", codes == [0] and len(urls) == 4, "%s %s" % (codes, urls))
+codes, urls, slept = live(lambda u, n: Garbled(b"<html>busy</html>"), quay_ref)
+arm("quay tag API: a body that is not JSON is 0 too", codes == [0] and len(urls) == 4, "%s %s" % (codes, urls))
+codes, urls, slept = live(lambda u, n: ok_json(u, ["1.0"]), quay_ref)
+arm("quay tag API: JSON that is not an object is 0 too, not 404", codes == [0] and len(urls) == 4, "%s %s" % (codes, urls))
+codes, urls, slept = live(body_breaks("ghcr.io/token", 1, {"token": "t"}), ghcr_ref)
+arm("GHCR token: a body that breaks off once, then succeeds, is OK", codes == [200] and len(manifests(urls)) == 1, "%s %s" % (codes, urls))
+codes, urls, slept = live(body_breaks("ghcr.io/token", 99, {}), ghcr_ref)
+arm("GHCR token: a body that always breaks off is 0, not an empty token and a false 401, and no manifest is asked",
+    codes == [0] and manifests(urls) == [], "%s %s" % (codes, urls))
+codes, urls, slept = live(body_breaks("auth.docker.io", 1, {"token": "t"}), docker_ref)
+arm("Docker Hub token: a body that breaks off once, then succeeds, is OK", codes == [200], "%s %s" % (codes, urls))
+codes, urls, slept = live(body_breaks("auth.docker.io", 99, {}), docker_ref)
+arm("Docker Hub token: a body that always breaks off is 0, not a false 401", codes == [0] and manifests(urls) == [], "%s %s" % (codes, urls))
+hs = {"n": 0}
+
+
+def handshake_breaks(u, n):
+    if "auth.acme.io" in u:
+        hs["n"] += 1
+        return Broken(b"{") if hs["n"] == 1 else ok_json(u, {"token": "anon"})
+    return OK(b"{}") if n > 2 else http(u, 401, WWW_Authenticate=BEARER)
+
+
+codes, urls, slept = live(handshake_breaks)
+arm("WWW-Authenticate token: a body that breaks off once, then succeeds, completes the handshake", codes == [200], "%s %s" % (codes, urls))
+codes, urls, slept = live(lambda u, n: ok_json(u, {}) if "/token" in u else http(u, 401), ghcr_ref)
+arm("control: a valid JSON body with no token is an empty token as before: the manifest is asked and its 401 stands",
+    codes == [401] and len(manifests(urls)) == 1 and slept == [], "%s %s" % (codes, urls))
+
+# the budget also counts the time the unanswered attempts took (a hanging registry costs TIMEOUT each)
+tick = {"t": -25}
+
+
+def clock():
+    tick["t"] += 25
+    return tick["t"]
+
+
+real_mono, time.monotonic = time.monotonic, clock
+try:
+    refs5 = tuple(("slow.acme.io", "a/r%d" % i, "1.0") for i in range(5))
+    codes, urls, slept = live(lambda u, n: http(u, 429, Retry_After="60"), refs5)
+finally:
+    time.monotonic = real_mono
+per = [sum(1 for u in urls if "/a/r%d/" % i in u) for i in range(5)]
+arm("attempts that each take 25 s use the host's budget up sooner: 375 s of waiting, not 600, and fewer attempts",
+    sum(slept) == 375 and per == [4, 4, 2, 1, 1], "%s %s" % (slept, per))
+
+# main(): classify by the status it is given -------------------------------------------------------------------------
+SKIPPED = "REGISTRY DID NOT ANSWER, REFERENCE NOT CHECKED"
+two = {"chart/Chart.yaml": CHART, "chart/templates/a.yaml": DEPLOY % "ghcr.io/acme/slow:1.0.0",
+       "chart/templates/b.yaml": DEPLOY % "ghcr.io/acme/gone:1.0.0"}
+code, out, asked = run({"chart/Chart.yaml": CHART, "chart/templates/a.yaml": DEPLOY % "ghcr.io/acme/slow:1.0.0"}, {"acme/slow": 429})
+arm("a registry that never answers: SKIP, its own section with the status, exit 2",
+    code == 2 and "SKIP" in out and SKIPPED + ": 1" in out and "HTTP 429" in out, out)
+arm("that is not a finding: no UNRESOLVABLE, no FAIL, no 'all references resolve', and it says to run again later",
+    "UNRESOLVABLE" not in out and "FAIL" not in out and "all references resolve" not in out and "not a finding" in out and "again later" in out, out)
+code, out, asked = run(two, {"acme/slow": 429, "acme/gone": 404})
+arm("one 404 and one persistent 429: exit 1, both sections printed, each reference in its own",
+    code == 1 and "UNRESOLVABLE REFERENCES: 1" in out and SKIPPED + ": 1" in out
+    and out.index("acme/gone:1.0.0  ->") < out.index(SKIPPED) < out.index("acme/slow:1.0.0  ->"), out)
+code, out, asked = run(two, {"acme/slow": 503})
+arm("a 503 is not checked, and a 404-free run exits 2", code == 2 and "HTTP 503" in out, out)
+code, out, asked = run({"chart/Chart.yaml": CHART, "chart/templates/a.yaml": DEPLOY % "ghcr.io/acme/slow:1.0.0"}, {"acme/slow": 0})
+arm("no HTTP response at all is listed as such", code == 2 and "no HTTP response" in out and "UNRESOLVABLE" not in out, out)
+code, out, asked = run({"chart/Chart.yaml": CHART, "chart/templates/a.yaml": DEPLOY % "ghcr.io/acme/slow:1.0.0"}, {"acme/slow": 404})
+arm("control: the same image answering 404 is unresolvable, exit 1, no not-checked section", code == 1 and SKIPPED not in out, out)
+code, out, asked = run(two)
+arm("control: everything answering 200 is unchanged: exit 0, 'all references resolve', no not-checked section",
+    code == 0 and "all references resolve" in out and SKIPPED not in out and "SKIP" not in out, out)
+
+# the minimum number of distinct references -----------------------------------------------------------------------------
+MINS = {"chart/Chart.yaml": CHART + "dependencies:\n  - name: d1\n    version: 1.0.0\n    repository: oci://ghcr.io/acme\n"
+                            "  - name: d2\n    version: 2.0.0\n    repository: oci://ghcr.io/acme\n",
+        "chart/templates/a.yaml": DEPLOY % "ghcr.io/acme/i1:1.0.0", "chart/templates/b.yaml": DEPLOY % "ghcr.io/acme/i1:1.0.0"}
+code, out, asked = run(MINS, env={"PREFLIGHT_MIN_CHARTS": "3"})
+arm("min-charts above what is found: exit 1, says found 2 and expected 3, and no registry is asked",
+    code == 1 and asked == [] and "at least 3" in out and "found 2" in out and "ghcr.io/acme/d1:" in out, out + str(asked))
+code, out, asked = run(MINS, env={"PREFLIGHT_MIN_CHARTS": "2"})
+arm("min-charts at what is found: passes and the registry is asked", code == 0 and len(asked) == 3, out + str(asked))
+code, out, asked = run(MINS, env={"PREFLIGHT_MIN_CHARTS": "1"})
+arm("min-charts below what is found: passes", code == 0, out)
+code, out, asked = run(MINS, env={"PREFLIGHT_MIN_IMAGES": "2"})
+arm("min-images above (the same image in two files counts once): exit 1, found 1, no registry call",
+    code == 1 and asked == [] and "at least 2" in out and "found 1" in out, out + str(asked))
+code, out, asked = run(MINS, env={"PREFLIGHT_MIN_IMAGES": "1"})
+arm("min-images at what is found: passes", code == 0 and len(asked) == 3, out + str(asked))
+code, out, asked = run(MINS, env={"PREFLIGHT_MIN_IMAGES": "0", "PREFLIGHT_MIN_CHARTS": "2.0"})
+arm("control: 0 asks for no minimum, and a number input written 2.0 reads as 2", code == 0, out)
+code, out, asked = run(MINS, env={"PREFLIGHT_MIN_IMAGES": "", "PREFLIGHT_MIN_CHARTS": ""})
+arm("control: empty minimums behave as today", code == 0 and len(asked) == 3, out + str(asked))
 
 print("arms: %d of %d" % (ran, EXPECTED_ARMS))
 if ran != EXPECTED_ARMS:
