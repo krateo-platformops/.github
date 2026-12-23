@@ -161,20 +161,20 @@ jobs:
       creates: ${{ steps.verify.outputs.creates }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0 # APP_VERSION may be resolved from tags
           ref: ${{ inputs.ref }} # empty: the checkout action's default, the caller's commit
 
       - name: Install Helm
-        uses: azure/setup-helm@v4
+        uses: azure/setup-helm@v5
         with:
           version: v3.19.0
 
       # Public GHCR images need no auth; a private one does. Logging in keeps the check honest for both,
       # and avoids a missing-image false positive that is really a permissions error.
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}

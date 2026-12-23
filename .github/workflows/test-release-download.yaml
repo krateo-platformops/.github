@@ -17,7 +17,7 @@ jobs:
   retry-rules:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: download.sh retries transient errors only and refuses unverified assets
         run: bash .github/actions/release-download/download_test.sh
 
@@ -27,7 +27,7 @@ jobs:
   action-wiring:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: gitleaks, as security.yml's filesystem job fetches it
         id: gitleaks
         uses: ./.github/actions/release-download
