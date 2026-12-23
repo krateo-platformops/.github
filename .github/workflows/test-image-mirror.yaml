@@ -1,0 +1,41 @@
+# NOT reusable: this repo's own check of the image mirror (.github/scripts/image_mirror.py, image-mirror.yaml and the
+# list image-mirror/images.yaml), offline. No network, no registry and no login: crane is replaced by a fake registry
+# that records every command. It plants a failure for each rule of the list, the plan, the copy and the workflow's
+# permissions, pairs each with a control, and switches each rule off in a copy of the source to show the arm that
+# guards it then fails (the mutation lines of its output).
+name: test-image-mirror
+
+on:
+  pull_request:
+    paths:
+      - "image-mirror/**"
+      - ".github/scripts/image_mirror.py"
+      - ".github/scripts/image_mirror_test.py"
+      - ".github/workflows/image-mirror.yaml"
+      - ".github/workflows/test-image-mirror.yaml"
+  push:
+    branches:
+      - main
+    paths:
+      - "image-mirror/**"
+      - ".github/scripts/image_mirror.py"
+      - ".github/scripts/image_mirror_test.py"
+      - ".github/workflows/image-mirror.yaml"
+      - ".github/workflows/test-image-mirror.yaml"
+
+permissions:
+  contents: read
+
+jobs:
+  test-image-mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The list, the plan, the copy refusals and the workflow's permissions hold, offline
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install --quiet --require-hashes --only-binary :all: -r image-mirror/requirements.txt
+          PYTHONDONTWRITEBYTECODE=1 /tmp/venv/bin/python -I .github/scripts/image_mirror_test.py .
