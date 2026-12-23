@@ -10,8 +10,8 @@ one needs a licence check first.
 
 ## The list
 
-`images.yaml` has one entry per image version our charts run, host platform and tenant clusters. Its header says
-what is listed, what is left out and where the values come from. The fields are explained there; the ones that
+`images.yaml` has one entry per image version our charts run: the platform, its optional components, tenant clusters
+and the blueprint charts. Its header says what is listed, what is left out and where the values come from. The fields are explained there; the ones that
 matter most:
 
 - `source`, `tag`, `digest`: the image as the chart names it, and the digest of its index. Unknown is `null`.
@@ -65,7 +65,9 @@ must not use a copy before that is done.
 - Scanning each digest for known vulnerabilities.
 - Changes to the charts to use the copies by default, and the shared check that requires them.
 - Adding the mirror's packages to the visibility audit.
-- Blueprint charts and some optional components are not scanned yet and will be added.
+- Images a chart builds at render time from a template value, and defaults compiled into an operator that no chart
+  or document names. The list covers the charts of the public repositories scanned on 2026-12-23; it is not refreshed
+  automatically.
 - Signatures and attestations stored outside the index (cosign tags, OCI referrers) are not copied. Attestation
   entries inside the index are.
 - A schedule.
