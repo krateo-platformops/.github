@@ -174,7 +174,7 @@ jobs:
       # Public GHCR images need no auth; a private one does. Logging in keeps the check honest for both,
       # and avoids a missing-image false positive that is really a permissions error.
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
