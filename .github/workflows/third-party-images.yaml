@@ -1,0 +1,41 @@
+# NOT reusable: validates the list of third-party images our charts run, third-party-images/images.yaml
+# (read third-party-images/README.md), and runs this repo's own offline test of that check.
+# Logic: .github/scripts/third_party_images.py; test: .github/scripts/third_party_images_test.py.
+# Read-only: no registry is contacted, nothing is copied or published, and the job holds no write permission.
+name: third-party-images
+
+on:
+  pull_request:
+    paths:
+      - "third-party-images/**"
+      - ".github/scripts/third_party_images.py"
+      - ".github/scripts/third_party_images_test.py"
+      - ".github/workflows/third-party-images.yaml"
+  push:
+    branches:
+      - main
+    paths:
+      - "third-party-images/**"
+      - ".github/scripts/third_party_images.py"
+      - ".github/scripts/third_party_images_test.py"
+      - ".github/workflows/third-party-images.yaml"
+
+permissions:
+  contents: read
+
+jobs:
+  third-party-images:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install PyYAML
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install --quiet --require-hashes --only-binary :all: -r third-party-images/requirements.txt
+      - name: Validate the list
+        run: /tmp/venv/bin/python -I .github/scripts/third_party_images.py validate
+      - name: The list rules and this workflow hold, offline
+        run: PYTHONDONTWRITEBYTECODE=1 /tmp/venv/bin/python -I .github/scripts/third_party_images_test.py .
