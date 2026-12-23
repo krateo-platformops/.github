@@ -18,7 +18,7 @@
 #               this is never "gap open". Exit 2 and a standing warning; no issue (an issue about our own
 #               instrument trains everyone to close issues unread).
 #
-# CREDENTIALS: App via create-github-app-token (secrets.PIN_CI_APP_ID/KEY); classic PAT is the org secret named
+# CREDENTIALS: App via create-github-app-token (variable PIN_CI_CLIENT_ID + secret PIN_CI_APP_KEY); classic PAT is the org secret named
 # PAT, which MUST carry read:packages. Values reach the script ONLY through env and are never echoed.
 # 05:11 UTC daily: free of visibility-audit (03:47) and ref-audit (04:23).
 name: packages-gap-canary
@@ -48,7 +48,7 @@ jobs:
         continue-on-error: true   # an empty token is a VOID arm, named in the summary, never a pass
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
-          app-id: ${{ secrets.PIN_CI_APP_ID }}
+          client-id: ${{ vars.PIN_CI_CLIENT_ID }}
           private-key: ${{ secrets.PIN_CI_APP_KEY }}
           owner: krateo-platformops
       - name: Ask the question (App token versus classic PAT, REST and registry)

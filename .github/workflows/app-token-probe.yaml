@@ -38,7 +38,7 @@ jobs:
         continue-on-error: true
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
-          app-id: ${{ secrets.PIN_CI_APP_ID }}
+          client-id: ${{ vars.PIN_CI_CLIENT_ID }}
           private-key: ${{ secrets.PIN_CI_APP_KEY }}
           owner: krateo-platformops
       - name: Mint token for krateo-blueprints
@@ -46,7 +46,7 @@ jobs:
         continue-on-error: true
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
-          app-id: ${{ secrets.PIN_CI_APP_ID }}
+          client-id: ${{ vars.PIN_CI_CLIENT_ID }}
           private-key: ${{ secrets.PIN_CI_APP_KEY }}
           owner: krateo-blueprints
       - name: Mint token for krateo-agentiko
@@ -54,7 +54,7 @@ jobs:
         continue-on-error: true
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
-          app-id: ${{ secrets.PIN_CI_APP_ID }}
+          client-id: ${{ vars.PIN_CI_CLIENT_ID }}
           private-key: ${{ secrets.PIN_CI_APP_KEY }}
           owner: krateo-agentiko
       - name: Probe (prints status + message, never fails)
@@ -112,7 +112,7 @@ jobs:
         continue-on-error: true
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
-          app-id: ${{ secrets.PIN_CI_APP_ID }}
+          client-id: ${{ vars.PIN_CI_CLIENT_ID }}
           private-key: ${{ secrets.PIN_CI_APP_KEY }}
           owner: krateo-platformops
       - name: Mint token for krateo-blueprints
@@ -120,7 +120,7 @@ jobs:
         continue-on-error: true
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
-          app-id: ${{ secrets.PIN_CI_APP_ID }}
+          client-id: ${{ vars.PIN_CI_CLIENT_ID }}
           private-key: ${{ secrets.PIN_CI_APP_KEY }}
           owner: krateo-blueprints
       - name: Mint token for krateo-agentiko
@@ -128,7 +128,7 @@ jobs:
         continue-on-error: true
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
-          app-id: ${{ secrets.PIN_CI_APP_ID }}
+          client-id: ${{ vars.PIN_CI_CLIENT_ID }}
           private-key: ${{ secrets.PIN_CI_APP_KEY }}
           owner: krateo-agentiko
       - name: Registry probe (prints status + message, never fails)
@@ -198,7 +198,7 @@ jobs:
         continue-on-error: true
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
-          app-id: ${{ secrets.PIN_CI_APP_ID }}
+          client-id: ${{ vars.PIN_CI_CLIENT_ID }}
           private-key: ${{ secrets.PIN_CI_APP_KEY }}
           owner: krateo-agentiko
       - name: Contents probe (prints status + message, never fails)
@@ -288,21 +288,21 @@ jobs:
         id: p
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
-          app-id: ${{ secrets.PIN_CI_APP_ID }}
+          client-id: ${{ vars.PIN_CI_CLIENT_ID }}
           private-key: ${{ secrets.PIN_CI_APP_KEY }}
           owner: krateo-platformops
       - name: Mint token for krateo-blueprints
         id: b
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
-          app-id: ${{ secrets.PIN_CI_APP_ID }}
+          client-id: ${{ vars.PIN_CI_CLIENT_ID }}
           private-key: ${{ secrets.PIN_CI_APP_KEY }}
           owner: krateo-blueprints
       - name: Mint token for krateo-agentiko
         id: a
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
-          app-id: ${{ secrets.PIN_CI_APP_ID }}
+          client-id: ${{ vars.PIN_CI_CLIENT_ID }}
           private-key: ${{ secrets.PIN_CI_APP_KEY }}
           owner: krateo-agentiko
       - name: Probe /dispatches per org (never fails)
