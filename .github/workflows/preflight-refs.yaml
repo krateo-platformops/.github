@@ -19,6 +19,10 @@
 #                   package can be deleted or made private long after the last commit — a reference
 #                   that was valid at merge time can rot, and only a periodic run catches that.
 #
+# A registry that does not ANSWER (HTTP 429, 5xx, timeout) is retried, then reported apart from a missing
+# reference: its own section, exit 2, never "unresolvable". Seven charts on public.ecr.aws were once reported missing
+# on a 429 although all of them exist. Real answers (200, 401, 403, 404) keep their meaning.
+#
 # The checker is inline (self-contained) so callers need no second checkout, matching lint-docs.yaml
 # and security.yml. It was previously a 292-line hack/preflight-refs.py duplicated byte-for-byte in
 # oasgen-provider and core-provider (krateo-platformops/oasgen-provider#94).
@@ -38,6 +42,18 @@ on:
           ghcr.io/krateo-blueprints. The warning never changes the exit code.
         type: string
         default: ""
+      min-charts:
+        description: "Fail, before any registry is asked, if fewer DISTINCT chart references are found. 0 asks for no minimum."
+        type: number
+        default: 0
+      min-images:
+        description: "Fail, before any registry is asked, if fewer DISTINCT image references are found. 0 asks for no minimum."
+        type: number
+        default: 0
+      ref:
+        description: "Commit to check out. Empty keeps actions/checkout's default."
+        type: string
+        default: ""
       runner:
         description: "Label of the runner for every job in this workflow. Public repositories should keep the default; a private caller may pass its own runner label, for example from a repository variable with ubuntu-latest as the fallback."
         type: string
@@ -54,6 +70,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -63,6 +80,8 @@ jobs:
         env:
           PREFLIGHT_ROOT: ${{ inputs.root }}
           PREFLIGHT_ALLOWED_OWNERS: ${{ inputs.allowed-image-owners }}
+          PREFLIGHT_MIN_CHARTS: ${{ inputs.min-charts }}
+          PREFLIGHT_MIN_IMAGES: ${{ inputs.min-images }}
         run: |
           python3 - "$PREFLIGHT_ROOT" <<'PYEOF'
           #!/usr/bin/env python3
@@ -83,12 +102,22 @@ jobs:
           beside it may have moved. A mapping that names a repository but no literal tag, version or digest cannot
           be looked up: it is listed as not checked, with file:line and the reason, and never fails the run.
 
-          Exit 1 if any reference is unresolvable. A third-party runtime image in a chart (outside our
-          registries) only prints a ::warning:: and never changes the exit code.
+          Exit 1 if any reference is unresolvable. Exit 2 if none is, but some could not be checked because the registry
+          did not answer (HTTP 429, 5xx, no response) after the retries: that says nothing about the reference.
+          A third-party runtime image in a chart (outside our registries) only prints a ::warning:: and never changes the exit code.
           """
-          import base64, json, os, re, sys, urllib.error, urllib.parse, urllib.request
+          import base64, email.utils, json, os, re, sys, time, urllib.error, urllib.parse, urllib.request
 
           TIMEOUT = 25
+          # A registry that answers 429 or 5xx, or does not answer at all, is retried ATTEMPTS times in all, waiting its
+          # Retry-After or else the BACKOFF steps, each wait at most MAX_WAIT. A host whose waits, plus the time its unanswered
+          # attempts took (a hanging registry costs TIMEOUT each), add up to HOST_BUDGET is not waited for again: its
+          # remaining references get one attempt each, so a registry that is down cannot hold the job.
+          ATTEMPTS = 4
+          BACKOFF = (3, 8, 15)
+          MAX_WAIT = 60
+          HOST_BUDGET = 600
+          waited = {}  # host -> whole seconds spent on unanswered attempts and waiting for it
 
           # oci://host/path/chart  — the chart's version is looked for nearby (see pair_version)
           OCI = re.compile(r'oci://([a-z0-9.-]+)/([a-zA-Z0-9._/-]+)')
@@ -135,14 +164,74 @@ jobs:
               return "%s/%s%s%s" % (host, path, "@" if re.fullmatch(DIGEST, ref) else ":", ref)
 
 
+          class NoAnswer(Exception):
+              """The registry (or the way to it) did not ANSWER: HTTP 429, a 5xx, a reset, a timeout, DNS.
+
+              That says nothing about whether the reference exists. 404 and 401 are answers about the reference; this is not.
+              """
+
+              def __init__(self, code, retry_after=None):
+                  Exception.__init__(self, "HTTP %s" % code if code else "no HTTP response")
+                  self.code = code
+                  self.retry_after = retry_after
+
+
+          def unanswered(code):
+              """True for a status that means the registry did not answer (0 = no HTTP response at all)."""
+              return code == 0 or code == 429 or code >= 500
+
+
+          def retry_after_seconds(headers):
+              """A Retry-After header (seconds, or an HTTP date) as a number of seconds, or None."""
+              v = headers.get("Retry-After") if headers is not None else None
+              if not v:
+                  return None
+              try:
+                  return max(0, int(v))
+              except ValueError:
+                  pass
+              try:
+                  return max(0, int(email.utils.parsedate_to_datetime(v).timestamp() - time.time()))
+              except Exception:
+                  return None
+
+
+          def open_or_no_answer(req):
+              """urlopen that turns "the registry did not answer" into NoAnswer; any other HTTP error passes through."""
+              try:
+                  return urllib.request.urlopen(req, timeout=TIMEOUT)
+              except urllib.error.HTTPError as e:
+                  if unanswered(e.code):
+                      raise NoAnswer(e.code, retry_after_seconds(e.headers))
+                  raise
+              except Exception:
+                  raise NoAnswer(0)
+
+
+          def read_json(req):
+              """Open, read and parse a JSON body. A body that breaks off or is not a JSON object is "no answer" too, not an empty token.
+              A real HTTP answer (an HTTPError that is not unanswered) passes through to the caller."""
+              try:
+                  with open_or_no_answer(req) as r:
+                      d = json.load(r)
+                  if not isinstance(d, dict):
+                      raise NoAnswer(0)
+                  return d
+              except (NoAnswer, urllib.error.HTTPError):
+                  raise
+              except Exception:
+                  raise NoAnswer(0)
+
+
           def ghcr_token(repo):
               url = "https://%s/token?scope=repository:%s:pull" % ("ghcr.io", repo)
               try:
-                  with urllib.request.urlopen(url, timeout=TIMEOUT) as r:
-                      return json.load(r).get("token", "")
+                  return read_json(url).get("token", "")
               except urllib.error.HTTPError as e:
                   # GHCR answers DENIED (403) for a path that holds NO package, and UNAUTHORIZED (401) for a private one.
                   return None if e.code == 403 else ""
+              except NoAnswer:
+                  raise
               except Exception:
                   return ""
 
@@ -157,15 +246,40 @@ jobs:
               q = urllib.parse.urlencode({k: p[k] for k in ("service", "scope") if k in p})
               try:
                   req = urllib.request.Request(p["realm"] + "?" + q, headers={"User-Agent": "preflight-refs"})
-                  with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
-                      d = json.load(r)
+                  d = read_json(req)
                   return d.get("token") or d.get("access_token") or ""
+              except NoAnswer:
+                  raise
               except Exception:
                   return ""
 
 
           def registry_get(host, repo, ref):
-              """HEAD of a manifest, ANONYMOUSLY (Docker Hub counts a GET as a pull, a HEAD not). Returns HTTP status.
+              """registry_get_once, retried while the registry does not ANSWER. Returns the last HTTP status (0: no response).
+
+              429, 5xx and "no response" are the registry, or the runner's way to it, having a bad moment: not a fact about the
+              reference. 401 and 404 are answers and are never retried, so a missing or private package fails at once.
+              """
+              last = 0
+              for attempt in range(ATTEMPTS):
+                  began = time.monotonic()
+                  try:
+                      return registry_get_once(host, repo, ref)
+                  except NoAnswer as e:
+                      last = e.code
+                      waited[host] = waited.get(host, 0) + int(time.monotonic() - began)
+                      left = HOST_BUDGET - waited.get(host, 0)
+                      if attempt == ATTEMPTS - 1 or left <= 0:
+                          break
+                      wait = e.retry_after if e.retry_after is not None else BACKOFF[min(attempt, len(BACKOFF) - 1)]
+                      wait = min(wait, MAX_WAIT, left)
+                      waited[host] = waited.get(host, 0) + wait
+                      time.sleep(wait)
+              return last
+
+
+          def registry_get_once(host, repo, ref):
+              """HEAD of a manifest, ANONYMOUSLY (Docker Hub counts a GET as a pull, a HEAD not). Returns HTTP status; raises NoAnswer.
 
               401 counts as a failure and that is deliberate: the child's kubelet and core-provider
               pull without credentials, so "exists but needs auth" is indistinguishable from "gone"
@@ -186,8 +300,9 @@ jobs:
                       repo = "library/" + repo
                   try:
                       u = "https://auth.docker.io/token?service=registry.docker.io&scope=repository:%s:pull" % repo
-                      with urllib.request.urlopen(u, timeout=TIMEOUT) as r:
-                          tok = json.load(r)["token"]
+                      tok = read_json(u)["token"]
+                  except NoAnswer:
+                      raise
                   except Exception:
                       tok = ""
                   auth = {"Authorization": "Bearer " + tok} if tok else {}
@@ -200,12 +315,9 @@ jobs:
                   # turns the 401 into a real answer: 200 if the manifest exists, 404 if it does not.
                   try:
                       u = "https://quay.io/api/v1/repository/%s/tag/?specificTag=%s&onlyActiveTags=true" % (repo, ref)
-                      with urllib.request.urlopen(u, timeout=TIMEOUT) as r:
-                          return 200 if json.load(r).get("tags") else 404
+                      return 200 if read_json(u).get("tags") else 404
                   except urllib.error.HTTPError as e:
                       return e.code
-                  except Exception:
-                      return 0
               else:  # other anonymous-friendly registries, and quay.io for a digest
                   auth = {}
                   base = "https://%s/v2" % host
@@ -220,7 +332,7 @@ jobs:
               ])
               url = "%s/%s/manifests/%s" % (base, repo, ref)
               try:
-                  with urllib.request.urlopen(urllib.request.Request(url, headers=hdrs, method="HEAD"), timeout=TIMEOUT) as r:
+                  with open_or_no_answer(urllib.request.Request(url, headers=hdrs, method="HEAD")) as r:
                       return r.status
               except urllib.error.HTTPError as e:
                   # A public image can still need an ANONYMOUS token: the registry says where to get one. A kubelet
@@ -228,16 +340,12 @@ jobs:
                   tok = anonymous_token(e.headers.get("WWW-Authenticate", "")) if e.code == 401 and not auth else ""
                   if not tok:
                       return e.code
-              except Exception:
-                  return 0
               hdrs["Authorization"] = "Bearer " + tok
               try:
-                  with urllib.request.urlopen(urllib.request.Request(url, headers=hdrs, method="HEAD"), timeout=TIMEOUT) as r:
+                  with open_or_no_answer(urllib.request.Request(url, headers=hdrs, method="HEAD")) as r:
                       return r.status
               except urllib.error.HTTPError as e:
                   return e.code
-              except Exception:
-                  return 0
 
 
           NAME_NEAR = re.compile(r'^\s*(?:chart|name):\s*"?([a-z0-9][a-z0-9._-]*)"?\s*$')
@@ -539,6 +647,17 @@ jobs:
               own = own_charts(root)
               codes = {}
 
+              # A scan that finds fewer references than the caller knows it has is a broken scan, not a clean repository.
+              # Checked before any registry is asked, so it costs nothing and cannot be mistaken for a registry problem.
+              for what, found, env in (("chart", {(h, p, v) for h, p, v, _, _ in charts}, "PREFLIGHT_MIN_CHARTS"),
+                                       ("image", {(h, p, v) for h, p, v, _, _ in images}, "PREFLIGHT_MIN_IMAGES")):
+                  want = int(float(os.environ.get(env) or 0))
+                  if len(found) < want:
+                      print("expected at least %d distinct %s references, found %d" % (want, what, len(found)))
+                      for h, p, v in sorted(found):
+                          print("  " + show(h, p, v))
+                      return 1
+
               def status(host, path, ref):
                   # Each reference is asked for once, however many files name it: one repository here names 75
                   # images in 758 places, and asking 758 times runs into the registries' rate limits.
@@ -546,7 +665,7 @@ jobs:
                       codes[(host, path, ref)] = registry_get(host, path, ref)
                   return codes[(host, path, ref)]
 
-              bad, waiting = [], 0
+              bad, silent, waiting = [], [], 0
               if not charts and not images:
                   # Not a failure (a repository may have none), but never silent: "all references resolve" over
                   # nothing says nothing. Images with no literal tag (a chart's appVersion) are listed below, not looked up.
@@ -559,10 +678,13 @@ jobs:
                   # Only a 404, and only this repository's own chart name AND version: a version
                   # that is not yet released. Any other status, or any other chart, still fails.
                   pending = code == 404 and (path.rsplit("/", 1)[-1], ver) in own
-                  print("  %-4s %s/%s:%s   (%s:%d)%s" % ("OK" if ok else "PEND" if pending else "FAIL", host, path,
+                  skipped = unanswered(code)
+                  print("  %-4s %s/%s:%s   (%s:%d)%s" % ("OK" if ok else "SKIP" if skipped else "PEND" if pending else "FAIL", host, path,
                         ver, rel, ln, "  not published yet: this repository's own version" if pending else ""))
                   waiting += pending
-                  if not ok and not pending:
+                  if skipped:
+                      silent.append(("chart", "%s/%s:%s" % (host, path, ver), rel, ln, code))
+                  elif not ok and not pending:
                       bad.append(("chart", "%s/%s:%s" % (host, path, ver), rel, ln, code))
 
               print()
@@ -575,8 +697,11 @@ jobs:
               for host, path, tag, rel, ln in sorted(images):
                   code = status(host, path, tag)
                   ok = code == 200
-                  print("  %-4s %s   (%s:%d)" % ("OK" if ok else "FAIL", show(host, path, tag), rel, ln))
-                  if not ok:
+                  skipped = unanswered(code)
+                  print("  %-4s %s   (%s:%d)" % ("OK" if ok else "SKIP" if skipped else "FAIL", show(host, path, tag), rel, ln))
+                  if skipped:
+                      silent.append(("image", show(host, path, tag), rel, ln, code))
+                  elif not ok:
                       bad.append(("image", show(host, path, tag), rel, ln, code))
 
               # Registry rule, WARNING ONLY: it never changes the exit code. Charts should pull our
@@ -596,7 +721,19 @@ jobs:
                   print()
                   print("A reference that does not resolve here fails at provisioning time instead,")
                   print("as an ImagePullBackOff or a composition that reports Ready=True and deploys nothing.")
+              if silent:
+                  print()
+                  print("REGISTRY DID NOT ANSWER, REFERENCE NOT CHECKED: %d" % len(silent))
+                  for kind, ref, rel, ln, code in silent:
+                      print("  %-6s %s  -> %s   %s:%d" % (kind, ref, "HTTP %s" % code if code else "no HTTP response", rel, ln))
+                  print()
+                  print("This is not a finding about these references: the registry did not answer after up to %d attempts." % ATTEMPTS)
+                  print("Run the check again later.")
+                  print("If it keeps happening, check that the registry's name is right.")
+              if bad:
                   return 1
+              if silent:
+                  return 2
               print("all references resolve" + (", except %d waiting for this repository's next release" % waiting if waiting else ""))
               return 0
 
