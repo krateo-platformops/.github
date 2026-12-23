@@ -2137,7 +2137,7 @@ jobs:
       # and a release's record of what it did (see the header).
       - name: Upload the packages
         if: ${{ always() && hashFiles('dist/*.tgz') != '' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-oci-charts
           path: dist/*.tgz
@@ -2186,7 +2186,7 @@ jobs:
           fi
           echo "to index: ${got}"
           echo "channels=$(jq -c '[.[].channel] | unique' <<< "${INDEX_CHARTS_JSON}")" >> "${GITHUB_OUTPUT}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: ${{ inputs.index_channel != 'auto' }}
         with:
           name: release-oci-index-${{ inputs.index_channel }}
@@ -2194,19 +2194,19 @@ jobs:
           if-no-files-found: error
       # `auto`: one artifact per channel that has charts, each holding only that channel's packages, because
       # publish-chart indexes the whole of one artifact into one channel.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: ${{ inputs.index_channel == 'auto' && contains(fromJSON(steps.pull.outputs.channels), 'blueprints') }}
         with:
           name: release-oci-index-blueprints
           path: index-dist-blueprints/*.tgz
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: ${{ inputs.index_channel == 'auto' && contains(fromJSON(steps.pull.outputs.channels), 'pages') }}
         with:
           name: release-oci-index-pages
           path: index-dist-pages/*.tgz
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: ${{ inputs.index_channel == 'auto' && contains(fromJSON(steps.pull.outputs.channels), 'operators') }}
         with:
           name: release-oci-index-operators
