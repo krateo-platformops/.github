@@ -1,4 +1,4 @@
-# PyYAML for image_mirror.py, installed with: pip install --require-hashes --only-binary :all: -r image-mirror/requirements.txt
+# PyYAML for third_party_images.py, installed with: pip install --require-hashes --only-binary :all: -r third-party-images/requirements.txt
 # One hash per Linux x86_64 wheel of 6.0.3 for Python 3.12, 3.13 and 3.14 (from PyPI's JSON API), so a change of
 # the Python on the runner does not need a change here, and a changed file on PyPI is refused.
 pyyaml==6.0.3 \
