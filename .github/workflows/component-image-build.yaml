@@ -119,7 +119,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@v4
         with:
           # Docker Hub refuses anonymous pulls from shared GitHub runners under load -- not only with
           # 429, but by refusing the anonymous token outright ("too many failed login attempts for

@@ -55,7 +55,7 @@ jobs:
       OWN_JOB: "true"
     runs-on: ${{ inputs.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with: { fetch-depth: 0 }
       - &trivy_exceptions
         name: Repo's scoped Trivy exceptions (.trivyignore.yaml), if any
@@ -384,7 +384,7 @@ jobs:
       matrix:
         language: ${{ fromJSON(needs.detect.outputs.codeql_langs) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: github/codeql-action/init@v4
         with:
           languages: ${{ matrix.language }}
@@ -407,7 +407,7 @@ jobs:
       run:
         working-directory: ${{ matrix.mod }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # v6, not v5: v6 reads go.mod's `toolchain` line and v5 reads only `go`. govulncheck reports
       # standard-library vulnerabilities against the Go it runs on. Under v5 a module at
       # `go 1.26.0` + `toolchain go1.26.10` was scanned on 1.26.0 and listed ~36 stdlib findings
@@ -506,7 +506,7 @@ jobs:
     if: ${{ !cancelled() && needs.detect.outputs.node == 'true' }}
     runs-on: ${{ inputs.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ inputs.node-version }}
@@ -527,9 +527,9 @@ jobs:
       OWN_JOB: "true"
     runs-on: ${{ inputs.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - &setup_helm
-        uses: azure/setup-helm@v4
+        uses: azure/setup-helm@v5
         if: ${{ env.OWN_JOB == 'true' && success() || inputs.runner != 'ubuntu-latest' && !cancelled() && env.HAS_CHART == 'true' }}
         with:
           # The helm every chart workflow here pins (release-oci, chart-images). Unset, setup-helm installs "latest".
@@ -555,7 +555,7 @@ jobs:
       OWN_JOB: "true"
     runs-on: ${{ inputs.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # syft is installed here rather than by anchore/sbom-action, which downloads it anonymously
       # with no retry and so failed this job under GitHub's 2026-11-09 incident. Same tool and
       # version the action used (v1.42.3), fetched with the job's token, retried on transient
@@ -577,7 +577,7 @@ jobs:
           tar -xzf "${{ steps.syft.outputs.path }}" -C "$RUNNER_TEMP" syft
           "$RUNNER_TEMP/syft" scan dir:. -o spdx-json=sbom.spdx.json
       - &sbom_upload
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         if: ${{ env.OWN_JOB == 'true' && success() || inputs.runner != 'ubuntu-latest' && !cancelled() }}
         with: { name: sbom, path: sbom.spdx.json }
       - &image_scan
@@ -610,7 +610,7 @@ jobs:
       codeql_advisory: ${{ steps.d.outputs.codeql_advisory }}
       chart: ${{ steps.d.outputs.chart }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: ${{ inputs.runner == 'ubuntu-latest' && 1 || 0 }}   # the combined form also scans the history
       - id: d
