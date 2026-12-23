@@ -577,7 +577,7 @@ jobs:
           tar -xzf "${{ steps.syft.outputs.path }}" -C "$RUNNER_TEMP" syft
           "$RUNNER_TEMP/syft" scan dir:. -o spdx-json=sbom.spdx.json
       - &sbom_upload
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         if: ${{ env.OWN_JOB == 'true' && success() || inputs.runner != 'ubuntu-latest' && !cancelled() }}
         with: { name: sbom, path: sbom.spdx.json }
       - &image_scan
