@@ -161,7 +161,7 @@ jobs:
       creates: ${{ steps.verify.outputs.creates }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0 # APP_VERSION may be resolved from tags
           ref: ${{ inputs.ref }} # empty: the checkout action's default, the caller's commit

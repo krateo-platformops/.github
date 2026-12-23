@@ -62,7 +62,7 @@ jobs:
     if: ${{ inputs.vet || inputs.fmt_check }}
     runs-on: ${{ inputs.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-go@v5
         with:
           go-version-file: ${{ inputs.module }}/go.mod
@@ -170,7 +170,7 @@ jobs:
     name: test
     runs-on: ${{ inputs.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-go@v5
         with:
           go-version-file: ${{ inputs.module }}/go.mod
@@ -251,7 +251,7 @@ jobs:
     if: ${{ inputs.crd_drift }}
     runs-on: ${{ inputs.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-go@v5
         with:
           go-version-file: ${{ inputs.module }}/go.mod
