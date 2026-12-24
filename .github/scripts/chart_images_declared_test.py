@@ -35,7 +35,7 @@ the gate PROBED is observable with no registry and no 60-minute wait.
 Regenerate the goldens (only against the pre-contract gate, passed as WF_OVERRIDE):
     WF_OVERRIDE=<old chart-images.yaml> WRITE_GOLDEN=1 python3 -I .github/scripts/chart_images_declared_test.py .
 """
-import os, re, shutil, subprocess, sys, tempfile
+import copy, os, re, shutil, subprocess, sys, tempfile
 import yaml
 
 ROOT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else ".")
@@ -47,7 +47,7 @@ bad = []
 ARMS_RUN = 0
 
 # Declared count; a skipped arm looks exactly like a passed one (see chart_images_vendored_test.py).
-EXPECTED_ARMS = 175
+EXPECTED_ARMS = 176
 
 
 def arms_guard(ran):
@@ -1076,12 +1076,30 @@ del _nodoc["jobs"]["chart-images"]["timeout-minutes"]
 # The parsed form asserts strictly more -- one job, that job declares a runner, the ceiling is the
 # integer 150, and no step quietly sets its own -- and cannot be moved by anything written in a
 # comment. See the house rule: count the thing, not the string.
-check("timeout: one job, with a runner, an explicit finite timeout-minutes below GitHub's 360 default, 150 set on the job and on no step",
+# WHY NO STEP MAY SET ITS OWN: a step limit on the check would quietly cut the ~60-minute wait for an image build still in
+# flight, and the job would end with a generic cancellation instead of a verdict. The ONE step that may carry a limit is
+# the GHCR login, by name: it is a single network handshake that has nothing to wait for, and it must not hold the release
+# when the registry says nothing. Any other step, the verify step above all, still may not.
+LIMITED_STEPS = {"Log in to GHCR"}
+
+
+def no_other_step_limited(doc):
+    return not any("timeout-minutes" in s_ and s_.get("name") not in LIMITED_STEPS
+                   for s_ in doc["jobs"]["chart-images"]["steps"])
+
+
+_limited = copy.deepcopy(_wfdoc)
+for _s in _limited["jobs"]["chart-images"]["steps"]:
+    if _s.get("name") == STEP:
+        _s["timeout-minutes"] = 20
+check("timeout: one job, with a runner, an explicit finite timeout-minutes below GitHub's 360 default, 150 set on the job and on no step but the GHCR login",
       ceiling(_wfdoc)
       and len(_wfdoc["jobs"]) == 1
       and bool(_wfdoc["jobs"]["chart-images"].get("runs-on"))
       and _wfdoc["jobs"]["chart-images"]["timeout-minutes"] == 150
-      and not any("timeout-minutes" in s_ for s_ in _wfdoc["jobs"]["chart-images"]["steps"]), "")
+      and no_other_step_limited(_wfdoc)
+      and [s_["timeout-minutes"] for s_ in _wfdoc["jobs"]["chart-images"]["steps"] if s_.get("name") == "Log in to GHCR"] == [3], "")
+check("timeout, control: a limit on the verify step (the one that waits for a build) is refused", not no_other_step_limited(_limited), "")
 check("timeout, negative control: the same check on the workflow with the key removed fails", not ceiling(_nodoc), "")
 _o = _wfdoc[True]["workflow_call"]["outputs"]
 check("outputs: missing_count and unverified_count (and the three classes) are declared and wired to the verify step",
