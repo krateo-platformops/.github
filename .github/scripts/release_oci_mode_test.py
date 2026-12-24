@@ -7,7 +7,7 @@
      true  on any event (including a tag push)                          -> dry-run
      false on any event (including workflow_dispatch)                   -> publish
      anything else                                                      -> refused, no outputs
-   and the job summary line is exactly `mode: <mode> (reason: input=<value>, event=<event>)`.
+   and the job summary line is exactly `mode: <mode> (reason: input=<value>, event=<event>) commit: <sha> oci_repo: <registry> index_channel: <channel>`.
 2. Every call shape in use across the three orgs (the inventory in the PR that introduced this) resolves
    as it did when `dry_run` was a boolean. GitHub passes a boolean literal or expression to a string
    input as "true"/"false" (observed on a real run: see the PR), so the string is what the block gets.
@@ -20,6 +20,7 @@ ROOT = sys.argv[1] if len(sys.argv) > 1 else "."
 TEXT = open(os.path.join(ROOT, ".github", "workflows", "release-oci.yaml")).read()
 bad = []
 ARMS_RUN = 0
+WHERE = " oci_repo: oci://r.example/charts index_channel: none"  # the end of every summary line (#94)
 
 # The number of arms this suite runs. A suite that silently stops running an arm looks exactly like a suite that
 # passed, so the count is declared here and compared with the number actually executed (arms_guard, at the end).
@@ -67,7 +68,7 @@ def resolve(inp, event, ref_type, ref="", channel="none"):
     out, summ = os.path.join(d, "out"), os.path.join(d, "summary")
     open(out, "w").close(); open(summ, "w").close()
     env = {"PATH": os.environ["PATH"], "DRY_RUN_INPUT": inp, "EVENT_NAME": event, "REF_TYPE": ref_type,
-           "REF_INPUT": ref, "INDEX_CHANNEL": channel, "RUN_SHA": HEAD, "RUN_REF_NAME": "dispatch-branch",
+           "REF_INPUT": ref, "INDEX_CHANNEL": channel, "OCI_REPO": "oci://r.example/charts", "RUN_SHA": HEAD, "RUN_REF_NAME": "dispatch-branch",
            "GITHUB_OUTPUT": out, "GITHUB_STEP_SUMMARY": summ}
     r = subprocess.run(["bash", "--noprofile", "--norc", "-c", BLOCK], env=env, capture_output=True, text=True, cwd=REPO)
     resolve.stdout = r.stdout
@@ -86,7 +87,7 @@ def expect(inp, event, ref_type, mode):
     rc, out, summ = resolve(inp, event, ref_type)
     dry = "true" if mode == "dry-run" else "false"
     shown = inp if inp else "<empty, read as false>"
-    want = f"mode: {mode} (reason: input={shown}, event={event}) commit: {HEAD}"
+    want = f"mode: {mode} (reason: input={shown}, event={event}) commit: {HEAD}{WHERE}"
     check(f"input={inp!r:8} event={event:18} ref={ref_type:7} -> {mode}",
           rc == 0 and out == [f"mode={mode}", f"dry_run={dry}", f"sha={HEAD}", "src_ref=dispatch-branch"] and summ == want)
 
@@ -160,7 +161,7 @@ check("the workflow returns the mode", "jobs.mode.outputs.mode" in str(wf[True][
 rc, out, summ = resolve("auto", "workflow_dispatch", "branch", OLD)
 check("a full SHA of an older commit resolves to itself (sha, src_ref, summary line)",
       rc == 0 and out == ["mode=dry-run", "dry_run=true", f"sha={OLD}", f"src_ref={OLD}"]
-      and summ == f"mode: dry-run (reason: input=auto, event=workflow_dispatch) commit: {OLD}")
+      and summ == f"mode: dry-run (reason: input=auto, event=workflow_dispatch) commit: {OLD}{WHERE}")
 for label, ref, ev, rt, needle in [
         ("a branch name", "main", "workflow_dispatch", "branch", "not a full 40-hex"),
         ("a tag name", "v1.2.3", "workflow_dispatch", "branch", "not a full 40-hex"),

@@ -12,7 +12,8 @@
 #   • vendored deps:       chart/charts/<dep>  (SKIPPED — grandparent is itself a chart)
 #
 # What it never publishes: a Chart.yaml under a directory named examples, example, __fixtures__,
-# fixtures, testdata, test, tests, e2e, sample, samples, docs or node_modules. That list must contain every
+# fixtures, testdata, test, tests, e2e, sample, samples, hack (3.18.0, #91: a repository that ships a chart from
+# there sets chart_root), docs or node_modules. That list must contain every
 # directory the repository standard (krateo-blueprints/charts repository-standard.yaml, FIXTURE) treats as a
 # fixture, or a repository that passes the standard would have a fixture chart released here;
 # .github/scripts/prune_agreement_test.py reads the standard at the charts commit this file pins and checks it. Those hold charts that exist to be READ — a
@@ -259,7 +260,8 @@
 # not read as false or auto: it means a caller expression evaluated to nothing (the recipe with no `dry_run`
 # input of its own gives ""), and reading it as false would publish from a manual run while reading it as
 # auto would hide the broken caller. The resolved mode is written to the job summary
-# as `mode: dry-run|publish (reason: input=<value>, event=<event>) commit: <sha>` and returned as the workflow
+# as `mode: dry-run|publish (reason: input=<value>, event=<event>) commit: <sha> oci_repo: <registry>
+# index_channel: <channel>` (the last two since 3.18.0) and returned as the workflow
 # output `mode`.
 #
 # ref (3.1.0, optional): the commit to package. Empty (the default) is the commit this run is on, github.sha,
@@ -669,6 +671,7 @@ jobs:
           DRY_RUN_INPUT: ${{ inputs.dry_run }}
           REF_INPUT: ${{ inputs.ref }}
           INDEX_CHANNEL: ${{ inputs.index_channel }}
+          OCI_REPO: ${{ inputs.oci_repo }}
           EVENT_NAME: ${{ github.event_name }}
           REF_TYPE: ${{ github.ref_type }}
           RUN_SHA: ${{ github.sha }}
@@ -712,7 +715,9 @@ jobs:
             fi
             sha="${REF_INPUT}"; src_ref="${REF_INPUT}"
           fi
-          line="mode: ${mode} (reason: ${why}) commit: ${sha}"
+          # The registry and the channel are named here, before any push: a caller that forgets oci_repo sees the
+          # default in its dry run (#94).
+          line="mode: ${mode} (reason: ${why}) commit: ${sha} oci_repo: ${OCI_REPO} index_channel: ${INDEX_CHANNEL}"
           echo "${line}"
           echo "${line}" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
           echo "mode=${mode}" >> "${GITHUB_OUTPUT:-/dev/null}"
@@ -1072,7 +1077,7 @@ jobs:
               continue
             fi
             charts+=("$d")
-          done < <(find "${CHART_ROOT:-.}" -mindepth 1 \( -name .git -o -name node_modules -o -name examples -o -name example -o -name __fixtures__ -o -name fixtures -o -name testdata -o -name test -o -name tests -o -name e2e -o -name sample -o -name samples -o -name docs \) -prune -o -name Chart.yaml -print | sort)
+          done < <(find "${CHART_ROOT:-.}" -mindepth 1 \( -name .git -o -name node_modules -o -name examples -o -name example -o -name __fixtures__ -o -name fixtures -o -name testdata -o -name test -o -name tests -o -name e2e -o -name sample -o -name samples -o -name hack -o -name docs \) -prune -o -name Chart.yaml -print | sort)
 
           if [ "${#charts[@]}" -eq 0 ]; then
             echo "::error::no first-class charts found"; exit 1
@@ -1640,7 +1645,7 @@ jobs:
           # never skipped: it might be the one that names the chart.
           if [ "${INDEX_CHANNEL:-none}" = auto ]; then
             cd_files=()
-            while IFS= read -r -d '' f; do cd_files+=("${f}"); done < <(find . \( -name .git -o -name node_modules -o -name examples -o -name example -o -name __fixtures__ -o -name fixtures -o -name testdata -o -name test -o -name tests -o -name e2e -o -name sample -o -name samples -o -name docs -o -name templates \) -prune -o -type f -name 'compositiondefinition*.yaml' -print0 | sort -z)
+            while IFS= read -r -d '' f; do cd_files+=("${f}"); done < <(find . \( -name .git -o -name node_modules -o -name examples -o -name example -o -name __fixtures__ -o -name fixtures -o -name testdata -o -name test -o -name tests -o -name e2e -o -name sample -o -name samples -o -name hack -o -name docs -o -name templates \) -prune -o -type f -name 'compositiondefinition*.yaml' -print0 | sort -z)
             for f in ${cd_files[@]+"${cd_files[@]}"}; do
               cd_urls_rc=0
               cd_urls="$(yq ea -r 'select(.kind == "CompositionDefinition") | .spec.chart.url // ""' "${f}" 2>&1)" || cd_urls_rc=$?

@@ -711,6 +711,9 @@ jobs:
             fi
             name="$(basename "$d")"
             charts=$((charts+1))
+            # The gate renders this copy of the SOURCE directory, on purpose, and never the package: a chart's
+            # .helmignore affects only `helm package`, and callers use it to keep ci/ out of what they publish. From
+            # the package, the ci/*-values.yaml read below would be missing and those charts could not render (#90).
             cp -r "$d" "$work/$name"
             sed -i "s/CHART_VERSION/${CHART_VERSION}/g; s/SOURCE_REF/${CHART_VERSION}/g" "$work/$name/Chart.yaml"
             [ -n "$APP_VERSION" ] && sed -i "s/APP_VERSION/${APP_VERSION}/g" "$work/$name/Chart.yaml"
@@ -1362,7 +1365,7 @@ jobs:
                        # grep match, and a failing first pipeline would end this group before it was read.
                        if [ -f "$decl_file" ]; then cat "$decl_file"; fi; } | sort -u)
           # Same prune list and vendored rule as release-oci.yaml's discovery; the root is never pruned.
-          done < <(find "${CHART_ROOT:-.}" -mindepth 1 \( -name .git -o -name node_modules -o -name examples -o -name example -o -name __fixtures__ -o -name fixtures -o -name testdata -o -name test -o -name tests -o -name e2e -o -name sample -o -name samples -o -name docs \) -prune -o -name Chart.yaml -print | sort)
+          done < <(find "${CHART_ROOT:-.}" -mindepth 1 \( -name .git -o -name node_modules -o -name examples -o -name example -o -name __fixtures__ -o -name fixtures -o -name testdata -o -name test -o -name tests -o -name e2e -o -name sample -o -name samples -o -name hack -o -name docs \) -prune -o -name Chart.yaml -print | sort)
 
           echo "checked ${checked} image reference(s) across ${charts} chart(s)"
           if [ "${#libraries[@]}" -gt 0 ]; then
