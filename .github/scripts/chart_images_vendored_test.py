@@ -20,11 +20,19 @@ test. Arms:
                                                     PASSES on each well-formed-but-wrong lock.
      true, a chart without dependencies          -> exit 0, nothing required
   c. false (the default), declares dependencies  -> `helm dependency build` runs; if it fails `update` runs; if
-                                                    both fail the old warning is printed and the step goes on;
-                                                    archives are not checked. A chart without dependencies runs
-                                                    no helm at all.
+                                                    both fail the warning "helm dependency build/update failed" is
+                                                    printed and the step goes on; archives are not checked. A chart
+                                                    without dependencies runs no helm at all. With a registry that
+                                                    answers (exit 0, or an ordinary failure) the exit, output and
+                                                    helm calls are exactly those of the statement before the time
+                                                    limit existed (pasted below). With one that does not answer
+                                                    (the last call ends 124 or 137) the warning is the new "got no
+                                                    answer within <limit>s" one, and the step still goes on.
   Structure: the input is a boolean defaulting to false, the step reads it from the input into
-  VENDORED_DEPENDENCIES, and the false branch is the pre-existing text, unchanged.
+  VENDORED_DEPENDENCIES, and the false branch is the text asserted below (NEW_BRANCH), character for character.
+  The limit itself (`timeout`) is not exercised here: the step's `bound_s` is replaced by a stand-in that runs the
+  command unbounded, and a stand-in helm that ends 124 plays the registry that did not answer. The real limit is
+  run by chart_images_test.py (arm "dep-hang").
 
 Run from the repository root: python3 -I .github/scripts/chart_images_vendored_test.py .
 """
@@ -38,7 +46,7 @@ ARMS_RUN = 0
 # The number of arms this suite runs. A suite that silently stops running an arm looks exactly like a suite that
 # passed, so the count is declared here and compared with the number actually executed (arms_guard, at the end).
 # Adding or removing an arm means changing this number in the same commit, on purpose. Idea: oasgen-provider.
-EXPECTED_ARMS = 55
+EXPECTED_ARMS = 68
 
 
 def arms_guard(ran):
@@ -72,6 +80,10 @@ STATEMENT = textwrap.dedent("\n".join(lines[start:end + 1]))
 check("the statement carries BEGIN/END markers for the vendored check",
       "# BEGIN vendored check" in STATEMENT and "# END vendored check" in STATEMENT)
 
+# What the step defines before this statement: the limit (DEP_TIMEOUT_S) and bound_s, which wraps `timeout` where
+# the runner has it. Here bound_s is a stand-in that only drops the limit argument and runs the command.
+PRELUDE = 'DEP_TIMEOUT_S=120\nbound_s() { shift; "$@"; }\n'
+
 FAKE_HELM = """#!/bin/bash
 echo "$*" >> "$HELM_LOG"
 case "$*" in
@@ -94,7 +106,7 @@ def run(vendored, files, build_rc=0, update_rc=0, stmt=None):
     open(os.path.join(bin_, "helm"), "w").write(FAKE_HELM)
     os.chmod(os.path.join(bin_, "helm"), 0o755)
     log = os.path.join(w, "helm.log"); open(log, "w").close()
-    script = f'set -euo pipefail\nwork="$PWD"; name=mychart; d=mychart\n{stmt or STATEMENT}\necho STEP-CONTINUED\n'
+    script = f'set -euo pipefail\nwork="$PWD"; name=mychart; d=mychart\n{PRELUDE}{stmt or STATEMENT}\necho STEP-CONTINUED\n'
     r = subprocess.run(["bash", "--noprofile", "--norc", "-c", script], cwd=w, capture_output=True, text=True,
                        env={"PATH": bin_ + ":" + os.environ["PATH"], "VENDORED_DEPENDENCIES": vendored,
                             "HELM_LOG": log, "HELM_BUILD_RC": str(build_rc), "HELM_UPDATE_RC": str(update_rc)})
@@ -281,7 +293,7 @@ def run_fixture(drop=None):
     bin_ = os.path.join(w, "bin"); os.mkdir(bin_)
     open(os.path.join(bin_, "helm"), "w").write(FAKE_HELM)
     os.chmod(os.path.join(bin_, "helm"), 0o755)
-    r = subprocess.run(["bash", "--noprofile", "--norc", "-c", f"set -euo pipefail\nwork=\"$PWD\"; name=mychart; d=mychart\n{STATEMENT}"], cwd=w,
+    r = subprocess.run(["bash", "--noprofile", "--norc", "-c", f"set -euo pipefail\nwork=\"$PWD\"; name=mychart; d=mychart\n{PRELUDE}{STATEMENT}"], cwd=w,
                        capture_output=True, text=True, env={"PATH": bin_ + ":" + os.environ["PATH"],
                        "VENDORED_DEPENDENCIES": "true", "HELM_LOG": log})
     return r.returncode, r.stdout + r.stderr, open(log).read().splitlines()
@@ -312,7 +324,7 @@ def run_with(statement, vendored, build_rc=0, update_rc=0):
     open(os.path.join(bin_, "helm"), "w").write(FAKE_HELM)
     os.chmod(os.path.join(bin_, "helm"), 0o755)
     r = subprocess.run(["bash", "--noprofile", "--norc", "-c",
-                        f"set -euo pipefail\nwork=\"$PWD\"; name=mychart\n{statement}\necho STEP-CONTINUED"], cwd=w,
+                        f"set -euo pipefail\nwork=\"$PWD\"; name=mychart\n{PRELUDE}{statement}\necho STEP-CONTINUED"], cwd=w,
                        capture_output=True, text=True, env={"PATH": bin_ + ":" + os.environ["PATH"],
                        "VENDORED_DEPENDENCIES": vendored, "HELM_LOG": log,
                        "HELM_BUILD_RC": str(build_rc), "HELM_UPDATE_RC": str(update_rc)})
@@ -322,7 +334,8 @@ def run_with(statement, vendored, build_rc=0, update_rc=0):
 
 # Mutant: the false path with its dependency build removed. If the comparison could not tell this from the old
 # statement, the identity arms below would prove nothing.
-MUTANT = STATEMENT.replace('helm dependency build "$work/$name" >/dev/null 2>&1 || ', "")
+MUTANT = STATEMENT.replace('bound_s "$DEP_TIMEOUT_S" helm dependency build "$work/$name" >/dev/null 2>&1 \\\n    || ', "")
+assert MUTANT != STATEMENT, "the mutant must differ from the statement"
 for label, brc, urc in [("build succeeds", 0, 0), ("build fails, update succeeds", 1, 0), ("both fail", 1, 1)]:
     old = run_with(PRE_CHANGE, "false", brc, urc)
     new = run_with(STATEMENT, "false", brc, urc)
@@ -343,11 +356,52 @@ check("the verify step reads the input, and only there",
       step["env"].get("VENDORED_DEPENDENCIES") == "${{ inputs.vendored_dependencies }}"
       and len([l for l in lines if "inputs.vendored_dependencies" in l and not l.lstrip().startswith("#")
                and "description" not in l]) == 1)
-OLD_BRANCH = """elif grep -q '^dependencies:' "$work/$name/Chart.yaml"; then
-  helm dependency build "$work/$name" >/dev/null 2>&1 || helm dependency update "$work/$name" >/dev/null 2>&1 \\
-    || echo "::warning::${name}: helm dependency build/update failed"
+NEW_BRANCH = """elif grep -q '^dependencies:' "$work/$name/Chart.yaml"; then
+  drc=0
+  bound_s "$DEP_TIMEOUT_S" helm dependency build "$work/$name" >/dev/null 2>&1 \\
+    || bound_s "$DEP_TIMEOUT_S" helm dependency update "$work/$name" >/dev/null 2>&1 || drc=$?
+  if [ "$drc" = 124 ] || [ "$drc" = 137 ]; then
+    echo "::warning::${name}: helm dependency build/update got no answer within ${DEP_TIMEOUT_S}s (the limit of each of the two calls)"
+  elif [ "$drc" != 0 ]; then
+    echo "::warning::${name}: helm dependency build/update failed"
+  fi
 fi"""
-check("the false branch is the pre-existing text, unchanged", OLD_BRANCH in STATEMENT)
+check("the false branch is the text of NEW_BRANCH, character for character", STATEMENT.endswith(NEW_BRANCH))
+check("the step defines the limit (default 120 s) and bound_s before this statement",
+      'DEP_TIMEOUT_S="${CHART_IMAGES_DEPENDENCY_TIMEOUT_S:-120}"' in TEXT
+      and re.search(r"^\s+bound_s\(\) \{ local secs", TEXT, re.M) is not None)
+# c. false, a registry that does not answer: the last call ends 124 (timeout's TERM) or 137 (its KILL).
+NOANS = "::warning::mychart: helm dependency build/update got no answer within 120s (the limit of each of the two calls)"
+FAILED = "::warning::mychart: helm dependency build/update failed"
+for rc_no in (124, 137):
+    rc, out, calls = run("false", {"Chart.yaml": YAML_DEPS}, build_rc=rc_no, update_rc=rc_no)
+    check(f"c. false, no answer (both calls end {rc_no}): the new warning, not the old one, and the step goes on",
+          rc == 0 and "STEP-CONTINUED" in out and NOANS in out and FAILED not in out
+          and [c.split()[1] for c in calls] == ["build", "update"])
+rc, out, calls = run("false", {"Chart.yaml": YAML_DEPS}, build_rc=124, update_rc=0)
+check("c. false, build gets no answer, update answers: no warning at all",
+      rc == 0 and "::warning::" not in out and [c.split()[1] for c in calls] == ["build", "update"])
+rc, out, calls = run("false", {"Chart.yaml": YAML_DEPS}, build_rc=1, update_rc=124)
+check("c. false, build fails, update gets no answer: the new warning (the last call decides)",
+      rc == 0 and NOANS in out and FAILED not in out)
+rc, out, calls = run("false", {"Chart.yaml": YAML_DEPS}, build_rc=124, update_rc=1)
+check("c. false, build gets no answer, update fails: the old warning (the last call decides)",
+      rc == 0 and FAILED in out and NOANS not in out)
+# CONTROL: the statement from before the time limit, pasted above, reads a 124 as an ordinary failure.
+rc, out, calls = run_with(PRE_CHANGE, "false", 124, 124)[0:3]
+check("c. control: the statement before the time limit prints the old warning for a call that got no answer",
+      rc == 0 and FAILED in out and NOANS not in out)
+
+# CONTROLS on the comparison itself: a wrong text, or one more helm call, must turn the identity arm red.
+WRONG_TEXT = STATEMENT.replace("helm dependency build/update failed", "helm dependency build/update FAILED")
+EXTRA_CALL = STATEMENT.replace('|| drc=$?\n', '|| drc=$?\n  helm dependency list "$work/$name" >/dev/null 2>&1\n')
+for label, mut in [("a changed warning text", WRONG_TEXT), ("one extra helm call", EXTRA_CALL)]:
+    check(f"control: {label} is not the statement (mutant differs)", mut != STATEMENT)
+    old = run_with(PRE_CHANGE, "false", 1, 1)
+    check(f"control: {label} no longer matches the old behaviour with an answering registry",
+          run_with(mut, "false", 1, 1) != old)
+    check(f"control: {label} no longer matches NEW_BRANCH", not mut.endswith(NEW_BRANCH))
+
 check("helm dependency is run nowhere else in the true branch",
       "helm" not in "\n".join(l for l in STATEMENT.split("elif grep", 1)[0].splitlines()
                               if "echo " not in l and not l.lstrip().startswith("#")).replace("helm package", ""))

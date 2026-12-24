@@ -47,7 +47,7 @@ ARMS_RUN = 0
 # The number of arms this suite runs. A suite that silently stops running an arm looks exactly like a suite that
 # passed, so the count is declared here and compared with the number actually executed (arms_guard, at the end).
 # Adding or removing an arm means changing this number in the same commit, on purpose. Idea: oasgen-provider.
-EXPECTED_ARMS = 52
+EXPECTED_ARMS = 58
 
 
 def arms_guard(ran):
@@ -538,6 +538,90 @@ expect("wait output: an absent image announces the wait, names the ref, and says
 expect("wait output: the wait heartbeats while it waits, and still reaches a verdict (never silence)",
        out_wait.count("WAITING") >= 2 and "attempt 2 of 4" in out_wait and rc_wait != 0,
        f"rc={rc_wait}\n{out_wait}")
+
+
+# --- A REGISTRY THAT DOES NOT ANSWER IS NOT AN ABSENT IMAGE ----------------------------------------
+# `docker manifest inspect` had no time limit, so a registry that accepted the connection and said nothing held the step
+# until a person cancelled the run (3.1.196 and 3.1.198: twelve minutes with no line). Each question is now bounded
+# (CHART_IMAGES_REGISTRY_TIMEOUT_S, 30 s in the workflow; 1 s here) and a reference that gets no answer three times in a row
+# is reported, by name, as "no answer from the registry" -- never as missing. The shims below are the registry:
+#   hang       never answers (`exec sleep`, so the timeout's TERM reaches the process that holds the pipe)
+#   late       does not answer the first time and answers "present" the second time
+#   notfound   answers at once that the manifest is unknown, and the registry's HEAD says 404 (a real absence)
+# Needs coreutils `timeout` on PATH (ubuntu-latest has it; a stock macOS does not: `PATH=<dir with timeout -> gtimeout>`).
+import time
+
+
+def shim_dir(name, docker, curl=None):
+    d = os.path.join(tmp, "shim-" + name)
+    os.makedirs(d)
+    open(os.path.join(d, "docker"), "w").write(docker)
+    os.chmod(os.path.join(d, "docker"), 0o755)
+    if curl is not None:
+        open(os.path.join(d, "curl"), "w").write(curl)
+        os.chmod(os.path.join(d, "curl"), 0o755)
+    return d
+
+
+def gate_shim(name, slot, shimdir, **extra):
+    root = os.path.join(tmp, "root-" + name + slot)
+    shutil.copytree(os.path.join(FIX, name), os.path.join(root, name))
+    env = dict(os.environ, CHART_VERSION_IN="1.2.3", APP_VERSION_IN="4.5.6", VENDORED_DEPENDENCIES="false",
+               CHART_ROOT=root, GH_TOKEN="unused", GITHUB_REPOSITORY="example/example", GITHUB_REF="refs/heads/test",
+               PATH=shimdir + os.pathsep + os.environ["PATH"],
+               CHART_IMAGES_FULL_ATTEMPTS="4", CHART_IMAGES_FULL_NAP_S="0", CHART_IMAGES_SHORT_NAP_S="0",
+               CHART_IMAGES_REGISTRY_TIMEOUT_S="1", CHART_IMAGES_NOANSWER_PAUSE_S="0", **extra)
+    t0 = time.time()
+    p = subprocess.run(["bash", script], env=env, capture_output=True, text=True)
+    return p.returncode, p.stdout + p.stderr, time.time() - t0
+
+
+rc_h, out_h, t_h = gate_shim("caps-none", "-noanswer", shim_dir("hang", "#!/bin/bash\nexec sleep 30\n"))
+expect("no answer: a registry that never answers is bounded, tried 3 times, and reported by name as no answer (not missing)",
+       rc_h != 0 and "checked 1 image reference(s)" in out_h and "registry.invalid/plain:1.0.0" in out_h
+       and "try 1 of 3" in out_h and "try 3 of 3" in out_h and "no answer from the registry" in out_h
+       and "NOT a finding that the image is missing" in out_h and t_h < 25,
+       f"rc={rc_h} after {t_h:.1f}s\n{out_h}")
+expect("no answer: ... and it never says the image is missing, and it is counted with the unverified, not with the missing",
+       "MISSING" not in out_h and "does not exist" not in out_h and "0 missing" in out_h and "1 unknown" in out_h,
+       f"rc={rc_h}\n{out_h}")
+
+late_state = os.path.join(tmp, "late-state")
+late = shim_dir("late", '#!/bin/bash\nif [ ! -e "%s" ]; then : > "%s"; exec sleep 30; fi\nexit 0\n' % (late_state, late_state))
+rc_l, out_l, t_l = gate_shim("caps-none", "-late", late)
+expect("no answer: a registry that answers on the second try passes, and the first silence was announced",
+       rc_l == 0 and "try 1 of 3" in out_l and "try 2 of 3" not in out_l and "OK: every chart-referenced image exists" in out_l
+       and "NO ANSWER    registry.invalid" not in out_l, f"rc={rc_l} after {t_l:.1f}s\n{out_l}")
+
+nf = shim_dir("notfound", '#!/bin/bash\necho "manifest unknown" >&2\nexit 1\n', '#!/bin/bash\nprintf 404\n')
+rc_n, out_n, t_n = gate_shim("caps-none", "-notfound", nf)
+expect("no answer: an image the registry says is absent is still red as MISSING, and is not called a silence",
+       rc_n != 0 and "MISSING registry.invalid/plain:1.0.0" in out_n and "does not exist" in out_n
+       and "NO ANSWER" not in out_n and "no answer from the registry" not in out_n and "1 missing" in out_n,
+       f"rc={rc_n}\n{out_n}")
+
+
+# --- one silent reference tells the next one on the same host --------------------------------------
+# Without it a chart with 60 images on a registry that is down takes 60 x ~110 s. The first silent reference on a host spends
+# its three tries; later references on that host are asked once, with no pause; a reference on ANOTHER host still gets three.
+rc_t, out_t, t_t = gate_shim("two-hosts", "-hosts", shim_dir("hang2", "#!/bin/bash\nexec sleep 30\n"))
+expect("no answer: on a silent host only the first reference spends three tries; the next on that host is asked once; another host still gets three",
+       rc_t != 0 and "checked 3 image reference(s)" in out_t
+       and out_t.count("try 3 of 3") == 2 and out_t.count("try 1 of 1") == 1
+       and "other.invalid/c:1.0.0   the registry did not answer within 1s (try 3 of 3)" in out_t
+       and "registry.invalid/b:1.0.0   the registry did not answer within 1s (try 1 of 1)" in out_t
+       and "an earlier image on this host got no answer in 3 tries" in out_t
+       and "3 unknown" in out_t and "MISSING" not in out_t and t_t < 40,
+       f"rc={rc_t} after {t_t:.1f}s\n{out_t}")
+
+real_helm = shutil.which("helm")
+helm_shim = shim_dir("hanghelm", '#!/bin/bash\nexit 0\n')
+open(os.path.join(helm_shim, "helm"), "w").write('#!/bin/bash\nif [ "$1" = dependency ]; then exec sleep 30; fi\nexec %s "$@"\n' % real_helm)
+os.chmod(os.path.join(helm_shim, "helm"), 0o755)
+rc_d, out_d, t_d = gate_shim("dep-hang", "-dep", helm_shim, CHART_IMAGES_DEPENDENCY_TIMEOUT_S="1")
+expect("no answer: helm dependency build/update is bounded too, and the warning names the limit",
+       "dep-hang: helm dependency build/update got no answer within 1s" in out_d and t_d < 60,
+       f"rc={rc_d} after {t_d:.1f}s\n{out_d}")
 
 
 # --- krateo.io/creates: the census this gate hands to release-oci (PUBLISHING.md rule 20) ----------
