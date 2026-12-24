@@ -1,7 +1,7 @@
 # NOT reusable: this repo's own check of preflight-refs.yaml's inline checker, run as written over planted repositories
 # with the registry call stubbed (.github/scripts/preflight_refs_test.py). No network and no registry login: it covers a
 # missing bare Docker Hub image, a repository's own charts/ folder, vendored dependencies, the pending-release (PEND)
-# case, prose that is not an image, and the warning-only registry rule.
+# case and prose that is not an image.
 name: test-preflight-refs
 
 on:

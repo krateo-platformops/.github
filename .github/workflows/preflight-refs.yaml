@@ -35,13 +35,6 @@ on:
         description: "Directory to scan for chart and image references."
         type: string
         default: "."
-      allowed-image-owners:
-        description: >-
-          Space- or comma-separated registry prefixes (for example `ghcr.io/some-org`) whose images
-          the registry-rule WARNING treats as ours, in addition to ghcr.io/krateo-platformops and
-          ghcr.io/krateo-blueprints. The warning never changes the exit code.
-        type: string
-        default: ""
       min-charts:
         description: "Fail, before any registry is asked, if fewer DISTINCT chart references are found. 0 asks for no minimum."
         type: number
@@ -79,7 +72,6 @@ jobs:
       - name: Resolve every chart and image reference
         env:
           PREFLIGHT_ROOT: ${{ inputs.root }}
-          PREFLIGHT_ALLOWED_OWNERS: ${{ inputs.allowed-image-owners }}
           PREFLIGHT_MIN_CHARTS: ${{ inputs.min-charts }}
           PREFLIGHT_MIN_IMAGES: ${{ inputs.min-images }}
         run: |
@@ -104,7 +96,6 @@ jobs:
 
           Exit 1 if any reference is unresolvable. Exit 2 if none is, but some could not be checked because the registry
           did not answer (HTTP 429, 5xx, no response) after the retries: that says nothing about the reference.
-          A third-party runtime image in a chart (outside our registries) only prints a ::warning:: and never changes the exit code.
           """
           import base64, email.utils, json, os, re, sys, time, urllib.error, urllib.parse, urllib.request
 
@@ -494,19 +485,15 @@ jobs:
 
 
           def scan(root, unchecked=None):
-              """Returns (charts, images, runtime): `runtime` is the subset of `images` that sits inside a chart
-              (a directory tree rooted at a Chart.yaml) and outside its ci/ and test directories. An image is
+              """Returns (charts, images). An image is
               (host, path, ref, file, line); `ref` is a tag, or `sha256:...` when a digest is what gets looked up.
               `unchecked`, when given, collects (file, line, reason) for each image mapping that cannot be looked up."""
-              charts, images, runtime = set(), set(), set()
+              charts, images = set(), set()
               unchecked = unchecked if unchecked is not None else []
-              chart_roots = []
               for dirpath, dirnames, filenames in os.walk(root):
                   # `charts/` is skipped only INSIDE a chart, where it holds vendored dependencies. A
                   # repository's own `charts/` (no Chart.yaml beside it) is its source and must be read.
                   in_chart = "Chart.yaml" in filenames
-                  if in_chart:
-                      chart_roots.append(dirpath)
                   skip = {".git", "node_modules"} | ({"charts"} if in_chart else set())
                   dirnames[:] = [d for d in dirnames if d not in skip]
                   for fn in filenames:
@@ -527,12 +514,8 @@ jobs:
                       # `my-repo.io/apparmor-loader:1.0.0`). Blanked, not cut, so line numbers stay right.
                       lines = HELM_COMMENT.sub(lambda c: "\n" * c.group(0).count("\n"), text).split("\n")
                       rel = os.path.relpath(p, root)
-                      inside_chart = any(dirpath == r or dirpath.startswith(r + os.sep) for r in chart_roots) \
-                          and "/ci/" not in "/" + rel_dir
                       def add(host, path, ref, ln):
                           images.add((host, path, ref, rel, ln))
-                          if inside_chart:
-                              runtime.add((host, path, ref, rel, ln))
 
                       if fn != "Chart.yaml":               # its `repository:` lines are chart dependencies
                           for ln, host, path, ref, why in image_mappings(lines):
@@ -598,7 +581,7 @@ jobs:
                               if is_placeholder_ref(host, path):
                                   continue
                               add(host, path, ref, i + 1)
-              return charts, images, runtime
+              return charts, images
 
 
           def own_charts(root):
@@ -626,24 +609,10 @@ jobs:
               return out
 
 
-          OURS = ("ghcr.io/krateo-platformops/", "ghcr.io/krateo-blueprints/")
-
-
-          def third_party(runtime, extra_owners):
-              """Runtime images in charts that are not ours. `extra_owners` is the caller's input."""
-              ours = OURS + tuple(o.strip("/") + "/" for o in re.split(r"[\s,]+", extra_owners or "") if o.strip("/"))
-              out = {}
-              for host, path, tag, rel, ln in sorted(runtime):
-                  full = "%s/%s" % (host, path)
-                  if not any(full.startswith(o) for o in ours):
-                      out.setdefault(show(host, path, tag), []).append("%s:%d" % (rel, ln))
-              return out
-
-
           def main():
               root = sys.argv[1] if len(sys.argv) > 1 else "."
               unchecked = []
-              charts, images, runtime = scan(root, unchecked)
+              charts, images = scan(root, unchecked)
               own = own_charts(root)
               codes = {}
 
@@ -703,15 +672,6 @@ jobs:
                       silent.append(("image", show(host, path, tag), rel, ln, code))
                   elif not ok:
                       bad.append(("image", show(host, path, tag), rel, ln, code))
-
-              # Registry rule, WARNING ONLY: it never changes the exit code. Charts should pull our
-              # copy under ghcr.io/krateo-platformops/mirror/, not a publisher's registry.
-              tp = third_party(runtime, os.environ.get("PREFLIGHT_ALLOWED_OWNERS", ""))
-              if tp:
-                  print()
-                  print("::warning::%d third-party runtime image(s) in charts are not from our registries" % len(tp))
-                  for ref, where in sorted(tp.items()):
-                      print("  third-party  %s   (%s)" % (ref, ", ".join(where)))
 
               print()
               if bad:

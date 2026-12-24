@@ -16,8 +16,8 @@ pass: every "must fail" arm has a control that must pass over the same layout.
   PEND                    a 404 for this repository's own chart name AND version -> passes, printed PEND;
                           the same 404 with another version, another name, or a 500 -> fails
   prose                   `foo/bar:baz` outside an `image:` key (description, comment) -> ignored
-  registry rule           a third-party image in a chart -> one ::warning:: line with the count, exit 0; ours and mirror
-                          copies, images outside a chart, and the caller's extra owner -> no warning
+  third-party images      third-party runtime images in a chart (bare, host-qualified, repository:/tag: pair) -> exit 0,
+                          looked up like any other, no "third-party" text and no ::warning::
   control                 an existing image -> passes, nothing printed as FAIL, no warning
   split keys              `registry` + `repository` + `tag`/`version`/`digest` in one mapping, in any order, with comments,
                           template lines and other keys between them; a digest is looked up instead of the tag; list items and
@@ -36,7 +36,7 @@ import contextlib, email.utils, io, os, re, shutil, sys, tempfile, textwrap, tim
 
 ROOT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else ".")
 WF = os.environ.get("PREFLIGHT_WORKFLOW") or os.path.join(ROOT, ".github", "workflows", "preflight-refs.yaml")
-EXPECTED_ARMS = 133
+EXPECTED_ARMS = 127
 bad, ran = [], 0
 
 text = open(WF, encoding="utf-8").read()
@@ -57,7 +57,7 @@ def arm(name, ok, detail=""):
             print("      " + detail.replace("\n", "\n      "))
 
 
-def run(files, status=None, owners=None, env=None):
+def run(files, status=None, env=None):
     """Plant {path: text}, run the checker over it. Returns (exit code, stdout, [refs asked of the registry])."""
     d = tempfile.mkdtemp(prefix="preflight-")
     try:
@@ -77,14 +77,10 @@ def run(files, status=None, owners=None, env=None):
         ns = {"__name__": "preflight_under_test"}
         exec(compile(SRC, WF, "exec"), ns)
         ns["registry_get"] = stub
-        old_argv, old_env = sys.argv, os.environ.get("PREFLIGHT_ALLOWED_OWNERS")
+        old_argv = sys.argv
         sys.argv = ["preflight", d]
         saved = {k: os.environ.pop(k, None) for k in ("PREFLIGHT_MIN_CHARTS", "PREFLIGHT_MIN_IMAGES")}
         os.environ.update(env or {})
-        if owners is None:
-            os.environ.pop("PREFLIGHT_ALLOWED_OWNERS", None)
-        else:
-            os.environ["PREFLIGHT_ALLOWED_OWNERS"] = owners
         buf = io.StringIO()
         try:
             with contextlib.redirect_stdout(buf):
@@ -95,10 +91,6 @@ def run(files, status=None, owners=None, env=None):
                 os.environ.pop(k, None)
                 if v is not None:
                     os.environ[k] = v
-            if old_env is None:
-                os.environ.pop("PREFLIGHT_ALLOWED_OWNERS", None)
-            else:
-                os.environ["PREFLIGHT_ALLOWED_OWNERS"] = old_env
         return code, buf.getvalue(), asked
     finally:
         shutil.rmtree(d)
@@ -176,34 +168,17 @@ arm("prose foo/bar:baz outside an image: key is ignored", code == 0 and asked ==
 code, out, asked = run({"chart/Chart.yaml": CHART, "chart/templates/n.yaml": DEPLOY % "foo/bar:baz"}, {"": 404})
 arm("control: the same text under a real image: key is read", code == 1 and "docker.io/foo/bar:baz" in asked, out)
 
-# 6. the registry rule ---------------------------------------------------------------------------------------------
-reg = {"chart/Chart.yaml": CHART, "chart/templates/a.yaml": DEPLOY % "bitnami/kubectl:1.31",
-       "chart/templates/b.yaml": DEPLOY % "ghcr.io/krateo-platformops/mirror/alpine/k8s:1.0.0",
-       "chart/templates/c.yaml": DEPLOY % "ghcr.io/krateo-blueprints/own:1.0.0",
-       "chart/templates/d.yaml": DEPLOY % "quay.io/curl/curl:8.0.0",
-       "chart/ci/e.yaml": DEPLOY % "docker.io/ci/only:1",
-       "notchart/f.yaml": DEPLOY % "docker.io/outside/chart:1"}
-code, out, asked = run(reg)
-w = [l for l in out.splitlines() if l.startswith("::warning::")]
-arm("registry rule: exit 0 with the warning", code == 0 and len(w) == 1, out)
-arm("registry rule: the line carries the count (2 third-party images)", len(w) == 1 and "2 third-party" in w[0], str(w))
-arm("registry rule: a plain list names them", "docker.io/bitnami/kubectl:1.31" in out and "quay.io/curl/curl:8.0.0" in out, out)
-listed = out.split("::warning::")[-1] if w else ""
-arm("registry rule: ours, mirror copies, ci/ and non-chart images are not listed",
-    not any(s in listed for s in ("krateo-platformops", "krateo-blueprints", "ci/only", "outside/chart")), listed)
-code, out, asked = run(reg, owners="quay.io/curl, docker.io/bitnami")
-arm("registry rule: the caller's allowed owners are not warned about (and the count follows)",
-    code == 0 and "::warning::" not in out, out)
-code, out, asked = run(reg, {"bitnami/kubectl": 404})
-arm("registry rule: a failing reference still fails (the warning never hides it)", code == 1 and "::warning::" in out, out)
+# 6. a third-party image is not a finding ---------------------------------------------------------------------------
+tp = {"chart/Chart.yaml": CHART, "chart/templates/a.yaml": DEPLOY % "bitnami/kubectl:1.31",
+      "chart/templates/b.yaml": DEPLOY % "quay.io/curl/curl:8.0.0",
+      "chart/values.yaml": "image:\n  repository: envoyproxy/envoy\n  tag: v1.30.0\n"}
+code, out, asked = run(tp)
+arm("a chart with third-party runtime images passes and prints no third-party text or warning",
+    code == 0 and "third-party" not in out and "::warning::" not in out and "all references resolve" in out
+    and "docker.io/bitnami/kubectl:1.31" in asked and "quay.io/curl/curl:8.0.0" in asked, out)
 code, out, asked = run({"chart/Chart.yaml": CHART, "chart/templates/a.yaml": DEPLOY % "ghcr.io/krateo-platformops/x:1.0.0"})
 arm("control: an existing image of ours passes with no warning",
     code == 0 and "::warning::" not in out and "all references resolve" in out, out)
-
-# 7. a split repository:/tag: pair is a runtime image too ---------------------------------------------------------
-code, out, asked = run({"chart/Chart.yaml": CHART,
-                        "chart/values.yaml": "image:\n  repository: envoyproxy/envoy\n  tag: v1.30.0\n"})
-arm("a repository:/tag: pair is warned about as third-party", code == 0 and "1 third-party" in out, out)
 
 # 8. the other behaviours the shared copy has, kept ----------------------------------------------------------------
 code, out, asked = run({"chart/Chart.yaml": CHART, "chart/templates/a.yaml":
