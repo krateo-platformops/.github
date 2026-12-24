@@ -573,8 +573,7 @@ _ro = yaml.safe_load(open(os.path.join(ROOT, ".github", "workflows", "release-oc
 
 def rehearsal_only_in_a_dry_run(doc):
     calls = [j for j in doc["jobs"].values() if "/chart-images.yaml@" in str(j.get("uses"))]
-    return bool(calls) and all(j.get("with", {}).get("rehearsal", False) in
-                               (False, "${{ needs.mode.outputs.dry_run == 'true' }}") for j in calls)
+    return bool(calls) and all(j.get("with", {}).get("rehearsal") == "${{ needs.mode.outputs.dry_run == 'true' }}" for j in calls)
 
 
 _ro_bad = copy.deepcopy(_ro)
