@@ -1,0 +1,9 @@
+apiVersion: v2
+name: dep-hang
+version: CHART_VERSION
+appVersion: APP_VERSION
+# A declared dependency, so the gate runs `helm dependency build` and `update` (see chart_images_test.py, "no answer").
+dependencies:
+  - name: nothing
+    version: 1.0.0
+    repository: https://registry.invalid/charts

@@ -47,7 +47,7 @@ ARMS_RUN = 0
 # The number of arms this suite runs. A suite that silently stops running an arm looks exactly like a suite that
 # passed, so the count is declared here and compared with the number actually executed (arms_guard, at the end).
 # Adding or removing an arm means changing this number in the same commit, on purpose. Idea: oasgen-provider.
-EXPECTED_ARMS = 56
+EXPECTED_ARMS = 58
 
 
 def arms_guard(ran):
@@ -599,6 +599,29 @@ expect("no answer: an image the registry says is absent is still red as MISSING,
        rc_n != 0 and "MISSING registry.invalid/plain:1.0.0" in out_n and "does not exist" in out_n
        and "NO ANSWER" not in out_n and "no answer from the registry" not in out_n and "1 missing" in out_n,
        f"rc={rc_n}\n{out_n}")
+
+
+# --- one silent reference tells the next one on the same host --------------------------------------
+# Without it a chart with 60 images on a registry that is down takes 60 x ~110 s. The first silent reference on a host spends
+# its three tries; later references on that host are asked once, with no pause; a reference on ANOTHER host still gets three.
+rc_t, out_t, t_t = gate_shim("two-hosts", "-hosts", shim_dir("hang2", "#!/bin/bash\nexec sleep 30\n"))
+expect("no answer: on a silent host only the first reference spends three tries; the next on that host is asked once; another host still gets three",
+       rc_t != 0 and "checked 3 image reference(s)" in out_t
+       and out_t.count("try 3 of 3") == 2 and out_t.count("try 1 of 1") == 1
+       and "other.invalid/c:1.0.0   the registry did not answer within 1s (try 3 of 3)" in out_t
+       and "registry.invalid/b:1.0.0   the registry did not answer within 1s (try 1 of 1)" in out_t
+       and "an earlier image on this host got no answer in 3 tries" in out_t
+       and "3 unknown" in out_t and "MISSING" not in out_t and t_t < 40,
+       f"rc={rc_t} after {t_t:.1f}s\n{out_t}")
+
+real_helm = shutil.which("helm")
+helm_shim = shim_dir("hanghelm", '#!/bin/bash\nexit 0\n')
+open(os.path.join(helm_shim, "helm"), "w").write('#!/bin/bash\nif [ "$1" = dependency ]; then exec sleep 30; fi\nexec %s "$@"\n' % real_helm)
+os.chmod(os.path.join(helm_shim, "helm"), 0o755)
+rc_d, out_d, t_d = gate_shim("dep-hang", "-dep", helm_shim, CHART_IMAGES_DEPENDENCY_TIMEOUT_S="1")
+expect("no answer: helm dependency build/update is bounded too, and the warning names the limit",
+       "dep-hang: helm dependency build/update got no answer within 1s" in out_d and t_d < 60,
+       f"rc={rc_d} after {t_d:.1f}s\n{out_d}")
 
 
 # --- krateo.io/creates: the census this gate hands to release-oci (PUBLISHING.md rule 20) ----------

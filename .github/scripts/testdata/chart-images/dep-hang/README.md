@@ -1,0 +1,1 @@
+A chart that declares a dependency, so the gate runs helm dependency build/update: chart_images_test.py's "no answer" arm puts a helm shim on PATH that never answers those calls and checks the warning names the limit.

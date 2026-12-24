@@ -250,6 +250,16 @@ jobs:
           REG_TIMEOUT_S="${CHART_IMAGES_REGISTRY_TIMEOUT_S:-30}"
           NOANSWER_TRIES="${CHART_IMAGES_NOANSWER_TRIES:-3}"
           NOANSWER_PAUSE_S="${CHART_IMAGES_NOANSWER_PAUSE_S:-5}"
+          # `helm dependency build/update` asks a registry too (the chart's dependencies), so it is bounded as well, longer because it
+          # downloads archives: the warning names the limit.
+          DEP_TIMEOUT_S="${CHART_IMAGES_DEPENDENCY_TIMEOUT_S:-120}"
+          # ONE silent reference per registry host is enough to know the host is silent: the next references on the same host get a
+          # single try with no pause (declare -A needs bash 4; ubuntu runners have 5). Without it a chart with 60 images on a registry
+          # that is down would take 60 x ~110 s. A host that has not been silent still gets its three tries.
+          declare -A silent_host=()
+          # DURING THE WAIT FOR AN IMAGE BUILD this changes one thing, on purpose: about 110 seconds of silence in a row (three tries
+          # of 30 s, pauses of 5 s and 15 s) now ends the wait and fails the release as "no answer from the registry". A registry
+          # that answers "not there yet" keeps the full wait; one that says nothing is not one a build can be waited for.
           EARLY_ATTEMPTS=3    # a reference still failing after this many attempts is classified once, early
           DEADLINE_S=7200     # once the step has run this long, one attempt and no wait per reference
           exhausted=0         # becomes 1 the first time a reference uses its whole FULL_ATTEMPTS budget
@@ -273,11 +283,21 @@ jobs:
           # registry_bound CMD...: the command with a time limit (REG_TIMEOUT_S). Exit 124 (TERM) or 137 (KILL after 5 s more) means
           # NO ANSWER. A runner without coreutils `timeout` runs it unbounded, with a warning, rather than turn every chart red.
           if command -v timeout >/dev/null 2>&1; then
-            registry_bound() { timeout -k 5 "$REG_TIMEOUT_S" "$@"; }
+            bound_s() { local secs="$1"; shift; timeout -k 5 "$secs" "$@"; }
           else
             echo "::warning::timeout is not on PATH, so registry questions run UNBOUNDED on this runner. A registry that does not answer will hold this step."
-            registry_bound() { "$@"; }
+            bound_s() { shift; "$@"; }
           fi
+          registry_bound() { bound_s "$REG_TIMEOUT_S" "$@"; }
+          # ref_host REF: the registry host of an image reference, as classify_ref reads it (a first component with a dot, a colon
+          # or `localhost` is a host; anything else is Docker Hub).
+          ref_host() {
+            local r="${1%%@*}" first
+            case "$r" in
+              */*) first="${r%%/*}"; case "$first" in *.*|*:*|localhost) echo "$first"; return 0 ;; esac ;;
+            esac
+            echo docker.io
+          }
           wait_tick() {   # wait_tick <img> <probe_n> <attempts> <nap> [absent|throttled]
             if [ "$2" = 1 ] && [ "$3" -gt 1 ]; then
               # `${5:-absent}`, not `$5`: under `set -u` an unset 5th argument would kill the step, and the
@@ -804,8 +824,14 @@ jobs:
               fi
               # END vendored check
             elif grep -q '^dependencies:' "$work/$name/Chart.yaml"; then
-              helm dependency build "$work/$name" >/dev/null 2>&1 || helm dependency update "$work/$name" >/dev/null 2>&1 \
-                || echo "::warning::${name}: helm dependency build/update failed"
+              drc=0
+              bound_s "$DEP_TIMEOUT_S" helm dependency build "$work/$name" >/dev/null 2>&1 \
+                || bound_s "$DEP_TIMEOUT_S" helm dependency update "$work/$name" >/dev/null 2>&1 || drc=$?
+              if [ "$drc" = 124 ] || [ "$drc" = 137 ]; then
+                echo "::warning::${name}: helm dependency build/update got no answer within ${DEP_TIMEOUT_S}s (the limit of each of the two calls)"
+              elif [ "$drc" != 0 ]; then
+                echo "::warning::${name}: helm dependency build/update failed"
+              fi
             fi
             # Render at the chart's OWN declared floor, not at whatever Kubernetes version the runner's
             # helm happens to be compiled for.
@@ -1246,6 +1272,8 @@ jobs:
               # are waiting out. The HEAD is free, so the loop degrades into it: HEAD 200 ends the wait at the attempt
               # where the image appears. Without a throttle the probe stays `docker manifest inspect`, as before.
               found=0; probe_n=0; res=""; early_stop=0; ierr=""; ireason=""; thr=0; noans=0; noanswer=0
+              host="$(ref_host "$img")"; tries_here="$NOANSWER_TRIES"; pause_here="$NOANSWER_PAUSE_S"
+              if [ -n "${silent_host[$host]:-}" ]; then tries_here=1; pause_here=0; fi
               for _ in $(seq 1 "$attempts"); do
                 probe_n=$((probe_n+1))
                 if [ "$thr" = 1 ]; then
@@ -1264,13 +1292,17 @@ jobs:
                   # No answer within REG_TIMEOUT_S. Not "absent", and not worth the build-in-flight wait: ask again
                   # a few times with growing pauses, then say so by name.
                   noans=$((noans+1))
-                  echo "  NO ANSWER $img   the registry did not answer within ${REG_TIMEOUT_S}s (try ${noans} of ${NOANSWER_TRIES})"
-                  if [ "$noans" -ge "$NOANSWER_TRIES" ]; then
-                    noanswer=1; early_stop=1
-                    res="NOANSWER no answer from the registry in ${NOANSWER_TRIES} tries of ${REG_TIMEOUT_S}s each"
+                  echo "  NO ANSWER $img   the registry did not answer within ${REG_TIMEOUT_S}s (try ${noans} of ${tries_here})"
+                  if [ "$noans" -ge "$tries_here" ]; then
+                    noanswer=1; early_stop=1; silent_host[$host]=1
+                    if [ "$tries_here" = 1 ] && [ "$NOANSWER_TRIES" -gt 1 ]; then
+                      res="NOANSWER no answer from the registry (${host}); an earlier image on this host got no answer in ${NOANSWER_TRIES} tries, so this one was asked once"
+                    else
+                      res="NOANSWER no answer from the registry in ${tries_here} tries of ${REG_TIMEOUT_S}s each"
+                    fi
                     break
                   fi
-                  nap_n=$(( NOANSWER_PAUSE_S * (noans == 1 ? 1 : 3) ))
+                  nap_n=$(( pause_here * (noans == 1 ? 1 : 3) ))
                   if [ "$nap_n" -gt 0 ]; then sleep "$nap_n"; fi
                   continue
                 fi

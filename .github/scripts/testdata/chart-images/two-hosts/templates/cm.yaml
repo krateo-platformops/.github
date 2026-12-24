@@ -1,0 +1,21 @@
+# Three images on two registry hosts (see chart_images_test.py, "no answer"): two on one host, one on another.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: a
+data:
+  image: registry.invalid/a:1.0.0
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: b
+data:
+  image: registry.invalid/b:1.0.0
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: c
+data:
+  image: other.invalid/c:1.0.0

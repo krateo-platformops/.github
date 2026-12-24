@@ -1,0 +1,1 @@
+A chart with three images on two registry hosts (two on registry.invalid, one on other.invalid): chart_images_test.py's "no answer" arms use it with a docker shim that never answers, to check that the first silent reference spends the three tries and the next one on the same host is asked once.
