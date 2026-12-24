@@ -1930,10 +1930,10 @@ images:
     note: From 2017. Named as images.tags.image_repo_sync in 21 OpenStack charts. The chart owners should replace it (the same charts also name quay.io/airshipit/docker:27.5.0).
 
   - source: public.ecr.aws/nginx/nginx
-    tag: latest
-    digest: sha256:00a240d1cd01db068cccb6076e7d417ffdf91bb1b0bbe914474777a37c614344
-    digest_from: registry
-    digest_read: '2026-12-23'
+    tag: 1.30.9
+    digest: sha256:ea96e42f0971b6103caa4f3fa60a00593eb11992fcde4537cc7cc6c090ea00f0
+    digest_from: chart-pin
+    digest_read: '2026-12-24'
     licence: null
     contents: null
     used_by:
@@ -1942,7 +1942,7 @@ images:
     - host
     - tenant
     runs: default
-    note: A floating tag (values image in blueprints/_stacks/ecs). The chart names no fixed version.
+    note: The chart (version 0.5.2, values image in blueprints/_stacks/ecs) names the tag and the digest together.
 
   - source: ghcr.io/loft-sh/vcluster-pro
     tag: 0.37.9
