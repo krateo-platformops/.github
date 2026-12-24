@@ -812,7 +812,7 @@ jobs:
   # Nested rather than inlined so the check has ONE definition shared with the PR-time caller.
   verify-images:
     needs: [mode]
-    uses: krateo-platformops/.github/.github/workflows/chart-images.yaml@ca2d649d41414aa04bfc6c33c3c0859dcd914321 # main 2026-12-24
+    uses: krateo-platformops/.github/.github/workflows/chart-images.yaml@98c50e00775e934aaf5b69f0871c52883708afe4 # main 2026-12-24
     permissions:
       contents: read
       packages: read
