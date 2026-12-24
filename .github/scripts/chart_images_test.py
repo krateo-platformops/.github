@@ -47,7 +47,7 @@ ARMS_RUN = 0
 # The number of arms this suite runs. A suite that silently stops running an arm looks exactly like a suite that
 # passed, so the count is declared here and compared with the number actually executed (arms_guard, at the end).
 # Adding or removing an arm means changing this number in the same commit, on purpose. Idea: oasgen-provider.
-EXPECTED_ARMS = 58
+EXPECTED_ARMS = 63
 
 
 def arms_guard(ran):
@@ -570,7 +570,8 @@ def gate_shim(name, slot, shimdir, **extra):
                CHART_ROOT=root, GH_TOKEN="unused", GITHUB_REPOSITORY="example/example", GITHUB_REF="refs/heads/test",
                PATH=shimdir + os.pathsep + os.environ["PATH"],
                CHART_IMAGES_FULL_ATTEMPTS="4", CHART_IMAGES_FULL_NAP_S="0", CHART_IMAGES_SHORT_NAP_S="0",
-               CHART_IMAGES_REGISTRY_TIMEOUT_S="1", CHART_IMAGES_NOANSWER_PAUSE_S="0", **extra)
+               CHART_IMAGES_REGISTRY_TIMEOUT_S="1", CHART_IMAGES_NOANSWER_PAUSE_S="0")
+    env.update(extra)  # after the defaults, so an arm can also change one of them (the rehearsed version)
     t0 = time.time()
     p = subprocess.run(["bash", script], env=env, capture_output=True, text=True)
     return p.returncode, p.stdout + p.stderr, time.time() - t0
@@ -599,6 +600,30 @@ expect("no answer: an image the registry says is absent is still red as MISSING,
        rc_n != 0 and "MISSING registry.invalid/plain:1.0.0" in out_n and "does not exist" in out_n
        and "NO ANSWER" not in out_n and "no answer from the registry" not in out_n and "1 missing" in out_n,
        f"rc={rc_n}\n{out_n}")
+
+
+# --- a REHEARSAL (dry run) does not wait an hour for an image nobody is building -------------------------
+# The fixture's image is tagged 1.0.0. Rehearsing 1.0.0, its absence is expected: named, counted apart, green, and never
+# called verified. Rehearsing 1.2.3 the same absence is a wrong tag and fails at once. Without `rehearsal`, nothing changes.
+rh = {"REHEARSAL": "true", "CHART_IMAGES_FULL_ATTEMPTS": "50"}
+rc_r, out_r, _ = gate_shim("caps-none", "-rehearse", nf, CHART_VERSION_IN="1.0.0", **rh)
+expect("rehearsal: an absent image of the rehearsed version is green, named NOT CHECKED, and never called verified",
+       rc_r == 0 and "NOT CHECKED  registry.invalid/plain:1.0.0" in out_r and "1 image(s) NOT CHECKED" in out_r
+       and "OK: every other chart-referenced image exists" in out_r and "OK: every chart-referenced" not in out_r
+       and "0 missing" in out_r, f"rc={rc_r}\n{out_r}")
+expect("rehearsal: ... after the short budget (3 looks), not the full one (50 here)",
+       "Waiting up to 3 attempt(s)" in out_r and "of 50" not in out_r, f"rc={rc_r}\n{out_r}")
+rc_o, out_o, _ = gate_shim("caps-none", "-rehearse-other", nf, **rh)
+expect("rehearsal: an absent image with ANOTHER tag is still red as MISSING",
+       rc_o != 0 and "MISSING registry.invalid/plain:1.0.0" in out_o and "not the rehearsed version 1.2.3" in out_o
+       and "NOT CHECKED" not in out_o and "1 missing" in out_o, f"rc={rc_o}\n{out_o}")
+rc_v, out_v, _ = gate_shim("caps-none", "-no-rehearsal", nf, CHART_VERSION_IN="1.0.0")
+expect("rehearsal off: the same absent image of the released version is red as MISSING, after the full budget",
+       rc_v != 0 and "MISSING registry.invalid/plain:1.0.0" in out_v and "Waiting up to 4 attempt(s)" in out_v
+       and "NOT CHECKED" not in out_v, f"rc={rc_v}\n{out_v}")
+rc_s, out_s, _ = gate_shim("caps-none", "-rehearse-silent", shim_dir("hang3", "#!/bin/bash\nexec sleep 30\n"), CHART_VERSION_IN="1.0.0", **rh)
+expect("rehearsal: a registry that does not answer is still red; silence is not 'not there yet'",
+       rc_s != 0 and "no answer from the registry" in out_s and "NOT CHECKED" not in out_s, f"rc={rc_s}\n{out_s}")
 
 
 # --- one silent reference tells the next one on the same host --------------------------------------
