@@ -151,6 +151,10 @@ jobs:
     # Setup (checkout, helm, rendering) adds a few minutes. So the measured set finishes in roughly 15 to 95 minutes
     # and stays under the 150-minute ceiling even at p=10s; the 120-minute deadline plus 30 minutes of headroom (150) is what
     # keeps an UNmeasured, much larger set reporting rather than being killed.
+    #   a registry that never answers              each question is bounded at 30s (+5s to kill); 3 tries with pauses of 5s and 15s:
+    #                                              ~2 minutes per reference, then "no answer from the registry" (not missing)
+    # The job ceiling stays 150 minutes on purpose: the ~60-minute wait for an image build still in flight is the design
+    # (a release whose images are pushed by a sibling workflow), and a 10-minute ceiling would cut it.
     timeout-minutes: 150
     outputs:
       missing_count: ${{ steps.verify.outputs.missing_count }}
@@ -174,6 +178,8 @@ jobs:
       # Public GHCR images need no auth; a private one does. Logging in keeps the check honest for both,
       # and avoids a missing-image false positive that is really a permissions error.
       - name: Log in to GHCR
+        # A registry that does not answer must not hold the release: the login talks to ghcr.io and had no limit.
+        timeout-minutes: 3
         uses: docker/login-action@v4
         with:
           registry: ghcr.io
@@ -235,6 +241,15 @@ jobs:
           SHORT_ATTEMPTS="${CHART_IMAGES_SHORT_ATTEMPTS:-3}"      # every reference after one has exhausted the full budget
           SHORT_NAP_S="${CHART_IMAGES_SHORT_NAP_S:-10}"
           HEARTBEAT_EVERY="${CHART_IMAGES_HEARTBEAT_EVERY:-10}"   # while waiting, say so every Nth attempt
+          # A registry question that gets NO ANSWER at all is a different thing from one that answers "no". `docker manifest
+          # inspect` has no time limit of its own, so a registry that accepts the connection and then says nothing held the step
+          # for the rest of the job (3.1.196 and 3.1.198: twelve minutes without a line, until a person cancelled). Every
+          # `docker manifest inspect` is now bounded; the other registry calls are curl with --max-time 20. A reference whose
+          # question gets no answer NOANSWER_TRIES times in a row (pauses grow: 5 s, then 15 s) is reported, by name, as "no
+          # answer from the registry": counted with the images that could not be verified, NEVER as missing.
+          REG_TIMEOUT_S="${CHART_IMAGES_REGISTRY_TIMEOUT_S:-30}"
+          NOANSWER_TRIES="${CHART_IMAGES_NOANSWER_TRIES:-3}"
+          NOANSWER_PAUSE_S="${CHART_IMAGES_NOANSWER_PAUSE_S:-5}"
           EARLY_ATTEMPTS=3    # a reference still failing after this many attempts is classified once, early
           DEADLINE_S=7200     # once the step has run this long, one attempt and no wait per reference
           exhausted=0         # becomes 1 the first time a reference uses its whole FULL_ATTEMPTS budget
@@ -255,6 +270,14 @@ jobs:
           # as missing and cost a session diagnostic time -- which is the very failure the WAITING line was
           # added to remove, returning in a new shape. A line that names the wrong cause is worse than
           # silence, because silence does not have to be disproved.
+          # registry_bound CMD...: the command with a time limit (REG_TIMEOUT_S). Exit 124 (TERM) or 137 (KILL after 5 s more) means
+          # NO ANSWER. A runner without coreutils `timeout` runs it unbounded, with a warning, rather than turn every chart red.
+          if command -v timeout >/dev/null 2>&1; then
+            registry_bound() { timeout -k 5 "$REG_TIMEOUT_S" "$@"; }
+          else
+            echo "::warning::timeout is not on PATH, so registry questions run UNBOUNDED on this runner. A registry that does not answer will hold this step."
+            registry_bound() { "$@"; }
+          fi
           wait_tick() {   # wait_tick <img> <probe_n> <attempts> <nap> [absent|throttled]
             if [ "$2" = 1 ] && [ "$3" -gt 1 ]; then
               # `${5:-absent}`, not `$5`: under `set -u` an unset 5th argument would kill the step, and the
@@ -1222,7 +1245,7 @@ jobs:
               # registry holds, so it could not see the image appear, and every further call would press the limit we
               # are waiting out. The HEAD is free, so the loop degrades into it: HEAD 200 ends the wait at the attempt
               # where the image appears. Without a throttle the probe stays `docker manifest inspect`, as before.
-              found=0; probe_n=0; res=""; early_stop=0; ierr=""; ireason=""; thr=0
+              found=0; probe_n=0; res=""; early_stop=0; ierr=""; ireason=""; thr=0; noans=0; noanswer=0
               for _ in $(seq 1 "$attempts"); do
                 probe_n=$((probe_n+1))
                 if [ "$thr" = 1 ]; then
@@ -1235,7 +1258,23 @@ jobs:
                   # pass `throttled` here and give it an arm.
                   wait_tick "$img" "$probe_n" "$attempts" "$nap"; continue
                 fi
-                if ierr="$(docker manifest inspect "$img" 2>&1 >/dev/null)"; then found=1; break; fi
+                irc=0; ierr="$(registry_bound docker manifest inspect "$img" 2>&1 >/dev/null)" || irc=$?
+                if [ "$irc" = 0 ]; then found=1; break; fi
+                if [ "$irc" = 124 ] || [ "$irc" = 137 ]; then
+                  # No answer within REG_TIMEOUT_S. Not "absent", and not worth the build-in-flight wait: ask again
+                  # a few times with growing pauses, then say so by name.
+                  noans=$((noans+1))
+                  echo "  NO ANSWER $img   the registry did not answer within ${REG_TIMEOUT_S}s (try ${noans} of ${NOANSWER_TRIES})"
+                  if [ "$noans" -ge "$NOANSWER_TRIES" ]; then
+                    noanswer=1; early_stop=1
+                    res="NOANSWER no answer from the registry in ${NOANSWER_TRIES} tries of ${REG_TIMEOUT_S}s each"
+                    break
+                  fi
+                  nap_n=$(( NOANSWER_PAUSE_S * (noans == 1 ? 1 : 3) ))
+                  if [ "$nap_n" -gt 0 ]; then sleep "$nap_n"; fi
+                  continue
+                fi
+                noans=0
                 if inspect_throttled "$ierr"; then thr=1; res=""; wait_tick "$img" "$probe_n" "$attempts" "$nap" throttled; continue; fi
                 if [ "$probe_n" = "$EARLY_ATTEMPTS" ] && [ "$attempts" -gt "$EARLY_ATTEMPTS" ]; then
                   res="$(classify_ref "$img")"
@@ -1260,8 +1299,12 @@ jobs:
                 if [ "$early_stop" = 0 ] && [ "$attempts" = "$FULL_ATTEMPTS" ]; then exhausted=1; fi
                 # The inspect failed, which means "absent" and "could not look" alike; `res` is the registry's answer.
                 verdict="${res%% *}"; detail="${res#* }"
-                if [ "$early_stop" = 1 ]; then detail="${detail}; stopped waiting after ${probe_n} attempts, since waiting for an image build cannot clear this"; fi
+                if [ "$early_stop" = 1 ] && [ "$noanswer" = 0 ]; then detail="${detail}; stopped waiting after ${probe_n} attempts, since waiting for an image build cannot clear this"; fi
                 case "$verdict" in
+                  NOANSWER)
+                    unknown=$((unknown+1))
+                    echo "  NO ANSWER    $img   <- referenced by ${name} (NOT verified: ${detail})"
+                    echo "::error::chart ${name}: no answer from the registry for image ${img} (${detail}). This is NOT a finding that the image is missing; rerun, or investigate registry access." ;;
                   MISSING)
                     echo "  MISSING $img   <- referenced by ${name}"
                     if [ "$attempts" = "$FULL_ATTEMPTS" ]; then
