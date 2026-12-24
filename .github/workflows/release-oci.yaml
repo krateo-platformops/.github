@@ -812,7 +812,7 @@ jobs:
   # Nested rather than inlined so the check has ONE definition shared with the PR-time caller.
   verify-images:
     needs: [mode]
-    uses: krateo-platformops/.github/.github/workflows/chart-images.yaml@98c50e00775e934aaf5b69f0871c52883708afe4 # main 2026-12-24
+    uses: krateo-platformops/.github/.github/workflows/chart-images.yaml@f1bff186485506458ae8d28801ceacd8e4079a6f # main 2026-12-24
     permissions:
       contents: read
       packages: read
@@ -822,6 +822,8 @@ jobs:
       chart_root: ${{ inputs.chart_root }}
       vendored_dependencies: ${{ inputs.vendored_dependencies }}
       runner: ${{ inputs.runner }}
+      # A dry run does not wait for the released version's own images: nobody is building them yet. A real release does.
+      rehearsal: ${{ needs.mode.outputs.dry_run == 'true' }}
       ref: ${{ needs.mode.outputs.sha }}
 
   # The repository's own preflight, strictly before anything is pushed (see the header).
