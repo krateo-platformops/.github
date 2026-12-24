@@ -32,6 +32,11 @@ on:
           build cannot be driven by that tag and must be told the version instead.
         type: string
         default: ""
+      runner:
+        description: "Label of the runner for every job in this workflow. Public repositories should keep the default; a private caller may pass its own runner label, for example from a repository variable with ubuntu-latest as the fallback."
+        type: string
+        required: false
+        default: "ubuntu-latest"
 
 jobs:
   build:
@@ -46,7 +51,7 @@ jobs:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(inputs.modules) }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner }}
     # NO `permissions:` BLOCK, DELIBERATELY. The caller's grant governs, and that is the only shape
     # that serves both of this workflow's modes.
     #

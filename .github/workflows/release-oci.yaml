@@ -617,6 +617,11 @@ on:
         required: false
         type: string
         default: ''
+      runner:
+        description: "Label of the runner for the jobs of this workflow and its image check. The preflight and the index jobs come from krateo-blueprints/charts and keep GitHub's machines. Public repositories should keep the default; a private caller may pass its own runner label, for example from a repository variable with ubuntu-latest as the fallback."
+        type: string
+        required: false
+        default: "ubuntu-latest"
 
     outputs:
       mode:
@@ -643,7 +648,7 @@ jobs:
   # in a dry run reads this job's output, never `inputs.dry_run`, and every job that reads the repository
   # reads `sha`, never `inputs.ref`, so no step can disagree with the summary or with another job.
   mode:
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner }}
     permissions:
       contents: read # the checkout that proves a `ref` exists in the caller's repository
     outputs:
@@ -720,7 +725,7 @@ jobs:
   # channel but none, a token that is present and contains no whitespace. Presence and shape only.
   index-preflight:
     needs: [mode]
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner }}
     permissions: {}
     steps:
       - name: Index channel and token
@@ -802,7 +807,7 @@ jobs:
   # Nested rather than inlined so the check has ONE definition shared with the PR-time caller.
   verify-images:
     needs: [mode]
-    uses: krateo-platformops/.github/.github/workflows/chart-images.yaml@7ebd258fa8b0ae0fa2233cebbc7ae510f1fdce0d # main 2026-12-23
+    uses: krateo-platformops/.github/.github/workflows/chart-images.yaml@ca2d649d41414aa04bfc6c33c3c0859dcd914321 # main 2026-12-24
     permissions:
       contents: read
       packages: read
@@ -811,6 +816,7 @@ jobs:
       app_version: ${{ inputs.app_version }}
       chart_root: ${{ inputs.chart_root }}
       vendored_dependencies: ${{ inputs.vendored_dependencies }}
+      runner: ${{ inputs.runner }}
       ref: ${{ needs.mode.outputs.sha }}
 
   # The repository's own preflight, strictly before anything is pushed (see the header).
@@ -838,7 +844,7 @@ jobs:
       # `index_channel: auto` only ({} otherwise): {"<chart name>": {channel, evidence}} for EVERY chart, the excluded
       # ones included (channel none, evidence not-in-index_charts). Written before the dry-run exit, so a dry run has it.
       derivation: ${{ steps.release.outputs.derivation }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner }}
     # One check-and-push at a time per repository. Without it, two releases of one repo that overlap,
     # e.g. two tags pushed close together, or a tag and a workflow_dispatch, could both find a
     # version absent and both push it: the second would silently replace the first, with different
@@ -2148,7 +2154,7 @@ jobs:
   collect:
     needs: [mode, package-and-push]
     if: ${{ inputs.index_channel != 'none' && needs.mode.outputs.dry_run != 'true' && needs.package-and-push.outputs.release_charts != '[]' && needs.package-and-push.outputs.index_charts != '[]' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner }}
     permissions:
       contents: read
       packages: read
@@ -2280,7 +2286,7 @@ jobs:
   index-report:
     needs: [collect, publish-index-blueprints, publish-index-pages, publish-index-operators]
     if: ${{ always() && inputs.index_channel == 'auto' && needs.collect.result == 'success' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner }}
     permissions: {}
     env:
       CHANNELS: ${{ needs.collect.outputs.channels }}

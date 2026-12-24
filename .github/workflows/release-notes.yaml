@@ -128,6 +128,11 @@ on:
           list to keep in step. Set it only for a repo that must file somewhere else.
         type: string
         default: ""
+      runner:
+        description: "Label of the runner for every job in this workflow. Public repositories should keep the default; a private caller may pass its own runner label, for example from a repository variable with ubuntu-latest as the fallback."
+        type: string
+        required: false
+        default: "ubuntu-latest"
     secrets:
       OVH_AI_ENDPOINTS_TOKEN:
         description: "OVHcloud AI Endpoints key. When present, OVH writes the notes and Claude is not used."
@@ -161,7 +166,7 @@ permissions:
 
 jobs:
   notes:
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner }}
     # `secrets` IS NOT A VALID CONTEXT IN A STEP-LEVEL `if:` — only `env` is, along with github/needs/
     # steps/inputs/job/runner. Lifting the two optional credentials to job-level env here is what lets
     # the sinks below stay conditional on whether they are configured. Worth recording because nothing
