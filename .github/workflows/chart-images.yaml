@@ -87,6 +87,10 @@ on:
         description: "true: the repository vendors its Helm subcharts (charts/<name>-<version>.tgz next to a Chart.lock). The gate then runs NO `helm dependency build/update`, and FAILS naming the chart and the archive if any Chart.lock dependency has no archive, or a chart declares dependencies but has no Chart.lock. false (default): unchanged, every chart is built with `helm dependency build || update` as before. See `vendored_dependencies` in the header."
         type: boolean
         default: false
+      rehearsal:
+        description: "true for a dry run: no image build runs next to it, so the check looks for about 30 seconds instead of an hour. An image whose tag is the version being rehearsed and that isn't in the registry yet is reported as NOT CHECKED, in the log, the summary and not_checked_count, and doesn't fail the run. Every other missing or unverified image still does."
+        type: boolean
+        default: false
       runner:
         description: "Label of the runner for every job in this workflow. Public repositories should keep the default; a private caller may pass its own runner label, for example from a repository variable with ubuntu-latest as the fallback."
         type: string
@@ -108,6 +112,9 @@ on:
       unknown_count:
         description: "Unverified because the registry's answer could not be classified, or the classification request itself failed."
         value: ${{ jobs.chart-images.outputs.unknown_count }}
+      not_checked_count:
+        description: "rehearsal only (else 0): images of the version being rehearsed that are not in the registry yet. They were not verified."
+        value: ${{ jobs.chart-images.outputs.not_checked_count }}
       creates:
         description: >-
           A JSON object mapping chart name to the PUBLISHING.md rule 20 `krateo.io/creates` value for
@@ -162,6 +169,7 @@ jobs:
       throttled_count: ${{ steps.verify.outputs.throttled_count }}
       unauthorized_count: ${{ steps.verify.outputs.unauthorized_count }}
       unknown_count: ${{ steps.verify.outputs.unknown_count }}
+      not_checked_count: ${{ steps.verify.outputs.not_checked_count }}
       creates: ${{ steps.verify.outputs.creates }}
     steps:
       - name: Checkout
@@ -194,6 +202,7 @@ jobs:
           APP_VERSION_IN: ${{ inputs.app_version }}
           CHART_ROOT: ${{ inputs.chart_root }}
           VENDORED_DEPENDENCIES: ${{ inputs.vendored_dependencies }}
+          REHEARSAL: ${{ inputs.rehearsal }}
         run: |
           set -euo pipefail
           # A fixed locale, because this step deduplicates with `sort -u` and does arithmetic on command
@@ -241,6 +250,13 @@ jobs:
           SHORT_ATTEMPTS="${CHART_IMAGES_SHORT_ATTEMPTS:-3}"      # every reference after one has exhausted the full budget
           SHORT_NAP_S="${CHART_IMAGES_SHORT_NAP_S:-10}"
           HEARTBEAT_EVERY="${CHART_IMAGES_HEARTBEAT_EVERY:-10}"   # while waiting, say so every Nth attempt
+          # A REHEARSAL (a dry run) has no image build next to it, so the long wait can only end red an hour later. It takes the
+          # short budget, and an image tagged with the version being rehearsed may be absent: that is the image the release will
+          # build. It is counted apart and named, never called verified. An absent image with any OTHER tag still fails, at once:
+          # finding that is what a rehearsal is for.
+          not_checked=()
+          if [ "${REHEARSAL:-false}" = true ]; then FULL_ATTEMPTS="$SHORT_ATTEMPTS"; FULL_NAP_S="$SHORT_NAP_S"; fi
+          own_version() { case "${1##*:}" in "$CHART_VERSION"|"v$CHART_VERSION") return 0 ;; *) return 1 ;; esac; }
           # A registry question that gets NO ANSWER at all is a different thing from one that answers "no". `docker manifest
           # inspect` has no time limit of its own, so a registry that accepts the connection and then says nothing held the step
           # for the rest of the job (3.1.196 and 3.1.198: twelve minutes without a line, until a person cancelled). Every
@@ -1335,14 +1351,23 @@ jobs:
                 # The inspect failed, which means "absent" and "could not look" alike; `res` is the registry's answer.
                 verdict="${res%% *}"; detail="${res#* }"
                 if [ "$early_stop" = 1 ] && [ "$noanswer" = 0 ]; then detail="${detail}; stopped waiting after ${probe_n} attempts, since waiting for an image build cannot clear this"; fi
+                # A registry may answer "unauthorized" for a repository that does not exist yet, so both count as "not there yet".
+                if [ "${REHEARSAL:-false}" = true ] && own_version "$img"; then
+                  case "$verdict" in MISSING|UNAUTHORIZED) verdict=NOTYET ;; esac
+                fi
                 case "$verdict" in
+                  NOTYET)
+                    not_checked+=("$img")
+                    echo "  NOT CHECKED  $img   <- referenced by ${name}: it is not there yet, as expected in a rehearsal of the unreleased version ${CHART_VERSION}" ;;
                   NOANSWER)
                     unknown=$((unknown+1))
                     echo "  NO ANSWER    $img   <- referenced by ${name} (NOT verified: ${detail})"
                     echo "::error::chart ${name}: no answer from the registry for image ${img} (${detail}). This is NOT a finding that the image is missing; rerun, or investigate registry access." ;;
                   MISSING)
                     echo "  MISSING $img   <- referenced by ${name}"
-                    if [ "$attempts" = "$FULL_ATTEMPTS" ]; then
+                    if [ "${REHEARSAL:-false}" = true ]; then
+                      echo "::error::chart ${name} references an image that does not exist: ${img} (its tag is not the rehearsed version ${CHART_VERSION}, so the release would not build it)"
+                    elif [ "$attempts" = "$FULL_ATTEMPTS" ]; then
                       echo "::error::chart ${name} references an image that does not exist: ${img} (waited ~60m; the image-build workflow may have failed, or is still gated behind its test suite)"
                     else
                       echo "::error::chart ${name} references an image that does not exist: ${img} (the registry reports it absent after ${attempts} attempt(s); an earlier reference already waited the full ~60m, so the build is not in flight)"
@@ -1386,12 +1411,16 @@ jobs:
               echo "throttled_count=${throttled}"
               echo "unauthorized_count=${unauthorized}"
               echo "unknown_count=${unknown}"
+              echo "not_checked_count=${#not_checked[@]}"
               echo "creates=${creates_json}"
             } >> "$GITHUB_OUTPUT"
           fi
           # Printed on EVERY run, the passing one included: a green run that verified 16 images and one that
           # verified none must not read the same, and the outputs above are not visible in the log.
           summary="${unverified} image(s) not verified: ${throttled} throttled, ${unauthorized} unauthorized, ${unknown} unknown; ${failed} missing"
+          if [ "${#not_checked[@]}" -gt 0 ]; then
+            summary="${summary}; ${#not_checked[@]} image(s) NOT CHECKED, not there yet in this rehearsal: ${not_checked[*]}"
+          fi
           echo "$summary"
           if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then echo "$summary" >> "$GITHUB_STEP_SUMMARY"; fi
           if [ "$failed" -gt 0 ]; then
@@ -1399,7 +1428,8 @@ jobs:
             exit 1
           fi
           # Red, not green: an image that was not verified is not a verified image, and this gate exists to stop
-          # a release whose images would ImagePullBackOff. There is deliberately no input that downgrades this.
+          # a release whose images would ImagePullBackOff. There is deliberately no input that downgrades this: `rehearsal` does not,
+          # because it only excuses an ABSENT image of the version that is not released yet, in a run that publishes nothing.
           if [ "$unverified" -gt 0 ]; then
             echo "::error::${unverified} chart-referenced image(s) could NOT be verified (${throttled} throttled, ${unauthorized} unauthorized, ${unknown} unknown), named above. None was reported absent, so this is not a finding about the chart; the gate cannot vouch for an image it could not look at. Rerun, or investigate registry access." >&2
             exit 1
@@ -1426,7 +1456,10 @@ jobs:
           if [ "$declared_total" -gt 0 ]; then
             echo "verified ${declared_total} image(s) declared in krateo.io/images (present in the render, probed in the registry above)"
           fi
-          if [ "${#libraries[@]}" -gt 0 ]; then
+          if [ "${#not_checked[@]}" -gt 0 ]; then
+            echo "::notice::rehearsal: ${#not_checked[@]} image(s) of version ${CHART_VERSION} were NOT CHECKED, because they are not published yet: ${not_checked[*]}. The release itself waits for them."
+            echo "OK: every other chart-referenced image exists"
+          elif [ "${#libraries[@]}" -gt 0 ]; then
             echo "OK: every chart-referenced image exists (${#libraries[@]} library chart(s) skipped, not verified: ${libraries[*]})"
           else
             echo "OK: every chart-referenced image exists"

@@ -552,7 +552,7 @@ rc, out, probes = gate(multi(A1, A2), [], curl_rules="aa=429", curl_default="404
 check("classify: a missing image beside a throttled one fails and counts each apart (1 throttled, 1 missing)",
       rc != 0 and "2 image(s) not verified" not in out and "1 image(s) not verified: 1 throttled, 0 unauthorized, 0 unknown; 1 missing" in out
       and LAST["outputs"] == {"missing_count": "1", "unverified_count": "1", "throttled_count": "1",
-                              "unauthorized_count": "0", "unknown_count": "0",
+                              "unauthorized_count": "0", "unknown_count": "0", "not_checked_count": "0",
                               "creates": MULTI_CREATES}, out)
 
 # all-unverified, none missing: the job is RED
@@ -565,16 +565,32 @@ mut = mutate(UNV, UNV.replace('if [ "$unverified" -gt 0 ]; then', 'if false; the
 rc_m, out_m, _ = gate(multi(A1, A2), [], curl_default="429", step=mut)
 check("classify, negative control: with the unverified exit removed the same run is GREEN (rc 0), so the arm above would catch a green result",
       rc_m == 0 and "OK: every chart-referenced image exists" in out_m, out_m)
-check("classify: no input lets a caller publish past it (the workflow still takes exactly its six inputs, none an opt-out)",
-      set(yaml.safe_load(open(WF))[True]["workflow_call"]["inputs"])
-      == {"chart_version", "app_version", "chart_root", "ref", "vendored_dependencies", "runner"}, "")
+# `rehearsal` is the one input that excuses anything (an absent image of the version being rehearsed), so it is off by default,
+# and release-oci, the workflow that publishes, may tie it only to its own dry run. Then no published chart was ever excused.
+_in = yaml.safe_load(open(WF))[True]["workflow_call"]["inputs"]
+_ro = yaml.safe_load(open(os.path.join(ROOT, ".github", "workflows", "release-oci.yaml")))
+
+
+def rehearsal_only_in_a_dry_run(doc):
+    calls = [j for j in doc["jobs"].values() if "/chart-images.yaml@" in str(j.get("uses"))]
+    return bool(calls) and all(j.get("with", {}).get("rehearsal", False) in
+                               (False, "${{ needs.mode.outputs.dry_run == 'true' }}") for j in calls)
+
+
+_ro_bad = copy.deepcopy(_ro)
+_ro_bad["jobs"]["verify-images"]["with"]["rehearsal"] = True
+check("classify: no input lets a caller publish past it (exactly the seven inputs; rehearsal is off by default, and release-oci sets it "
+      "only in its own dry run)",
+      set(_in) == {"chart_version", "app_version", "chart_root", "ref", "vendored_dependencies", "runner", "rehearsal"}
+      and _in["rehearsal"]["default"] is False and rehearsal_only_in_a_dry_run(_ro)
+      and not rehearsal_only_in_a_dry_run(_ro_bad), "")
 
 # a clean run is still silent about all of this
 rc, out, probes = gate(multi(A1, A2), [A1, A2])
 check("classify: a passing run makes NO registry API request (the fast path is the only path) and states its all-zero breakdown",
       rc == 0 and GREEN_BL in out and LAST["curl"] == [] and LAST["summary"] == GREEN_BL + "\n"
       and LAST["outputs"] == {"missing_count": "0", "unverified_count": "0", "throttled_count": "0",
-                              "unauthorized_count": "0", "unknown_count": "0",
+                              "unauthorized_count": "0", "unknown_count": "0", "not_checked_count": "0",
                               "creates": MULTI_CREATES}, out)
 
 def attempts(ps):
