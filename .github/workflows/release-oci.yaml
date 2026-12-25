@@ -1061,6 +1061,9 @@ jobs:
           VENDORED_DEPENDENCIES: ${{ inputs.vendored_dependencies }}
           VALUES_SCHEMA_STRIP: ${{ inputs.values_schema_strip }}
           VALUES_SCHEMA_STRIP_PY: ${{ steps.strip.outputs.path }}
+          # What each chart creates, censused by the image gate's own render (chart-images.yaml `creates`): a JSON object
+          # {"<chart name>": "<count> <group>/<Kind>\n..."}, a chart whose render produced nothing ABSENT. PUBLISHING.md rule 20.
+          CREATES_JSON: ${{ needs.verify-images.outputs.creates }}
         run: |
           set -euo pipefail
           if [ ! -d "${CHART_ROOT:-.}" ]; then
@@ -1188,6 +1191,29 @@ jobs:
             if [ -n "${APP_VERSION}" ]; then
               sed -i "s/APP_VERSION/${APP_VERSION}/g" "${d}/Chart.yaml"
             fi
+            # BEGIN creates stamp (.github/scripts/release_oci_creates_test.py runs it as written)
+            # krateo.io/creates (krateo-blueprints/charts PUBLISHING.md rule 20): stamped from the image gate's census, never authored.
+            # Absent, never zero: a chart the census has no entry for gets no key. A key the repository's Chart.yaml already carries
+            # must equal the computed value (trailing whitespace ignored), or the publish fails naming both; with nothing computed
+            # there is nothing to equal, so an authored value fails too. The same value is fine (idempotent). An unreadable
+            # CREATES_JSON is the same as an empty one: the key is not written.
+            creates_name="$(yq -r '.name' "${d}/Chart.yaml")"
+            creates_computed="$(printf '%s' "${CREATES_JSON:-}" | jq -r --arg n "${creates_name}" 'if type == "object" then (.[$n] // "" | tostring) else "" end' 2>/dev/null)" || creates_computed=""
+            creates_authored="$(yq -r '.annotations."krateo.io/creates" // ""' "${d}/Chart.yaml")"
+            if [ -n "${creates_authored}" ]; then
+              creates_a="$(printf '%s' "${creates_authored}" | sed 's/[[:space:]]*$//')"
+              creates_c="$(printf '%s' "${creates_computed}" | sed 's/[[:space:]]*$//')"
+              if [ "${creates_a}" != "${creates_c}" ]; then
+                echo "::error::${d}: krateo.io/creates is stamped at publish from a render and is not authored (PUBLISHING.md rule 20). Chart.yaml carries:"
+                printf '%s\n' "${creates_a}"
+                echo "::error::...and the render computed: ${creates_c:-<nothing, the render produced no documents>}. Remove the key from Chart.yaml."
+                exit 1
+              fi
+            fi
+            if [ -n "${creates_computed}" ]; then
+              CREATES="${creates_computed}" yq -i '.annotations."krateo.io/creates" = strenv(CREATES)' "${d}/Chart.yaml"
+            fi
+            # END creates stamp
             # BEGIN values_schema_strip (.github/scripts/release_oci_values_schema_strip_test.py runs it as written)
             # Opt-in (see the header). Empty input: no file is read or written and nothing is logged. A chart without
             # values.schema.json is skipped silently. Python, not sed or jq string surgery: the file is nested and

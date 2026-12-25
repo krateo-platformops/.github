@@ -1,0 +1,35 @@
+# NOT reusable: this repo's own check of release-oci.yaml's `krateo.io/creates` stamp (PUBLISHING.md rule 20). The statement
+# between `# BEGIN creates stamp` and `# END creates stamp` is run as written over throwaway charts with the real yq, jq and
+# helm: written from the census, absent when there is none, an equal authored value passes, a different one fails naming both.
+name: test-release-oci-creates
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/release-oci.yaml"
+      - ".github/workflows/test-release-oci-creates.yaml"
+      - ".github/scripts/release_oci_creates_test.py"
+      - ".github/actions/chart-version-guard/**"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/release-oci.yaml"
+      - ".github/workflows/test-release-oci-creates.yaml"
+      - ".github/scripts/release_oci_creates_test.py"
+      - ".github/actions/chart-version-guard/**"
+
+permissions:
+  contents: read
+
+jobs:
+  release-oci-creates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Helm setup
+        uses: azure/setup-helm@v5.0.0
+      - name: the stamp, as written
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -I .github/scripts/release_oci_creates_test.py .
