@@ -162,11 +162,11 @@ for tool in ("awk", "bash", "cat", "grep", "sed", "mkdir"):
 rc, out, after, _ = census(PROVIDER, path=bindir)
 check("never fails: with no yq on PATH the census still runs (chart named by its directory) and exits 0",
       rc == 0 and after and "::warning::c: cloud census" in out, out)
-mut = BLOCK.replace("                exit 0\n              ) || true", "                exit 3\n              ) || true")
+mut = re.sub(r"exit 0\n(\s*)\) \|\| true", r"exit 3\n\1) || true", BLOCK, count=1)
 check("VOID guard: the end-of-block mutation applied", mut != BLOCK, "")
 rc, _, after, _ = census(PROVIDER, block=mut)
 check("never fails: a subshell that fails is absorbed by `|| true`", rc == 0 and after, "rc=%s" % rc)
-rc, _, after, _ = census(PROVIDER, block=mut.replace("              ) || true", "              )"))
+rc, _, after, _ = census(PROVIDER, block=re.sub(r"\n(\s*)\) \|\| true", r"\n\1)", mut, count=1))
 check("MUTATION, `|| true` removed: the same failure then kills the step (so the guard is load-bearing)", rc == 3 and not after, "rc=%s" % rc)
 check("the block sits in the step exactly once", texts[0].count("# BEGIN cloud census") == 1, "")
 
