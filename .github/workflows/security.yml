@@ -382,6 +382,78 @@ jobs:
             fi
             exit "$rc"
           fi
+      - &gitleaks_docs
+        name: Credentials written into documentation and examples (report-only)
+        if: ${{ env.OWN_JOB == 'true' && success() || inputs.runner != 'ubuntu-latest' && !cancelled() }}
+        # #54. The scan above allowlists docs/, examples/, quickstart/, samples/ and *.md, because the
+        # generic and entropy rules misfire on example identifiers there. But a blueprint repository's
+        # deliverable IS its runbooks and sample manifests, so that is where a working credential is likely
+        # to be written down, and the ones that leaked were short dictionary words that no entropy rule
+        # flags. So this is a SECOND pass over exactly those paths, with three narrow rules and no entropy:
+        # a credential-shaped key with a literal value, a user:password@ in a URL, and prose that gives a
+        # password. Placeholders ($VAR, <...>, {{ }}, changeme, example, ...) are not findings.
+        # REPORT-ONLY: it cannot fail the job (continue-on-error, and the script always exits 0). It reads
+        # the working tree, not the history, and prints identifying fields only; values stay redacted.
+        continue-on-error: true
+        env:
+          GITLEAKS_ARCHIVE: ${{ steps.gitleaks-dl.outputs.path }}
+        shell: bash
+        run: |
+          # BEGIN docs report (.github/scripts/gitleaks_docs_report_test.py runs it as written)
+          set +e
+          gl_dir="$(mktemp -d)"
+          if ! tar -xzf "${GITLEAKS_ARCHIVE:-}" -C "$gl_dir" gitleaks 2>/dev/null || [ ! -x "$gl_dir/gitleaks" ]; then
+            echo "::warning::the report-only credential screen of documentation and examples could not run (no gitleaks), so it reports nothing; this is not a clean result"
+            exit 0
+          fi
+          cat > "$gl_dir/docs.toml" <<'TOML'
+          title = "krateo-gitleaks-docs"
+          [[rules]]
+          id = "docs-credential-literal"
+          description = "A credential-shaped key with a literal value, in documentation or an example"
+          regex = '''(?i)(?:^|[\s"'`{,(])(?:password|passwd|pwd|passphrase|secret|client[_-]?secret|token|api[_-]?key|access[_-]?key|secret[_-]?key)["'`]?\s*[:=]\s*["'`]?([^\s"'`{}<>$|\\,;)]{4,64})'''
+          secretGroup = 1
+          path = '''(^|/)(docs|examples|quickstart|samples?)/|\.md$'''
+          keywords = ["pass", "pwd", "secret", "token", "key"]
+          [[rules]]
+          id = "docs-url-userinfo"
+          description = "A user:password@ inside a URL, in documentation or an example"
+          regex = '''[A-Za-z][A-Za-z0-9+.-]*://[^\s:/@'"`]+:([^\s/@'"`]{3,64})@[^\s/@]'''
+          secretGroup = 1
+          path = '''(^|/)(docs|examples|quickstart|samples?)/|\.md$'''
+          keywords = ["://"]
+          [[rules]]
+          id = "docs-password-prose"
+          description = "Prose that hands the reader a password, in documentation or an example"
+          regex = '''(?i)password\s+(?:is|was)\s*:?\s*["'`]?([^\s"'`.,;:)]{4,64})'''
+          secretGroup = 1
+          path = '''(^|/)(docs|examples|quickstart|samples?)/|\.md$'''
+          keywords = ["password"]
+          [[allowlists]]
+          description = "Placeholders and references, not values"
+          regexTarget = "secret"
+          regexes = [
+            '''(?i)^(changeme|change-me|example|placeholder|dummy|redacted|secret|password|token|none|null|true|false|yes|no|required|optional|string|empty|value|todo|tbd|unset|hidden|masked|x{3,}|\*+|\.{3,})$''',
+            '''(?i)changeme|example|placeholder|dummy|redacted|your[-_]?(key|token|secret|password)|REPLACE_WITH_''',
+            '''^[$<{%\[]''',
+          ]
+          TOML
+          report="$gl_dir/docs.json"
+          "$gl_dir/gitleaks" dir . --config="$gl_dir/docs.toml" --redact --no-banner --exit-code=0 \
+            --report-format json --report-path "$report" >/dev/null 2>"$gl_dir/err"
+          rc=$?
+          if [ "$rc" -ne 0 ] || ! jq -e 'type == "array"' "$report" >/dev/null 2>&1; then
+            echo "::warning::the report-only credential screen of documentation and examples did not complete (gitleaks exited $rc: $(head -c 200 "$gl_dir/err")); this is not a clean result"
+            exit 0
+          fi
+          n="$(jq 'length' "$report")"
+          if [ "$n" -gt 0 ]; then
+            jq -r '.[] | "::warning file=\(.File),line=\(.StartLine)::\(.RuleID): a credential may be written into \(.File):\(.StartLine) (fingerprint \(.Fingerprint)). Report-only, nothing fails. If it is a working credential, rotate it and remove it; if it is a placeholder, write it as one (<password>, $PASSWORD, changeme)."' "$report"
+            echo "- credential screen of documentation and examples: ${n} finding(s), report-only" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          fi
+          echo "credential screen of documentation and examples (report-only): ${n} finding(s)"
+          exit 0
+          # END docs report
 
   # --- SAST via CodeQL (Go, JS/TS and/or Python) ---
   # Which languages are analysed is DETECTED; which of them are advisory is a CALLER INPUT
@@ -697,6 +769,7 @@ jobs:
       - *gitleaks_version
       - *download_gitleaks
       - *gitleaks
+      - *gitleaks_docs
       - name: Back to the files as checked out
         if: ${{ inputs.runner != 'ubuntu-latest' && !cancelled() }}
         run: git clean -ffdxq   # the scan above leaves its report and the gitleaks program here
