@@ -1,6 +1,7 @@
 # NOT reusable: this repo's own gate that every internal call of a reusable workflow names the newest commit on
-# main that touched it (.github/scripts/internal_pin_currency.py). internal_pins.py proves a pin's form; this proves
-# its currency, which is what tag 3.10.0 got wrong.
+# main that touched it, and every internal call of a composite action a commit holding the newest change to its
+# directory (.github/scripts/internal_pin_currency.py). internal_pins.py proves a pin's form; this proves its
+# currency, which is what tag 3.10.0 got wrong.
 #
 # DELIBERATELY NOT a pull_request trigger. A PR that changes a leaf cannot pin the merge commit that does not exist
 # yet, so a PR check would make every leaf change unmergeable. It is red on push to main (a leaf merged and its
@@ -26,7 +27,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Every internal reusable-workflow pin is the newest commit on main touching that workflow
+      - name: Every internal reusable-workflow and composite-action pin holds main's copy of what it pins
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: PYTHONDONTWRITEBYTECODE=1 python3 -I .github/scripts/internal_pin_currency.py .
