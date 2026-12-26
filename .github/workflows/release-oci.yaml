@@ -660,7 +660,7 @@ jobs:
       src_ref: ${{ steps.resolve.outputs.src_ref }}
     steps:
       - name: Check out the caller (history, to verify a ref)
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -876,7 +876,7 @@ jobs:
       OCI_REPO: ${{ inputs.oci_repo }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           fetch-depth: 0 # the tag-on-main guard needs history, not a shallow tip
           ref: ${{ needs.mode.outputs.sha }} # the commit `mode` resolved: every job reads this one
@@ -960,7 +960,7 @@ jobs:
         uses: krateo-platformops/.github/.github/actions/chart-version-guard@1b8c3c486b84be21d23fe2835e11b6b2e77414d8 # main 2026-12-06
 
       - name: Helm setup
-        uses: azure/setup-helm@v5.0.0
+        uses: azure/setup-helm@dda3372f752e03dde6b3237bc9431cdc2f7a02a2 # v5.0.0
         with:
           version: v3.19.0
 
@@ -2150,7 +2150,7 @@ jobs:
       # and a release's record of what it did (see the header).
       - name: Upload the packages
         if: ${{ always() && hashFiles('dist/*.tgz') != '' }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-oci-charts
           path: dist/*.tgz
@@ -2173,7 +2173,7 @@ jobs:
       INDEX_CHARTS_JSON: ${{ needs.package-and-push.outputs.index_charts }}
     steps:
       - name: Helm setup
-        uses: azure/setup-helm@v5.0.0
+        uses: azure/setup-helm@dda3372f752e03dde6b3237bc9431cdc2f7a02a2 # v5.0.0
         with:
           version: v3.19.0
       - name: Registry login
@@ -2199,7 +2199,7 @@ jobs:
           fi
           echo "to index: ${got}"
           echo "channels=$(jq -c '[.[].channel] | unique' <<< "${INDEX_CHARTS_JSON}")" >> "${GITHUB_OUTPUT}"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ inputs.index_channel != 'auto' }}
         with:
           name: release-oci-index-${{ inputs.index_channel }}
@@ -2207,19 +2207,19 @@ jobs:
           if-no-files-found: error
       # `auto`: one artifact per channel that has charts, each holding only that channel's packages, because
       # publish-chart indexes the whole of one artifact into one channel.
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ inputs.index_channel == 'auto' && contains(fromJSON(steps.pull.outputs.channels), 'blueprints') }}
         with:
           name: release-oci-index-blueprints
           path: index-dist-blueprints/*.tgz
           if-no-files-found: error
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ inputs.index_channel == 'auto' && contains(fromJSON(steps.pull.outputs.channels), 'pages') }}
         with:
           name: release-oci-index-pages
           path: index-dist-pages/*.tgz
           if-no-files-found: error
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ inputs.index_channel == 'auto' && contains(fromJSON(steps.pull.outputs.channels), 'operators') }}
         with:
           name: release-oci-index-operators
