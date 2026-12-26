@@ -1,0 +1,38 @@
+# NOT reusable: this repo's own check of chart-images.yaml's cloud census (#229):
+# .github/scripts/chart_images_cloud_census_test.py lifts the `# BEGIN cloud census` block out of the gate's step and runs
+# it as written over renders built by the test. A render naming one cloud must be reported in every class (the must-fail
+# control), a neutral one must print nothing, the allow-list must honour only entries with a reason and report unused
+# ones, and the block must never fail the job.
+name: test-chart-images-cloud-census
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/chart-images.yaml"
+      - ".github/workflows/test-chart-images-cloud-census.yaml"
+      - ".github/scripts/chart_images_cloud_census_test.py"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/chart-images.yaml"
+      - ".github/workflows/test-chart-images-cloud-census.yaml"
+      - ".github/scripts/chart_images_cloud_census_test.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-chart-images-cloud-census:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: the census reports a cloud-specific render, stays silent on a neutral one, and never fails the job
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install --quiet "pyyaml==6.0.2"
+          PYTHONDONTWRITEBYTECODE=1 /tmp/venv/bin/python -I .github/scripts/chart_images_cloud_census_test.py .
