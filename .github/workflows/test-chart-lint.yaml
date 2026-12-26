@@ -1,0 +1,39 @@
+# NOT reusable: this repo's own check of chart-lint.yaml (#23): .github/scripts/chart_lint_test.py runs the workflow's
+# `# BEGIN chart lint` block as written, with the real helm, over charts built by the test. A chart declaring a 1.36
+# floor must pass (and fail under a bare `helm template`, the control), and a chart that renders no objects, a broken
+# template, an invalid schema and a root with no chart must each fail.
+name: test-chart-lint
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/chart-lint.yaml"
+      - ".github/workflows/test-chart-lint.yaml"
+      - ".github/scripts/chart_lint_test.py"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/chart-lint.yaml"
+      - ".github/workflows/test-chart-lint.yaml"
+      - ".github/scripts/chart_lint_test.py"
+
+permissions:
+  contents: read
+
+jobs:
+  chart-lint-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@dda3372f752e03dde6b3237bc9431cdc2f7a02a2 # v5.0.0
+        with:
+          version: v3.19.0
+      - name: a floored chart renders at its floor, and a chart that renders nothing fails
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install --quiet "pyyaml==6.0.2"
+          PYTHONDONTWRITEBYTECODE=1 /tmp/venv/bin/python -I .github/scripts/chart_lint_test.py .
