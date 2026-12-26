@@ -1086,6 +1086,58 @@ jobs:
           fi
           echo "First-class charts: ${charts[*]}"
 
+          # BEGIN chart metadata warnings (.github/scripts/release_oci_chart_metadata_test.py runs it as written)
+          # Every first-class chart's Chart.yaml points at this organisation, not at its predecessor (.github#11):
+          #   - `icon`, when set, is served from a COMMIT of krateo-platformops or krateo-blueprints:
+          #     https://raw.githubusercontent.com/<org>/<repo>/<40-hex commit>/<path>. A branch such as /main/ lets
+          #     the picture change under a published version. The unhyphenated krateoplatformops reaches either a
+          #     transfer alias or a different repository of the same name, so it is not accepted either.
+          #   - `home` and each `sources` entry do not name krateoplatformops.
+          # Only these fields are read: a comment or a description that cites the old name is not a finding.
+          # A chart without an icon is not a finding here (the krateo-blueprints index gate owns that rule).
+          # WARNINGS ONLY for now: no finding fails a release. Setting chart_metadata_enforce=true makes each finding
+          # an error and fails the job before anything is packaged.
+          chart_metadata_enforce=false
+          meta_found=0
+          meta_icon_re='^https://raw\.githubusercontent\.com/(krateo-platformops|krateo-blueprints)/[a-z0-9._-]+/[0-9a-f]{40}/[^[:space:]]+$'
+          meta_report() {
+            meta_found=$((meta_found + 1))
+            if [ "${chart_metadata_enforce}" = "true" ]; then
+              echo "::error file=${1#./}::$2"
+            else
+              echo "::warning file=${1#./}::$2 This is a warning for now; a later release of this workflow fails on it."
+            fi
+          }
+          for d in "${charts[@]}"; do
+            meta_cy="${d}/Chart.yaml"
+            if ! yq -e 'tag == "!!map"' "${meta_cy}" >/dev/null 2>&1; then
+              meta_report "${meta_cy}" "${d}: Chart.yaml could not be read as a map, so its icon, home and sources were not checked."
+              continue
+            fi
+            meta_name="$(yq -r '.name // ""' "${meta_cy}" 2>/dev/null || true)"
+            meta_name="${meta_name:-${d}}"
+            meta_icon="$(yq -r '.icon // ""' "${meta_cy}" 2>/dev/null || true)"
+            if [ -n "${meta_icon}" ] && ! [[ "${meta_icon,,}" =~ ${meta_icon_re} ]]; then
+              meta_report "${meta_cy}" "${meta_name}: icon '${meta_icon}' is not served from a commit of krateo-platformops or krateo-blueprints. Use https://raw.githubusercontent.com/<org>/<repo>/<40-hex commit>/<path>, for example https://raw.githubusercontent.com/krateo-platformops/.github/f3ec1b9a1b91c76c58a4957a17c19a72c1e852f1/brand/logo.svg."
+            fi
+            meta_home="$(yq -r '.home // ""' "${meta_cy}" 2>/dev/null || true)"
+            if [[ "${meta_home,,}" == *krateoplatformops* ]]; then
+              meta_report "${meta_cy}" "${meta_name}: home '${meta_home}' names krateoplatformops, the predecessor organisation. Point it at krateo-platformops or krateo-blueprints."
+            fi
+            while IFS= read -r meta_src; do
+              if [[ "${meta_src,,}" == *krateoplatformops* ]]; then
+                meta_report "${meta_cy}" "${meta_name}: sources entry '${meta_src}' names krateoplatformops, the predecessor organisation. Point it at krateo-platformops or krateo-blueprints."
+              fi
+            done < <(yq -r '(.sources // []) | .. | select(tag == "!!str")' "${meta_cy}" 2>/dev/null || true)
+          done
+          if [ "${chart_metadata_enforce}" = "true" ]; then
+            echo "chart metadata: ${#charts[@]} chart(s) checked, ${meta_found} finding(s)"
+            if [ "${meta_found}" -ne 0 ]; then exit 1; fi
+          else
+            echo "chart metadata: ${#charts[@]} chart(s) checked, ${meta_found} finding(s), reported as warnings only"
+          fi
+          # END chart metadata warnings
+
           # BEGIN values_schema_strip refusal (.github/scripts/release_oci_values_schema_strip_test.py runs it as written)
           # values_schema_strip (see the header) is refused for a blueprint, BEFORE any chart is touched: core-provider
           # builds a blueprint's Composition CRD from values.schema.json, so removing `description` would silently
