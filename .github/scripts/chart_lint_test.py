@@ -122,7 +122,9 @@ check("shape: a CHART_VERSION placeholder is stamped, so the chart lints and ren
 rc, out, _ = lint({"chart": chart("app"), "lib": chart("lib", ctype="library", templates={"_h.tpl": '{{- define "x" }}y{{- end }}\n'})})
 check("shape: a library chart is linted and not rendered, by name, and does not fail the run",
       rc == 0 and "::notice::lib: a library chart" in out and "2 chart(s) linted, 1 render(s) checked, 1 library" in out, out)
-rc, out, _ = lint({"charts/parent": chart("parent"), "charts/parent/charts/dep": chart("dep")})
+PARENT = chart("parent")
+PARENT["Chart.yaml"] += "dependencies:\n- name: dep\n  version: 1.0.0\n"
+rc, out, _ = lint({"charts/parent": PARENT, "charts/parent/charts/dep": chart("dep")})
 check("shape: a dependency chart vendored below max_depth is not linted on its own", rc == 0 and "1 chart(s) linted" in out, out)
 KINDTEXT = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: x\ndata:\n  doc: |\n    kind: Deployment\n"
 rc, out, _ = lint({"chart": chart("text", templates={"cm.yaml": KINDTEXT})})
