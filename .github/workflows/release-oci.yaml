@@ -660,7 +660,7 @@ jobs:
       src_ref: ${{ steps.resolve.outputs.src_ref }}
     steps:
       - name: Check out the caller (history, to verify a ref)
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -876,7 +876,7 @@ jobs:
       OCI_REPO: ${{ inputs.oci_repo }}
     steps:
       - name: Checkout
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # the tag-on-main guard needs history, not a shallow tip
           ref: ${{ needs.mode.outputs.sha }} # the commit `mode` resolved: every job reads this one
