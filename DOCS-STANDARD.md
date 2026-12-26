@@ -73,7 +73,7 @@ timestamp: 2026-08-06T00:00:00Z   # last substantive review
 - **Cross-link with normal markdown links** — the links are the knowledge graph.
 - **`resource` points at the real thing**: OCI chart URL, CRD name, image, Go module path — never prose.
 - **`timestamp` is a freshness contract**: moves only on substantive review; CI warns
-  when it trails the latest release tag (drift detection).
+  when the file has a commit on a later date than its stamp (§7, rule 6).
 - **`log.md`** is curated history (notable changes, decisions, incidents) — not a
   generated changelog; release notes stay in GitHub Releases.
 
@@ -165,7 +165,10 @@ workflow:
    line immediately before a code fence covers that block. There is no file-wide exemption,
    and each allowed line is printed as a notice in the job log.
 5. `examples/` non-empty; every example dir has its `README.md`.
-6. Warn (not fail): core-file `timestamp` older than the latest release tag.
+6. Warn (not fail): a top-level `docs/*.md` whose own last commit falls on a later date than
+   its `timestamp`, so the file changed after its last review. Compared by calendar date: the
+   stamp's date as written, the commit's date in its committer's time zone. A release tag
+   does not re-arm it.
 
 ## 8. Rollout
 
