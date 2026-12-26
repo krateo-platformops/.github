@@ -1,0 +1,21 @@
+# Every third-party action here is pinned by commit with its version as the comment (#192, checked by
+# .github/scripts/third_party_pins.py). A pin does not move by itself, so Dependabot proposes the updates as reviewed
+# PRs; without them the pins age until GitHub retires their runtime and every caller's run warns, then breaks.
+#
+# The org's own refs are ignored here: calls into this repository are bumped on purpose, leaves first
+# (internal_pins.py, internal-pin-currency), and the krateo-blueprints/charts pins are `# main YYYY-MM-DD`
+# commits, which have no tag for Dependabot to propose.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directories:
+      - "/"
+      - "/.github/actions/*"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "ci"
+    ignore:
+      - dependency-name: "krateo-platformops/*"
+      - dependency-name: "krateo-blueprints/*"
