@@ -1183,6 +1183,87 @@ jobs:
                 if [ -z "$cname" ]; then cname="$name"; fi
                 jq -cn --arg c "$cname" --arg v "$creates" '{chart: $c, creates: $v}' >> "$work/creates.jsonl"
               fi
+              # BEGIN cloud census (.github/scripts/chart_images_cloud_census_test.py runs it as written)
+              # #229: Krateo has to run on any infrastructure, so a chart's render should not name one cloud.
+              # REPORT-ONLY, AND IT CANNOT FAIL THE JOB: it runs in a subshell whose status is discarded, and a
+              # census that could not run says so as a warning. It reads $rendered (the render this gate checks,
+              # every world included, with ci/*-values.yaml when the chart ships them), skips YAML comment
+              # lines (an example in a comment is not a default), and reports each distinct match once per
+              # chart with the line it was first seen on. Classes:
+              #   storage      a cloud's CSI provisioner, or a StorageClass name only one cloud defines (gp3, ...)
+              #   registry     a registry run by a cloud (ECR, Artifact Registry, gcr.io, ACR)
+              #   region       an AWS or Google Cloud region or zone name
+              #   loadbalancer an annotation only one cloud's load balancer controller reads
+              #   endpoint     a cloud's API domain (amazonaws.com, googleapis.com, azure.com, ...)
+              #   credentials  credentials only a cloud supplies (instance metadata, workload identity)
+              # A chart that is meant for one cloud lists what it accepts in the caller's
+              # .github/cloud-census-allow.txt, one entry per line: `<chart name or *> <class or *> <reason>`.
+              # An entry with no reason is not honoured; an entry naming this chart that matches nothing is
+              # reported as unused, so the list cannot rot into blanket silence. A chart with no finding prints
+              # NOTHING, so a caller that names no cloud sees no difference at all.
+              ( set +e
+                census_chart="$(yq -r '.name // ""' "$work/$name/Chart.yaml" 2>/dev/null)"
+                [ -n "$census_chart" ] || census_chart="$name"
+                census_allow="${CLOUD_CENSUS_ALLOW:-.github/cloud-census-allow.txt}"
+                census_found="$(awk '
+                  BEGIN {
+                    re["storage"] = "(ebs|efs|fsx)\\.csi\\.aws\\.com|kubernetes\\.io/(aws-ebs|gce-pd|azure-disk|azure-file)|(pd|filestore)\\.csi\\.storage\\.gke\\.io|(disk|file)\\.csi\\.azure\\.com|cinder\\.csi\\.openstack\\.org|storageClassName: *\"?(gp2|gp3|io1|io2|standard-rwo|premium-rwo|managed-premium|managed-csi|managed-csi-premium|azurefile|csi-cinder-[a-z-]+)\"?$"
+                    re["registry"] = "[0-9][0-9]*\\.dkr\\.ecr\\.[a-z0-9-]+\\.amazonaws\\.com|public\\.ecr\\.aws/|[a-z0-9-]+-docker\\.pkg\\.dev/|(^|[^A-Za-z0-9.-])((eu|us|asia)\\.)?gcr\\.io/|[a-z0-9]+\\.azurecr\\.io/"
+                    re["region"] = "(^|[^A-Za-z0-9-])((us|eu|ap|ca|sa|me|af|il|mx)-(north|south|east|west|central|northeast|southeast|northwest|southwest)-[0-9][a-f]?|(us|europe|asia|australia|northamerica|southamerica|me|africa)-(north|south|east|west|central|northeast|southeast|northwest|southwest)[0-9][0-9]?(-[a-f])?)([^A-Za-z0-9-]|$)"
+                    re["loadbalancer"] = "service\\.beta\\.kubernetes\\.io/(aws-load-balancer|azure-load-balancer|ovh-)[a-z-]*|cloud\\.google\\.com/(load-balancer-type|neg|backend-config)|networking\\.gke\\.io/[a-z-]+|loadbalancer\\.openstack\\.org/[a-z-]+|alb\\.ingress\\.kubernetes\\.io/[a-z-]+"
+                    re["endpoint"] = "[A-Za-z0-9.-]+\\.(amazonaws\\.com|googleapis\\.com|azure\\.com|windows\\.net|cloud\\.ovh\\.net)"
+                    re["credentials"] = "169\\.254\\.169\\.254|metadata\\.google\\.internal|eks\\.amazonaws\\.com/role-arn|iam\\.gke\\.io/gcp-service-account|azure\\.workload\\.identity/[a-z-]+"
+                    n = split("storage registry region loadbalancer endpoint credentials", order, " ")
+                  }
+                  /^[[:space:]]*#/ { next }
+                  {
+                    for (k = 1; k <= n; k++) {
+                      c = order[k]
+                      if (match($0, re[c])) {
+                        m = substr($0, RSTART, RLENGTH)
+                        gsub(/^[^A-Za-z0-9]+|[^A-Za-z0-9\/]+$/, "", m)
+                        key = c "\t" m
+                        if (!(key in seen)) { seen[key] = NR; keys[++nk] = key }
+                        cnt[key]++
+                      }
+                    }
+                  }
+                  END { for (i = 1; i <= nk; i++) printf "%s\t%d\t%d\n", keys[i], seen[keys[i]], cnt[keys[i]] }
+                ' "$rendered" 2>/dev/null)" || { echo "::warning::${name}: the cloud census could not read the render, so it reports nothing for this chart (report-only)"; exit 0; }
+                census_used=""
+                while IFS=$'\t' read -r c_class c_match c_line c_count; do
+                  [ -n "$c_class" ] || continue
+                  c_reason=""
+                  if [ -f "$census_allow" ]; then
+                    c_reason="$(awk -v ch="$census_chart" -v cl="$c_class" '
+                      /^[[:space:]]*(#|$)/ { next }
+                      ($1 == ch || $1 == "*") && ($2 == cl || $2 == "*") {
+                        r = $0; sub(/^[[:space:]]*[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]*/, "", r)
+                        if (r != "") { print NR "\t" r; exit }
+                      }' "$census_allow")"
+                  fi
+                  if [ -n "$c_reason" ]; then
+                    census_used="${census_used} ${c_reason%%$'\t'*}"
+                    echo "::notice::${census_chart}: cloud census (report-only): ${c_class} '${c_match}' is allowed by ${census_allow}:${c_reason%%$'\t'*} (${c_reason#*$'\t'})"
+                  else
+                    echo "::warning::${census_chart}: cloud census (report-only, nothing fails): the render with the values given names ${c_class} '${c_match}' (rendered line ${c_line}, ${c_count} line(s)). Krateo runs on any infrastructure, so a default should not name one cloud: make the value required, or leave it to the cluster's own default. A chart meant for one cloud lists it in ${census_allow} as '<chart> <class> <reason>'."
+                    if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+                      echo "- cloud census: \`${census_chart}\` names ${c_class} \`${c_match}\` (report-only)" >> "$GITHUB_STEP_SUMMARY"
+                    fi
+                  fi
+                done <<< "$census_found"
+                if [ -f "$census_allow" ]; then
+                  awk -v ch="$census_chart" -v used="$census_used " '
+                    /^[[:space:]]*(#|$)/ { next }
+                    $1 == ch && index(used, " " NR " ") == 0 {
+                      r = $0; sub(/^[[:space:]]*[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]*/, "", r)
+                      if (r == "") print "::warning::" ch ": " FILENAME ":" NR " has no reason, so it is not honoured (cloud census, report-only)"
+                      else print "::notice::" ch ": " FILENAME ":" NR " allows something this render does not name; remove it if it is no longer needed (cloud census, report-only)"
+                    }' "$census_allow"
+                fi
+                exit 0
+              ) || true
+              # END cloud census
               # BEGIN declared images (.github/scripts/chart_images_declared_test.py runs it as written)
               # krateo.io/images: the chart DECLARES the images it ships, one full ref per line, and the
               # declaration is verified three ways -- parsed (anything not a well-formed ref is an error,
