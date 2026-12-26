@@ -23,6 +23,12 @@ Arms (absent, empty and failed are three different states and must not collapse)
                                      green; any other create refusal still fails the step
     W  skip warns                 -> a release without our marker is left untouched, and the run says so as a
                                      ::warning:: naming the cause, never a notice
+    T  tag message                -> a fallback body leads with the tag's message, keeps the facts, the subjects and
+                                     the fallback marker (so a re-run still reclaims it); generated notes never get it
+    G  tag message read           -> the collect step's annotation block, run against real git: it reads the REMOTE
+                                     tag after the local one was made lightweight (what actions/checkout does on a
+                                     tag push), keeps interior blank lines, drops a signed tag's signature, and leaves
+                                     nothing for a lightweight tag, a message that is only the tag name, or no remote
     5  order                      -> claim < publish < red, red last
     announce (the sinks fire only when the run created the release, or when told to):
     6  auto + created             -> both sinks fire            7  auto + reclaimed -> neither fires, summary says why
@@ -32,9 +38,11 @@ Arms (absent, empty and failed are three different states and must not collapse)
     (arm names carry their own numbers below; the sinks' `if:` is read from the workflow and evaluated.)
 
 Then the mutants, each of which must make the named arms fail. Three for the claim: the 422 not handled (arm R),
-every create refusal read as a race (arm R), and the skip announced as a notice (arm W). The original four:
-generation forced to always fail (arm 1), forced to always succeed (arms 2 and 3), the red step deleted (arm 2),
-and the factual body replaced by the old apology (arm 2). The announce four: the claim's created signal forced to always say created (arm A2),
+every create refusal read as a race (arm R), and the skip announced as a notice (arm W). Three for the tag message:
+left out of the body (arm T), read from the local tag (arm G), and read with %(contents) only, which keeps a
+signature (arm G). The original four: generation forced to always fail (arm 1), forced to always succeed (arms 2
+and 3), the red step deleted (arm 2), and the factual body replaced by the old apology (arm 2). The announce four:
+the claim's created signal forced to always say created (arm A2),
 forced to always say reclaimed (arm A1), the new gate deleted from both sinks (arms A2 and A4), and `false`
 made to announce (arm A4).
 
@@ -56,7 +64,7 @@ WF = os.path.join(ROOT, ".github", "workflows", "release-notes.yaml")
 # The number of arms this suite runs. A suite that silently stops running an arm looks exactly like a suite that
 # passed, so the count is declared here and compared with the number actually executed (arms_guard, at the end).
 # Adding or removing an arm means changing this number in the same commit, on purpose. Idea: oasgen-provider.
-EXPECTED_ARMS = 18
+EXPECTED_ARMS = 20
 
 
 def arms_guard(ran):
@@ -102,6 +110,8 @@ def step_if(marker):
 
 BLOCKS = {n: block(n) for n in ("validate", "claim", "announce", "result", "publish", "red")}
 IFS = {n: step_if("# BEGIN " + n) for n in BLOCKS}
+# Not a step of run_job: arm G runs it on its own, in a real git clone.
+ANNOTATION = block("annotation")
 
 
 def sink_if(name):
@@ -114,9 +124,10 @@ def sink_if(name):
 # The sinks' own `if:`, read from the workflow. Their non-announce conjuncts are configuration, held true here.
 SINKS = {n: sink_if(n) for n in ("Post to Slack", "Send to the cross-org feed")}
 
-for tool in ("bash",):
+for tool in ("bash", "git", "ssh-keygen"):
     try:
-        subprocess.run([tool, "--version"], capture_output=True, check=True)
+        subprocess.run([tool, "--version"] if tool != "ssh-keygen" else [tool, "-?"], capture_output=True,
+                       check=tool != "ssh-keygen")
     except (OSError, subprocess.CalledProcessError) as err:
         measurement_failed("%s is not usable: %s" % (tool, err))
 
@@ -161,7 +172,7 @@ ALL = ("validate", "claim", "announce", "result", "publish", "red")
 
 
 def run_job(blocks, ifs, gen, notes, steps=ALL, existing=None,
-            prev="1.2.2", log_text=None, announce="auto", race_body=None, create_error=None):
+            prev="1.2.2", log_text=None, announce="auto", race_body=None, create_error=None, annotation=None):
     """Run the workflow's blocks in order. Returns dict: red, body, calls, outputs, summary, sinks."""
     ifs_sinks = ifs.get("_sinks", SINKS)
     with tempfile.TemporaryDirectory() as work:
@@ -177,6 +188,8 @@ def run_job(blocks, ifs, gen, notes, steps=ALL, existing=None,
             open(os.path.join(work, ".release-notes", "notes.md"), "w").write(notes)
         if log_text is not None:
             open(os.path.join(runner_temp, "gen.log"), "w").write(log_text)
+        if annotation is not None:
+            open(os.path.join(work, ".release-notes", "annotation.txt"), "w").write(annotation)
         calls, body = os.path.join(work, "calls.log"), os.path.join(work, "body.out")
         open(calls, "w").close()
         outputs = {"gen": {"outcome": gen}}
@@ -220,7 +233,7 @@ def run_job(blocks, ifs, gen, notes, steps=ALL, existing=None,
                 "summary": open(summary).read() if os.path.exists(summary) else "", "sinks": sinks}
 
 
-def arms(blocks=BLOCKS, ifs=IFS, steps=ALL):
+def arms(blocks=BLOCKS, ifs=IFS, steps=ALL, annotation_block=None):
     res = {}
     run = lambda **kw: run_job(blocks, ifs, **dict({"steps": steps}, **kw))
 
@@ -346,7 +359,99 @@ def arms(blocks=BLOCKS, ifs=IFS, steps=ALL):
             r = run(gen="failure", notes=None, announce=val, **kw)
             check("A7 fallback", r["outputs"]["result"].get("ok") == "fallback" and none(r),
                   "announce=%s %s: a fallback run must announce nothing: %r" % (val, label, r["sinks"]))
+
+    # Arm T: the tag's message leads a fallback body, and only a fallback body.
+    r = run(gen="failure", notes=None, annotation=TAG_MESSAGE)
+    b = r["body"] or ""
+    check("T tag message", TAG_MESSAGE.strip() in b, "the message must be in the body: %r" % b)
+    # find, not index: a mutant that removes one of the three must fail this check, not crash the suite.
+    at = [b.find(x) for x in (TAG_MESSAGE.strip(), "- Version: 1.2.3", SUBJECTS.strip())]
+    check("T tag message", -1 not in at and at == sorted(at),
+          "order: message, then the facts, then the subjects: %r" % b)
+    check("T tag message", "compare/1.2.2...1.2.3" in b, "the range link stays")
+    check("T tag message", r["red"] and r["outputs"]["result"].get("ok") == "fallback", "still a fallback, still red")
+    r2 = run(gen="success", notes=NOTES, existing=b, steps=("claim",))
+    check("T tag message", r2["outputs"]["claim"].get("claimed") == "true", "a re-run must still reclaim it")
+    for label, ann in (("empty", ""), ("whitespace", " \n\n")):
+        r = run(gen="failure", notes=None, annotation=ann)
+        check("T tag message", "**demo-chart** 1.2.3\n\n- Version: 1.2.3" in (r["body"] or ""),
+              "%s message: the body is the subjects-only fallback: %r" % (label, r["body"]))
+    r = run(gen="success", notes=NOTES, annotation=TAG_MESSAGE)
+    check("T tag message", r["body"] == "<!-- krateo-release-notes -->\n\n" + NOTES, "generated notes stay as written")
+
+    # Arm G: the annotation block against real git.
+    for c, d in tag_message_cases(annotation_block or ANNOTATION):
+        check("G tag message read", c, d)
     return res
+
+
+TAG_MESSAGE = "Widgets are round now.\nThis is the second line of the same paragraph.\n\n- Set `shape: square` to keep the old look.\n"
+GIT_ENV = dict(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid", GIT_COMMITTER_NAME="t",
+               GIT_COMMITTER_EMAIL="t@example.invalid", GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0", LC_ALL="C")
+
+
+def git(cwd, *args, env=None, check=True):
+    r = subprocess.run(["git"] + list(args), cwd=cwd, env=env, capture_output=True, text=True)
+    if check and r.returncode != 0:
+        measurement_failed("fixture: git %s failed: %s" % (" ".join(args), r.stderr.strip()))
+    return r.stdout.strip()
+
+
+def read_tag(block_text, kind, message=None):
+    """Make an origin with tag 1.2.3, clone it the way actions/checkout does on a tag push (all tags, then the tag
+    re-fetched as +<commit>:refs/tags/1.2.3), run the block in the clone, return (annotation.txt, leftover refs)."""
+    with tempfile.TemporaryDirectory() as work:
+        env = dict(os.environ, HOME=work, **GIT_ENV)
+        origin, clone = os.path.join(work, "origin"), os.path.join(work, "clone")
+        os.makedirs(origin)
+        git(origin, "init", "-q", env=env)
+        open(os.path.join(origin, "f"), "w").write("x\n")
+        git(origin, "add", "f", env=env)
+        git(origin, "commit", "-q", "-m", "feat: the thing", env=env)
+        if kind == "signed":
+            key = os.path.join(work, "key")
+            r = subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key], capture_output=True)
+            if r.returncode != 0:
+                measurement_failed("fixture: ssh-keygen failed")
+            git(origin, "-c", "gpg.format=ssh", "-c", "user.signingkey=" + key, "tag", "-s", "1.2.3", "-m", message, env=env)
+            if "SSH SIGNATURE" not in git(origin, "cat-file", "tag", "1.2.3", env=env):
+                measurement_failed("fixture: the signed tag carries no SSH signature")
+        elif kind == "annotated":
+            git(origin, "tag", "-a", "1.2.3", "-m", message, env=env)
+        elif kind == "lightweight":
+            git(origin, "tag", "1.2.3", env=env)
+        commit = git(origin, "rev-parse", "HEAD", env=env)
+        os.makedirs(os.path.join(clone, ".release-notes"))
+        git(clone, "init", "-q", env=env)
+        git(clone, "remote", "add", "origin", origin, env=env)
+        git(clone, "fetch", "-q", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*", env=env)
+        if kind == "no remote tag":
+            git(clone, "update-ref", "refs/tags/1.2.3", commit, env=env)
+        else:
+            git(clone, "fetch", "-q", "--no-tags", "origin", "+%s:refs/tags/1.2.3" % commit, env=env)
+        if git(clone, "cat-file", "-t", "refs/tags/1.2.3", env=env) != "commit":
+            measurement_failed("fixture: the clone's tag is not lightweight, so it does not reproduce actions/checkout")
+        r = subprocess.run(["bash", "-c", "set -euo pipefail\n" + block_text], cwd=clone,
+                           env=dict(env, TAG="1.2.3"), capture_output=True, text=True)
+        out = open(os.path.join(clone, ".release-notes", "annotation.txt")).read() \
+            if os.path.exists(os.path.join(clone, ".release-notes", "annotation.txt")) else None
+        left = git(clone, "for-each-ref", "refs/release-notes/", env=env)
+        return r.returncode, out, left
+
+
+def tag_message_cases(block_text):
+    out = []
+    for kind, message, want in (("annotated", TAG_MESSAGE, TAG_MESSAGE),
+                                ("annotated", "\n\n" + TAG_MESSAGE + "\n\n", TAG_MESSAGE),
+                                ("signed", TAG_MESSAGE, TAG_MESSAGE),
+                                ("annotated", "1.2.3", ""),
+                                ("lightweight", None, ""),
+                                ("no remote tag", None, "")):
+        rc, got, left = read_tag(block_text, kind, message)
+        out.append((rc == 0, "%s %r: the block must exit 0, got %d" % (kind, message, rc)))
+        out.append((got == want, "%s %r: annotation.txt %r, want %r" % (kind, message, got, want)))
+        out.append((left == "", "%s: the scratch ref must be deleted, left %r" % (kind, left)))
+    return out
 
 
 def structure():
@@ -401,8 +506,10 @@ if not GATE_RE.search(BLOCKS["result"]):
     measurement_failed("the success gate in the result block was not found; mutants cannot be built")
 
 
-def mutant(name, blocks=None, ifs=None, steps=None, expect=()):
+def mutant(name, blocks=None, ifs=None, steps=None, expect=(), annotation_block=None):
     kw = {}
+    if annotation_block is not None:
+        kw["annotation_block"] = annotation_block
     if blocks is not None:
         kw["blocks"] = blocks
     if ifs is not None:
@@ -443,10 +550,19 @@ if RACE not in BLOCKS["claim"] or SKIP_WARN not in BLOCKS["claim"]:
 race_unhandled = dict(BLOCKS, claim=BLOCKS["claim"].replace(RACE, "elif false; then"))
 race_everything = dict(BLOCKS, claim=BLOCKS["claim"].replace(RACE, "elif true; then"))
 skip_notice = dict(BLOCKS, claim=BLOCKS["claim"].replace(SKIP_WARN, 'echo "::notice::release $TAG $WHY'))
+no_message = dict(BLOCKS, result=BLOCKS["result"].replace("cat .release-notes/annotation.txt", "true"))
+FETCH = 'git fetch --quiet --no-tags origin "+refs/tags/$TAG:$ANN_REF" 2>/dev/null'
+local_tag = ANNOTATION.replace(FETCH, 'git update-ref "$ANN_REF" "refs/tags/$TAG"')
+with_sig = ANNOTATION.replace('"${ANN_FULL%"$ANN_SIG"}"', '"$ANN_FULL"')
+if no_message == BLOCKS or local_tag == ANNOTATION or with_sig == ANNOTATION:
+    measurement_failed("the tag-message handling was not found; its mutants cannot be built")
 allgood = all([
     mutant("the create race is not handled", blocks=race_unhandled, expect=("R",)),
     mutant("every create refusal is a race", blocks=race_everything, expect=("R",)),
     mutant("the skip is only a notice", blocks=skip_notice, expect=("W",)),
+    mutant("tag message left out of the body", blocks=no_message, expect=("T",)),
+    mutant("tag message read from the local tag", annotation_block=local_tag, expect=("G",)),
+    mutant("tag message keeps the signature", annotation_block=with_sig, expect=("G",)),
     mutant("notice published in the body", blocks=kept, expect=("N",)),
     mutant("notice % not escaped", blocks=unescaped, expect=("N",)),
     mutant("notices not capped", blocks=uncapped, expect=("N",)),
