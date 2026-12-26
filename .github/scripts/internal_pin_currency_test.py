@@ -8,6 +8,9 @@ pinned and the expected SHA; a current pin passes whatever the leaf's history (t
 only the first counts); a malformed or missing pin is UNCHECKABLE (exit 2), never STALE or current; the deadlock arm
 (a PR that changes a leaf and leaves the pin stale is not failed, and the gate workflow has no pull_request trigger);
 an empty or odd API response is UNCHECKABLE; and this repository's own files contain a pin the scan can see.
+Composite actions (#184): a pin at a later commit holding the newest change passes; a pin before it is STALE (the
+must-fail arm); a pin at the newest change asks no ancestry; an unreadable ancestry is UNCHECKABLE; the compare
+statuses map as documented; a workflow pin keeps strict equality; and the real tree has action pins to check.
 """
 import contextlib
 import importlib.util
@@ -36,7 +39,7 @@ LEAF = "chart-images.yaml"
 CALL = "    uses: krateo-platformops/.github/.github/workflows/%s@%s # main 2026-12-06"
 
 # The number of arms this suite runs; a suite that silently drops an arm looks like one that passed (arms guard).
-EXPECTED_ARMS = 9
+EXPECTED_ARMS = 16
 ran = 0
 failures = []
 
@@ -59,10 +62,10 @@ def tree(line, extra=None):
     return d
 
 
-def go(root, newest, event=""):
+def go(root, newest, event="", contains=None):
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
-        rc = C.run(root, newest, event)
+        rc = C.run(root, newest, event, contains)
     return rc, buf.getvalue()
 
 
@@ -123,6 +126,65 @@ real, nfiles = C.scan(ROOT)
 arm("USES matches internal_pins.py's, and the real tree has a pin to check",
     C.USES.pattern == P.USES.pattern and C.SHA.pattern == P.SHA.pattern and any(l == LEAF for _, l, _ in real),
     "pins=%r" % real)
+
+# 9-15. composite actions (#184 (a)): the newest commit touching the action's directory must be the pin or an ancestor
+# of it. LATER is a main commit after NEW that did not touch the action; the fake ancestry knows NEW <= LATER only.
+LATER = "2" * 40
+ACT = "chart-push"
+ACALL = "        uses: krateo-platformops/.github/.github/actions/%s@%s # main 2026-11-18"
+
+
+def holds(ref, sha):
+    """The fake ancestry: a commit holds itself, and LATER holds NEW."""
+    return ref == sha or (ref, sha) == (LATER, NEW)
+
+
+def never(ref, sha):
+    raise AssertionError("ancestry asked for %s...%s" % (sha, ref))
+
+
+rc, out = go(tree(ACALL % (ACT, LATER)), serves(NEW), contains=holds)
+arm("an action pinned at a later commit that holds the newest change to it is current",
+    rc == 0 and "1 action" in out and "0 stale, 0 uncheckable" in out, "rc=%s %s" % (rc, out))
+
+rc, out = go(tree(ACALL % (ACT, OLD)), serves(NEW), contains=holds)
+arm("MUST FAIL: an action pinned before the newest change to it is STALE, naming the action, pin, expected and path",
+    rc == 1 and "STALE" in out and "actions/" + ACT in out and OLD in out and NEW in out
+    and ".github/actions/" + ACT in out, "rc=%s %s" % (rc, out))
+
+rc, out = go(tree(ACALL % (ACT, NEW)), serves(NEW), contains=never)
+arm("an action pinned at the newest change itself is current without asking the ancestry", rc == 0, "rc=%s %s" % (rc, out))
+
+
+def broken(ref, sha):
+    return C.parse_compare({"message": "Not Found"})
+
+
+res = {k: go(tree(ACALL % (ACT, LATER)), serves(NEW), contains=v) for k, v in
+       {"compare failed": broken, "no ancestry given": None}.items()}
+arm("an ancestry that cannot be read is UNCHECKABLE, never current or stale",
+    all(rc == 2 and "UNCHECKABLE" in out and "STALE" not in out for rc, out in res.values()),
+    repr({k: v[0] for k, v in res.items()}))
+
+statuses = {"identical": True, "ahead": True, "behind": False, "diverged": False}
+got = {s: C.parse_compare({"status": s}) for s in statuses}
+odd = []
+for body in ({"status": "unknown"}, {}, [], None):
+    try:
+        C.parse_compare(body)
+        odd.append(body)
+    except LookupError:
+        pass
+arm("the compare answer: identical/ahead hold, behind/diverged do not, anything else is an error",
+    got == statuses and not odd, "got=%r odd=%r" % (got, odd))
+
+rc, out = go(tree(CALL % (LEAF, LATER)), serves(NEW), contains=lambda ref, sha: True)
+arm("a WORKFLOW pin is still compared by equality: a descendant of its newest commit is STALE",
+    rc == 1 and "STALE" in out, "rc=%s %s" % (rc, out))
+
+arm("the real tree has an internal action pin the scan can see",
+    any(l == "actions/" + ACT for _, l, _ in real) and any(l.startswith("actions/") and l != "actions/" + ACT
+                                                          for _, l, _ in real), "pins=%r" % real)
 
 print("arms: %d of %d" % (ran, EXPECTED_ARMS))
 if ran != EXPECTED_ARMS:
