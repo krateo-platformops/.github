@@ -65,7 +65,7 @@ jobs:
 
       - name: Chart version guard
         id: guard
-        uses: krateo-platformops/.github/.github/actions/chart-version-guard@88eaff13555233606da5ff3ff3bfed8f534436ce # main 2026-11-18
+        uses: krateo-platformops/.github/.github/actions/chart-version-guard@1b8c3c486b84be21d23fe2835e11b6b2e77414d8 # main 2026-12-06
 
       - name: Check every chart version against the registry
         env:
