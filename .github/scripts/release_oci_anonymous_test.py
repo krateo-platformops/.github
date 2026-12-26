@@ -118,7 +118,8 @@ while [ $# -gt 0 ]; do
   case "$1" in
     -o) out="$2"; shift 2 ;;
     -u) authed=1; shift 2 ;;
-    -H) case "$2" in Authorization:*|authorization:*) authed=1 ;; esac; shift 2 ;;
+    -H) hv="$2"; case "$hv" in @*) hv="$(cat "${hv#@}" 2>/dev/null)" ;; esac
+        case "$hv" in Authorization:*|authorization:*) authed=1 ;; esac; shift 2 ;;
     -w|-m|--max-time) shift 2 ;;
     -sS|-s|-S|-f|-fsSL) shift ;;
     *) url="$1"; shift ;;

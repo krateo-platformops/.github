@@ -812,7 +812,7 @@ jobs:
   # Nested rather than inlined so the check has ONE definition shared with the PR-time caller.
   verify-images:
     needs: [mode]
-    uses: krateo-platformops/.github/.github/workflows/chart-images.yaml@f1bff186485506458ae8d28801ceacd8e4079a6f # main 2026-12-24
+    uses: krateo-platformops/.github/.github/workflows/chart-images.yaml@51ac4a39a52989c5bc95c00f2b37971e103202a4 # main 2026-12-26
     permissions:
       contents: read
       packages: read
@@ -960,7 +960,7 @@ jobs:
         uses: krateo-platformops/.github/.github/actions/chart-version-guard@1b8c3c486b84be21d23fe2835e11b6b2e77414d8 # main 2026-12-06
 
       - name: Helm setup
-        uses: azure/setup-helm@dda3372f752e03dde6b3237bc9431cdc2f7a02a2 # v5.0.0
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: v3.19.0
 
@@ -1085,6 +1085,58 @@ jobs:
             echo "::error::no first-class charts found"; exit 1
           fi
           echo "First-class charts: ${charts[*]}"
+
+          # BEGIN chart metadata warnings (.github/scripts/release_oci_chart_metadata_test.py runs it as written)
+          # Every first-class chart's Chart.yaml points at this organisation, not at its predecessor (.github#11):
+          #   - `icon`, when set, is served from a COMMIT of krateo-platformops or krateo-blueprints:
+          #     https://raw.githubusercontent.com/<org>/<repo>/<40-hex commit>/<path>. A branch such as /main/ lets
+          #     the picture change under a published version. The unhyphenated krateoplatformops reaches either a
+          #     transfer alias or a different repository of the same name, so it is not accepted either.
+          #   - `home` and each `sources` entry do not name krateoplatformops.
+          # Only these fields are read: a comment or a description that cites the old name is not a finding.
+          # A chart without an icon is not a finding here (the krateo-blueprints index gate owns that rule).
+          # WARNINGS ONLY for now: no finding fails a release. Setting chart_metadata_enforce=true makes each finding
+          # an error and fails the job before anything is packaged.
+          chart_metadata_enforce=false
+          meta_found=0
+          meta_icon_re='^https://raw\.githubusercontent\.com/(krateo-platformops|krateo-blueprints)/[a-z0-9._-]+/[0-9a-f]{40}/[^[:space:]]+$'
+          meta_report() {
+            meta_found=$((meta_found + 1))
+            if [ "${chart_metadata_enforce}" = "true" ]; then
+              echo "::error file=${1#./}::$2"
+            else
+              echo "::warning file=${1#./}::$2 This is a warning for now; a later release of this workflow fails on it."
+            fi
+          }
+          for d in "${charts[@]}"; do
+            meta_cy="${d}/Chart.yaml"
+            if ! yq -e 'tag == "!!map"' "${meta_cy}" >/dev/null 2>&1; then
+              meta_report "${meta_cy}" "${d}: Chart.yaml could not be read as a map, so its icon, home and sources were not checked."
+              continue
+            fi
+            meta_name="$(yq -r '.name // ""' "${meta_cy}" 2>/dev/null || true)"
+            meta_name="${meta_name:-${d}}"
+            meta_icon="$(yq -r '.icon // ""' "${meta_cy}" 2>/dev/null || true)"
+            if [ -n "${meta_icon}" ] && ! [[ "${meta_icon,,}" =~ ${meta_icon_re} ]]; then
+              meta_report "${meta_cy}" "${meta_name}: icon '${meta_icon}' is not served from a commit of krateo-platformops or krateo-blueprints. Use https://raw.githubusercontent.com/<org>/<repo>/<40-hex commit>/<path>, for example https://raw.githubusercontent.com/krateo-platformops/.github/f3ec1b9a1b91c76c58a4957a17c19a72c1e852f1/brand/logo.svg."
+            fi
+            meta_home="$(yq -r '.home // ""' "${meta_cy}" 2>/dev/null || true)"
+            if [[ "${meta_home,,}" == *krateoplatformops* ]]; then
+              meta_report "${meta_cy}" "${meta_name}: home '${meta_home}' names krateoplatformops, the predecessor organisation. Point it at krateo-platformops or krateo-blueprints."
+            fi
+            while IFS= read -r meta_src; do
+              if [[ "${meta_src,,}" == *krateoplatformops* ]]; then
+                meta_report "${meta_cy}" "${meta_name}: sources entry '${meta_src}' names krateoplatformops, the predecessor organisation. Point it at krateo-platformops or krateo-blueprints."
+              fi
+            done < <(yq -r '(.sources // []) | .. | select(tag == "!!str")' "${meta_cy}" 2>/dev/null || true)
+          done
+          if [ "${chart_metadata_enforce}" = "true" ]; then
+            echo "chart metadata: ${#charts[@]} chart(s) checked, ${meta_found} finding(s)"
+            if [ "${meta_found}" -ne 0 ]; then exit 1; fi
+          else
+            echo "chart metadata: ${#charts[@]} chart(s) checked, ${meta_found} finding(s), reported as warnings only"
+          fi
+          # END chart metadata warnings
 
           # BEGIN values_schema_strip refusal (.github/scripts/release_oci_values_schema_strip_test.py runs it as written)
           # values_schema_strip (see the header) is refused for a blueprint, BEFORE any chart is touched: core-provider
@@ -1966,8 +2018,11 @@ jobs:
           export LC_ALL=C
           # BEGIN repository visibility check (.github/scripts/release_oci_anonymous_test.py runs it, and deletes it)
           tmp="$(mktemp -d)"
+          # The token goes to curl from a file, never on its command line (readable in /proc by every process in
+          # the job; chart-push's push_test.py part 3 refuses that form).
+          ( umask 077; printf 'Authorization: Bearer %s\n' "${GH_TOKEN}" > "${tmp}/auth.h" )
           code="$(curl -sS -m 30 -o "${tmp}/repo.json" -w '%{http_code}' \
-            -H "Authorization: Bearer ${GH_TOKEN}" -H 'Accept: application/vnd.github+json' \
+            -H @"${tmp}/auth.h" -H 'Accept: application/vnd.github+json' \
             "${GITHUB_API_URL:-https://api.github.com}/repos/${GITHUB_REPOSITORY}" || true)"
           code="${code:-000}"
           priv="$(jq -r 'if (.private | type) == "boolean" then (.private | tostring) else "" end' "${tmp}/repo.json" 2>/dev/null || true)"
@@ -2044,8 +2099,9 @@ jobs:
               esac
               return 0
             fi
+            ( umask 077; printf 'Authorization: Bearer %s\n' "${tok}" > "${tmp}/man-auth.h" )
             ms="$(curl -sS -m 30 -o "${tmp}/man.json" -w '%{http_code}' \
-              -H "Authorization: Bearer ${tok}" \
+              -H @"${tmp}/man-auth.h" \
               -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
               -H 'Accept: application/vnd.oci.image.index.v1+json' \
               "https://${reg_host}/v2/${path}/manifests/${ref}" || true)"
@@ -2173,7 +2229,7 @@ jobs:
       INDEX_CHARTS_JSON: ${{ needs.package-and-push.outputs.index_charts }}
     steps:
       - name: Helm setup
-        uses: azure/setup-helm@dda3372f752e03dde6b3237bc9431cdc2f7a02a2 # v5.0.0
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: v3.19.0
       - name: Registry login

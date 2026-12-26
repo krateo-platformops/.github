@@ -1,0 +1,39 @@
+# NOT reusable: this repo's own check of its root Markdown files (CONTRIBUTING.md and the other root *.md), which no
+# other check reads. .github/scripts/root_md.py: relative links resolve inside the repository, and lint-docs' ban on
+# the predecessor organisations holds, with its allow-banned marker (the ban is read out of lint-docs.yaml, so the
+# two agree). .github/scripts/root_md_test.py first proves the check can fail: planted defects on throwaway trees,
+# then mutants of the checker, each of which must make an arm fail.
+name: test-root-md
+
+on:
+  pull_request:
+    paths:
+      - "*.md"
+      - ".github/scripts/root_md.py"
+      - ".github/scripts/root_md_test.py"
+      - ".github/workflows/test-root-md.yaml"
+      - ".github/workflows/lint-docs.yaml"
+  push:
+    branches:
+      - main
+    paths:
+      - "*.md"
+      - ".github/scripts/root_md.py"
+      - ".github/scripts/root_md_test.py"
+      - ".github/workflows/test-root-md.yaml"
+      - ".github/workflows/lint-docs.yaml"
+
+permissions:
+  contents: read
+
+jobs:
+  test-root-md:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: the check fails on planted defects and catches its mutants
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -I .github/scripts/root_md_test.py .
+      - name: the root Markdown files have no broken relative link and no banned reference
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -I .github/scripts/root_md.py .
