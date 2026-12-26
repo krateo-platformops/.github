@@ -28,7 +28,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          fetch-depth: 0   # tags, for the timestamp-freshness warning
+          fetch-depth: 0   # each docs file's last commit (timestamp freshness), and tags
       - name: Enforce the Krateo Documentation Standard
         env:
           DOCS_DIR: ${{ inputs.docs_dir }}
@@ -125,15 +125,26 @@ jobs:
 
           md_files = list(DOCS.rglob("*.md")) if DOCS.is_dir() else []
           md_files += [d/"README.md" for d in exdirs if (d/"README.md").is_file()]
-          latest_tag_date = None
-          try:
-              tag = subprocess.run(["git","describe","--tags","--abbrev=0"],
-                                   capture_output=True, text=True).stdout.strip()
-              if tag:
-                  iso = subprocess.run(["git","log","-1","--format=%cI",tag],
-                                       capture_output=True, text=True).stdout.strip()
-                  if iso: latest_tag_date = datetime.datetime.fromisoformat(iso)
-          except Exception: pass
+          # Timestamp freshness. `timestamp` is the date of a doc's last substantive review (DOCS-STANDARD.md),
+          # so a top-level docs file whose OWN last commit falls on a later date than its stamp changed after it was
+          # last reviewed: a warning. Compared by calendar date (the stamp's date as written, the commit's date in
+          # its committer's time zone), because stamps are usually bare dates and an author who stamps the day they
+          # edit is current. A new release tag does not re-arm it.
+          def git(*args):
+              try:
+                  return subprocess.run(["git", *args], capture_output=True, text=True).stdout.strip()
+              except Exception:
+                  return ""
+          has_git = git("rev-parse", "--is-inside-work-tree") == "true"
+          # Only decides whether an unreadable timestamp is an error, as it was before: in a repository with no
+          # release tag it is a warning, so this rule turns no repository red.
+          tagged = has_git and bool(git("describe", "--tags", "--abbrev=0"))
+          if not has_git:
+              warns.append("no git history here, so no timestamp was compared with its file's last commit")
+
+          def last_commit_day(path):
+              iso = git("log", "-1", "--format=%cI", "--", str(path))
+              return datetime.datetime.fromisoformat(iso).date() if iso else None
 
           for f in md_files:
               fm, text = frontmatter(f)
@@ -153,21 +164,17 @@ jobs:
               for k in ("title","description"):
                   if not fm.get(k): errors.append(f"{rel}: frontmatter '{k}' missing/empty")
               ts = fm.get("timestamp","")
-              if ts and latest_tag_date:
+              if ts:
                   try:
-                      tsd = datetime.datetime.fromisoformat(ts.replace("Z","+00:00"))
-                      # Normalize both sides to tz-aware (assume UTC) so a bare-date timestamp
-                      # (offset-naive) never trips a naive-vs-aware TypeError against the git-tag
-                      # date (offset-aware, from %cI). TypeError is now caught defensively too.
-                      if tsd.tzinfo is None:
-                          tsd = tsd.replace(tzinfo=datetime.timezone.utc)
-                      cmp_tag = latest_tag_date
-                      if cmp_tag.tzinfo is None:
-                          cmp_tag = cmp_tag.replace(tzinfo=datetime.timezone.utc)
-                      if f.parent == DOCS and tsd < cmp_tag:
-                          warns.append(f"{rel}: timestamp {ts} predates the latest release tag (review for drift)")
+                      stamp_day = datetime.datetime.fromisoformat(ts.replace("Z","+00:00")).date()
                   except (ValueError, TypeError):
-                      errors.append(f"{rel}: timestamp not ISO 8601")
+                      (errors if tagged else warns).append(f"{rel}: timestamp not ISO 8601")
+                  else:
+                      day = last_commit_day(f) if has_git and f.parent == DOCS else None
+                      if day is not None and day > stamp_day:
+                          warns.append(f"{rel}: timestamp {ts} is older than this file's last commit "
+                                       f"({day.isoformat()}): it changed after its last review. Review it, then "
+                                       f"move the timestamp")
 
               # 4. relative links resolve
               for m in re.finditer(r"\[[^\]]*\]\(([^)#\s]+)(?:#[^)]*)?\)", text):
