@@ -38,7 +38,7 @@ No file is ever absent and no repo adds to the **core** set (extra concept files
 allowed *under* `docs/` subdirs — `docs/crds/`, `docs/decisions/` — and are linked from
 `index.md`; the core nine never change). A file with nothing to say says so in one
 honest line under valid frontmatter — e.g. sse-proxy's `api.md`: "This service exposes
-no public API; it proxies SSE streams. See [overview](./overview.md)." — so a reader
+no public API; it proxies SSE streams. See `[overview](./overview.md)`." — so a reader
 (or agent) learns the fact instead of wondering whether the doc is missing.
 
 ### The same file, per repo kind
