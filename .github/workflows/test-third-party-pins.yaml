@@ -1,0 +1,31 @@
+# NOT reusable: this repo's own check that every third-party action it uses is pinned by commit with its version
+# as the comment (.github/scripts/third_party_pins.py, #192). A caller that pins one of these reusables by commit
+# freezes only that file's text; a third-party tag inside it still moves under the caller. The script's self-test
+# plants floating forms and must refuse each, and its control scans a tree with one floating use and must exit 1.
+# Dependabot (.github/dependabot.yml) proposes the updates, so a pin does not age into a deprecated runtime.
+name: test-third-party-pins
+
+on:
+  pull_request:
+    paths:
+      - ".github/**"
+      - "workflow-templates/**"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/**"
+      - "workflow-templates/**"
+
+permissions:
+  contents: read
+
+jobs:
+  third-party-pins:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Every third-party uses is a 40-hex commit with its version
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -I .github/scripts/third_party_pins.py .

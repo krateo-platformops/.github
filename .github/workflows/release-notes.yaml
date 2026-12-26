@@ -41,8 +41,9 @@
 # the release would leave a tag with no release, which is worse than a release with a thin body.
 #
 # WHAT A FAILED GENERATION PUBLISHES, AND WHAT IT DOES TO THE RUN. The release body is public. It
-# carries only facts this workflow already has in hand (the version, the chart, the commit range and
-# the commit subjects) and never a sentence about tooling, limits or quotas: a release page is not the
+# carries only facts this workflow already has in hand (the version, the chart, the commit range, the
+# commit subjects and, when the tag is annotated, the tag's own message, first) and never a sentence about
+# tooling, limits or quotas: a release page is not the
 # place to apologise for our CI, and one was (azuredevops-provider-kog chart 0.22.0). The reason goes
 # to the run's annotations, which only people with access to the run see. The visibility lives in the
 # last step instead: when the body is the fallback, the run ENDS RED, so a thin body cannot go
@@ -219,7 +220,7 @@ jobs:
 
       - name: Checkout
         if: steps.gate.outputs.run == 'true'
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           fetch-depth: 0 # the previous-tag walk needs history, not a shallow tip
 
@@ -315,6 +316,29 @@ jobs:
           git log --no-merges --format='- %s' "$RANGE" > .release-notes/subjects.txt || true
           git diff --stat "$RANGE" 2>/dev/null | tail -40 > .release-notes/stat.txt || true
           touch .release-notes/stat.txt
+          # BEGIN annotation
+          # The tag's own message, which the fallback body leads with (#97): many repos write their release
+          # notes there. It is read from the REMOTE tag, not the local one: on a tag push actions/checkout
+          # re-fetches the tag as `+<commit>:refs/tags/<tag>`, which replaces an annotated tag with a lightweight
+          # one in this checkout (measured on oasgen-provider 1.24.0), so `refs/tags/$TAG` has no message here.
+          # The message is %(contents) with git's own %(contents:signature) cut off its end, so a signed tag's
+          # signature block is never published (%(contents:subject) would fold a wrapped first paragraph into
+          # one line). Leading and trailing blank lines are dropped. A lightweight tag, an empty message, a
+          # message that is only the tag's name, or a fetch that fails leaves the file empty, and the fallback
+          # is subjects-only as before.
+          : > .release-notes/annotation.txt
+          ANN_REF=refs/release-notes/annotation
+          if git fetch --quiet --no-tags origin "+refs/tags/$TAG:$ANN_REF" 2>/dev/null \
+             && [ "$(git cat-file -t "$ANN_REF" 2>/dev/null)" = tag ]; then
+            ANN_FULL=$(git for-each-ref --format='%(contents)' "$ANN_REF" || true)
+            ANN_SIG=$(git for-each-ref --format='%(contents:signature)' "$ANN_REF" || true)
+            printf '%s\n' "${ANN_FULL%"$ANN_SIG"}" \
+              | awk 'NF { if (n) for (i = 0; i < b; i++) print ""; b = 0; n = 1; print; next } { b++ }' \
+              > .release-notes/annotation.txt || : > .release-notes/annotation.txt
+            if [ "$(tr -d '[:space:]' < .release-notes/annotation.txt)" = "$TAG" ]; then : > .release-notes/annotation.txt; fi
+          fi
+          git update-ref -d "$ANN_REF" 2>/dev/null || true
+          # END annotation
 
       # Read and Write ONLY, and no Bash: see the header. The log is read from a file rather than
       # interpolated into the prompt, so a commit body cannot break out of a quoting context, and an
@@ -542,9 +566,15 @@ jobs:
           else
             RANGE_LINK="[commits up to $TAG]($SERVER_URL/$REPO/commits/$TAG)"
           fi
+          # The tag's message, when it has one, is the body's main content (#97), ahead of the facts. It is
+          # the maintainer's own text, published as written, as the commit subjects below are.
           { echo "<!-- krateo-release-notes:fallback -->"
             echo "**${REPO##*/}** $TAG"
             echo
+            if [ -f .release-notes/annotation.txt ] && grep -q '[^[:space:]]' .release-notes/annotation.txt; then
+              cat .release-notes/annotation.txt
+              echo
+            fi
             echo "- Version: $TAG"
             echo "- Changes: $RANGE_LINK"
             echo
