@@ -68,6 +68,32 @@ jobs:
         # packages, never the repo's files these exceptions name.
         id: trivyignore
         run: if [ -f .trivyignore.yaml ]; then echo "file=.trivyignore.yaml" >> "$GITHUB_OUTPUT"; fi
+      - &chart_stamp
+        name: Stamp the chart version placeholders, so Trivy can render the charts
+        if: ${{ env.OWN_JOB == 'true' && success() || inputs.runner != 'ubuntu-latest' && !cancelled() }}
+        # A chart that ships `version: CHART_VERSION` (release-oci stamps it at release time) has no valid
+        # semver version, so Trivy's helm scanner cannot render it: it logs "Failed to render Chart files",
+        # scans none of that chart's templates, and the job passes with "0 misconfigurations" that mean "not
+        # scanned" (#227). This is the stamp the image gate applies off a tag (chart-images.yaml): CHART_VERSION
+        # and SOURCE_REF become 0.0.0 in every tracked Chart.yaml that holds one. In place and only for the
+        # Trivy steps: the step after the Trivy gate puts these files back, so gitleaks, the chart checks and
+        # the SBOM see the files as checked out, in both forms of this workflow. The vulnerability and secret
+        # scans do not depend on rendering, so the gate is unchanged; the misconfiguration scan is report-only.
+        shell: bash
+        run: |
+          set -euo pipefail
+          list="$RUNNER_TEMP/trivy-stamped-charts"
+          : > "$list"
+          while IFS= read -r -d '' f; do
+            grep -Eq 'CHART_VERSION|SOURCE_REF' "$f" || continue
+            # Through a temp file, not sed's in-place flag (GNU-only); cp -p keeps the file's mode.
+            t="$(mktemp "$f.XXXXXX")"
+            cp -p "$f" "$t"
+            sed 's/CHART_VERSION/0.0.0/g; s/SOURCE_REF/0.0.0/g' "$f" > "$t" && mv "$t" "$f" || { rm -f "$t"; echo "::error::could not stamp $f"; exit 1; }
+            printf '%s\0' "$f" >> "$list"
+            echo "stamped for the scan: $f"
+          done < <(git ls-files -z 'Chart.yaml' '**/Chart.yaml')
+          echo "$(tr -cd '\0' < "$list" | wc -c) Chart.yaml file(s) stamped CHART_VERSION/SOURCE_REF -> 0.0.0 for the Trivy scan"
       - &trivy
         name: Trivy (vuln + misconfig + secrets)
         if: ${{ env.OWN_JOB == 'true' && success() || inputs.runner != 'ubuntu-latest' && !cancelled() }}
@@ -104,6 +130,15 @@ jobs:
           severity: CRITICAL
           ignore-unfixed: true
           exit-code: "1"
+      - &chart_unstamp
+        name: Back to the chart versions as checked out
+        if: ${{ env.OWN_JOB == 'true' && success() || inputs.runner != 'ubuntu-latest' && !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          list="$RUNNER_TEMP/trivy-stamped-charts"
+          if [ -s "$list" ]; then xargs -0 git checkout -- < "$list"; fi
+          rm -f "$list"
       # gitleaks-action@v2 charges ORG-owned repos; the gitleaks TOOL is MIT/free. Install the binary
       # and scan in GIT mode (commit history). NOTE: --no-git wrongly scans .git/ pack files as plain
       # data (slow + false positives); git mode on the runner-owned checkout is correct + fast.
@@ -654,9 +689,11 @@ jobs:
           else echo "chart=false" >> "$GITHUB_OUTPUT"; fi
       # On a caller's own runner only: the steps of filesystem, chart and sbom, written there. Each check starts from a clean checkout.
       - *trivy_exceptions
+      - *chart_stamp
       - *trivy
       - *trivy_upload
       - *trivy_gate
+      - *chart_unstamp
       - *gitleaks_version
       - *download_gitleaks
       - *gitleaks
