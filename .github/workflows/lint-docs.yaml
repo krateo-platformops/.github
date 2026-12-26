@@ -51,6 +51,40 @@ jobs:
                        "examples.md":"ExampleIndex","release.md":"Runbook","log.md":"Log"}
           INDEX_TYPES = {"Component","Library","ChartRepo","Agent","McpServer"}
           BANNED = ["krateoplatformops/","github.com/braghettos"]
+          # A document that CITES a banned string (a record of someone else's metadata, a transcript that is the
+          # evidence for a finding) says so on that line: `<!-- lint-docs: allow-banned -->`, with an optional
+          # reason before the `-->`. A marker alone on the line IMMEDIATELY before a code fence covers that one
+          # fenced block. Nothing else is exempt: no file-wide marker, and every exemption is printed as a notice.
+          ALLOW = re.compile(r"<!--\s*lint-docs:\s*allow-banned\b[^>]*-->")
+          FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+          notices = []
+
+          def banned_hits(text):
+              """(line number, banned string, exempt) for every banned string in text."""
+              out, fence, covered, prev_marker = [], None, False, False
+              for n, line in enumerate(text.splitlines(), 1):
+                  m, closing = FENCE.match(line), False
+                  if fence is None and m:
+                      fence, covered = m.group(1), prev_marker
+                  elif fence is not None and m:
+                      bare = line.strip()
+                      closing = set(bare) == {fence[0]} and len(bare) >= len(fence)
+                  exempt = bool(ALLOW.search(line)) or (fence is not None and covered)
+                  for b in BANNED:
+                      if b in line:
+                          out.append((n, b, exempt))
+                  if closing:
+                      fence, covered = None, False
+                  prev_marker = fence is None and ALLOW.fullmatch(line.strip()) is not None
+              return out
+
+          def check_banned(rel, text):
+              for n, b, exempt in banned_hits(text):
+                  if exempt:
+                      notices.append(f"{rel}:{n}: banned reference '{b}' allowed by its lint-docs: allow-banned marker")
+                  else:
+                      errors.append(f"{rel}:{n}: banned reference '{b}' (dead org); if this line cites it rather than "
+                                    f"points at it, mark the line <!-- lint-docs: allow-banned -->")
 
           # 1. core file set
           if not pathlib.Path("README.md").is_file():
@@ -144,15 +178,12 @@ jobs:
                       errors.append(f"{rel}: broken relative link '{target}'")
 
               # 5. dead orgs
-              for b in BANNED:
-                  if b in text:
-                      errors.append(f"{rel}: banned reference '{b}' (dead org)")
+              check_banned(rel, text)
 
           # dead orgs + links in README too
           if pathlib.Path("README.md").is_file():
               text = pathlib.Path("README.md").read_text(encoding="utf-8", errors="replace")
-              for b in BANNED:
-                  if b in text: errors.append(f"README.md: banned reference '{b}' (dead org)")
+              check_banned("README.md", text)
               for m in re.finditer(r"\[[^\]]*\]\(([^)#\s]+)(?:#[^)]*)?\)", text):
                   target = m.group(1)
                   if re.match(r"^[a-z]+://|^mailto:", target): continue
@@ -167,6 +198,7 @@ jobs:
                   if m and not pathlib.Path(m.group(1)).exists():
                       errors.append(f"{DOCS}/llms.txt: entry '{m.group(1)}' does not exist")
 
+          for x in notices: print(f"::notice::{x}")
           for w in warns: print(f"::warning::{w}")
           for e in errors: print(f"::error::{e}")
           print(f"lint-docs: {len(errors)} error(s), {len(warns)} warning(s)")
