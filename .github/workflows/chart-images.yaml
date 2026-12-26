@@ -55,6 +55,15 @@
 #      and not followed by a tag character (so 1.2.3 is not "found" in 1.2.30 or 1.2.3-rc1). A declaration naming
 #      an image the chart no longer references FAILS BY NAME: without this a declaration rots silently when the ref
 #      is bumped inside the template and not in the annotation, and the gate verifies an image nobody deploys.
+#      The same image written another way also counts, and only when the literal search failed (#182), so every
+#      declaration that passed before passes as before: (a) a Docker Hub name in another spelling, one normalisation
+#      applied to both sides (a first component with no '.' or ':' that is not localhost is Docker Hub's; canonical
+#      is docker.io/<namespace>/<repo>, `library/` for a one-component name), so `docker.io/library/busybox@sha256:..`
+#      is found where the render has `busybox@sha256:..`; (b) for a TAG ref, a mapping of the render holding
+#      `repository` and `tag` (and an optional `registry`) that joins, normalised, to the declared ref, which is how
+#      `repository: clickhouse/clickhouse-server` + `tag: 26.10.3.7` is declared as clickhouse/clickhouse-server:26.10.3.7.
+#      Both still require the image in THIS render. What is probed is the declared ref, as written.
+#      Not covered: a {repository, digest} pair, and a ref composed at runtime that is in no render.
 # The annotation is read from the STAMPED copy of Chart.yaml (CHART_VERSION/SOURCE_REF/APP_VERSION substituted), the
 # one that was rendered, so `...:CHART_VERSION` declares the version the render contains. APP_VERSION is stamped only
 # when it resolved; a declared ref that still contains the placeholder is an ERROR (it could only be probed as a
@@ -1211,6 +1220,46 @@ jobs:
                 esac
                 decl_ref_re='^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]+)?(/[a-z0-9]+([._-][a-z0-9]+)*)+(:[A-Za-z0-9_][A-Za-z0-9._-]{0,127}|@sha256:[a-f0-9]{64})$'
                 decl_n=0
+                # #182: ONE normalisation for both sides of rule 3's comparison. A name whose first component has
+                # no '.' or ':' and is not localhost is Docker Hub's (the probe below reads it the same way), and
+                # its canonical spelling is docker.io/<namespace>/<repo>: `library/` for a one-component name, and
+                # index.docker.io or registry-1.docker.io become docker.io. Any other name is left as written.
+                decl_canon() { # $1=ref -> the ref, canonical
+                  local nm="${1%%@*}" sfx
+                  sfx="${1:${#nm}}"
+                  if [[ "${nm##*/}" == *:* ]]; then sfx=":${nm##*:}${sfx}"; nm="${nm%:*}"; fi
+                  if [[ "$nm" == */* ]]; then
+                    case "${nm%%/*}" in
+                      docker.io|index.docker.io|registry-1.docker.io) nm="${nm#*/}" ;;
+                      *.*|*:*|localhost) printf '%s%s\n' "$nm" "$sfx"; return 0 ;;
+                    esac
+                  fi
+                  case "$nm" in */*) ;; *) nm="library/$nm" ;; esac
+                  printf 'docker.io/%s%s\n' "$nm" "$sfx"
+                }
+                # The spellings a render may use for a Docker Hub image, one per line (none for another registry).
+                decl_spellings() { # $1=ref
+                  local c rest
+                  c="$(decl_canon "$1")"
+                  case "$c" in docker.io/*) rest="${c#docker.io/}" ;; *) return 0 ;; esac
+                  printf '%s\n' "docker.io/$rest" "index.docker.io/$rest" "registry-1.docker.io/$rest" "$rest"
+                  case "$rest" in library/*) printf '%s\n' "${rest#library/}" "docker.io/${rest#library/}" ;; esac
+                }
+                # The same bounded literal search as rule 3 below, for one more spelling.
+                decl_lit() { # $1=ref
+                  awk -v r="$1" 'BEGIN{n=length(r); t="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-"} { s=$0; while ((i=index(s,r))>0) { a=substr(s,i+n,1); b=(i>1)?substr(s,i-1,1):""; if (index(t,a)==0 || a=="") if (b=="" || (index(t,b)==0 && b!="/")) {f=1; exit} s=substr(s,i+1) } } END{exit !f}' "$rendered"
+                }
+                # Every mapping of the render that holds string `repository` and scalar `tag` keys (and an optional
+                # `registry`), joined as [registry/]repository:tag and made canonical, one per line. A render yq
+                # cannot read yields nothing, so the declaration then fails as stale: red, never a silent pass.
+                decl_pairs() {
+                  yq ea -N '.. | select(tag == "!!map" and has("repository") and has("tag")) | select((.repository | tag) == "!!str" and ((.tag | tag) == "!!str" or (.tag | tag) == "!!int" or (.tag | tag) == "!!float")) | [((.registry // "") | tostring), .repository, (.tag | tostring)] | @tsv' "$rendered" 2>/dev/null \
+                    | while IFS=$'\t' read -r p_reg p_repo p_tag; do
+                        [ -n "$p_repo" ] && [ -n "$p_tag" ] || continue
+                        decl_canon "${p_reg:+$p_reg/}$p_repo:$p_tag"
+                      done
+                }
+                decl_pairs_read=""; decl_pairs_cache=""
                 # One record per LINE: a ref cannot contain a newline, so a line-wise read loses nothing.
                 while IFS= read -r decl_line || [ -n "$decl_line" ]; do
                   decl_ref="${decl_line#"${decl_line%%[![:space:]]*}"}"
@@ -1232,8 +1281,26 @@ jobs:
                   # ref character, or 1.2.3 would be "found" inside 1.2.30 or 1.2.3-rc1. The ref was
                   # validated above, so it holds no backslash for awk -v to interpret.
                   if ! awk -v r="$decl_ref" 'BEGIN{n=length(r); t="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-"} { s=$0; while ((i=index(s,r))>0) { a=substr(s,i+n,1); b=(i>1)?substr(s,i-1,1):""; if (index(t,a)==0 || a=="") if (b=="" || (index(t,b)==0 && b!="/")) {f=1; exit} s=substr(s,i+1) } } END{exit !f}' "$rendered"; then
-                    echo "::error::${name}: krateo.io/images declares ${decl_ref}, but the rendered chart does not contain it. The declaration is stale (the ref was changed or removed in the templates), or the image is not rendered with the values given."
-                    decl_errors=$((decl_errors+1)); continue
+                    # Not there literally. The same image written another way still counts (#182, see decl_canon):
+                    # another spelling of a Docker Hub name, found by the same bounded search, or, for a tag ref, a
+                    # {repository, tag} pair in one mapping of the render. Tried only here, after the literal search
+                    # failed, so a declaration that passed before passes exactly as before.
+                    decl_how=""
+                    while IFS= read -r decl_alt; do
+                      [ -n "$decl_alt" ] && [ "$decl_alt" != "$decl_ref" ] || continue
+                      if decl_lit "$decl_alt"; then decl_how="written as ${decl_alt}"; break; fi
+                    done < <(decl_spellings "$decl_ref")
+                    if [ -z "$decl_how" ] && [[ "$decl_ref" != *@* ]]; then
+                      [ -n "${decl_pairs_read:-}" ] || { decl_pairs_cache="$(decl_pairs)"; decl_pairs_read=1; }
+                      if [ -n "$decl_pairs_cache" ] && grep -Fxq -- "$(decl_canon "$decl_ref")" <<< "$decl_pairs_cache"; then
+                        decl_how="as a repository/tag pair"
+                      fi
+                    fi
+                    if [ -z "$decl_how" ]; then
+                      echo "::error::${name}: krateo.io/images declares ${decl_ref}, but the rendered chart does not contain it. The declaration is stale (the ref was changed or removed in the templates), or the image is not rendered with the values given."
+                      decl_errors=$((decl_errors+1)); continue
+                    fi
+                    echo "${name}: krateo.io/images: ${decl_ref} is in the render ${decl_how}"
                   fi
                   printf '%s\n' "$decl_ref" >> "$decl_file"
                   decl_n=$((decl_n+1))

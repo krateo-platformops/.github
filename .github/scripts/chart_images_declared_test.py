@@ -47,7 +47,7 @@ bad = []
 ARMS_RUN = 0
 
 # Declared count; a skipped arm looks exactly like a passed one (see chart_images_vendored_test.py).
-EXPECTED_ARMS = 176
+EXPECTED_ARMS = 193
 
 
 def arms_guard(ran):
@@ -397,6 +397,69 @@ check("unresolved APP_VERSION: the existing warning is still printed (unchanged)
       "could not resolve APP_VERSION" in out, out)
 rc, out, probes = gate(chart("c", annotation=RUNNER), [RUNNER], app_version="")
 check("unresolved APP_VERSION: a declaration that does not use the placeholder is unaffected", rc == 0 and probes == [RUNNER], out)
+
+# ---- #182: the same image written another way --------------------------------------------------------------------
+BB = "sha256:" + "b" * 64
+HUB_Q = "docker.io/library/busybox@" + BB          # the qualified form, which parses
+HUB_BARE = "busybox@" + BB                          # what a vendored subchart renders
+INIT = ('apiVersion: v1\nkind: Pod\nmetadata:\n  name: p\nspec:\n  initContainers:\n  - name: i\n    image: %s\n'
+        '  containers:\n  - name: c\n    image: ghcr.io/example/app:1.0.0\n')
+
+
+def pair(repo, tag, registry=None, kind="ClickHouseCluster"):
+    reg = "      registry: %s\n" % registry if registry else ""
+    return ("apiVersion: example.io/v1\nkind: %s\nmetadata:\n  name: x\nspec:\n  containerTemplate:\n    image:\n%s"
+            "      repository: %s\n      tag: %s\n" % (kind, reg, repo, tag))
+
+
+APP = "ghcr.io/example/app:1.0.0"
+rc, out, probes = gate(chart("hub", annotation=HUB_Q, tpl=INIT % HUB_BARE), [HUB_Q, APP])
+check("#182 hub: docker.io/library/busybox@<digest> is found where the render writes busybox@<digest>, and is probed as declared",
+      rc == 0 and "is in the render written as %s" % HUB_BARE in out and HUB_Q in probes, out)
+rc, out, probes = gate(chart("hub", annotation="clickhouse/clickhouse-keeper:26.10.3.7",
+                             tpl=CEL % "docker.io/clickhouse/clickhouse-keeper:26.10.3.7"), ["clickhouse/clickhouse-keeper:26.10.3.7"])
+check("#182 hub: a two-part Docker Hub name declared without docker.io/ is found where the render writes it with it",
+      rc == 0 and "written as docker.io/clickhouse/clickhouse-keeper:26.10.3.7" in out, out)
+rc, out, probes = gate(chart("hub", annotation=HUB_Q, tpl=INIT % ("evil/busybox@" + BB)), [HUB_Q, "evil/busybox@" + BB, APP])
+check("#182 hub, MUST FAIL: busybox@<digest> inside another namespace's evil/busybox@<digest> is not the declared image",
+      rc != 0 and "does not contain it" in out and HUB_Q not in probes, out)
+rc, out, _ = gate(chart("hub", annotation="ghcr.io/example/busybox@" + BB, tpl=INIT % HUB_BARE), ["ghcr.io/example/busybox@" + BB, APP])
+check("#182 hub, MUST FAIL: another registry's name gets no Docker Hub spelling (ghcr.io/example/busybox is not busybox)",
+      rc != 0 and "does not contain it" in out, out)
+
+CH = "clickhouse/clickhouse-server:26.10.3.7"
+for why, tpl in {"plain repository": pair("clickhouse/clickhouse-server", '"26.10.3.7"'),
+                 "repository with docker.io/": pair("docker.io/clickhouse/clickhouse-server", "26.10.3.7"),
+                 "separate registry key": pair("clickhouse/clickhouse-server", "26.10.3.7", registry="docker.io")}.items():
+    rc, out, probes = gate(chart("pair", annotation=CH, tpl=tpl), [CH])
+    check("#182 pair (%s): a {repository, tag} mapping that joins to the declared ref is found, and the declared ref is probed" % why,
+          rc == 0 and "is in the render as a repository/tag pair" in out and probes == [CH], out)
+rc, out, probes = gate(chart("pair", annotation="docker.io/clickhouse/clickhouse-keeper:26.10.3.7",
+                             tpl=pair("clickhouse/clickhouse-keeper", "26.10.3.7", kind="KeeperCluster")), ["docker.io/clickhouse/clickhouse-keeper:26.10.3.7"])
+check("#182 pair: the declared side is normalised too (docker.io/ declared, bare repository rendered)", rc == 0 and "repository/tag pair" in out, out)
+for why, tpl in {"another tag": pair("clickhouse/clickhouse-server", "26.10.3.8"),
+                 "a tag that only starts the same": pair("clickhouse/clickhouse-server", "26.10.3.70"),
+                 "another repository": pair("clickhouse/clickhouse-keeper", "26.10.3.7"),
+                 "repository and tag in two mappings": ("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: m\ndata:\n"
+                                                        "  a: x\nspec:\n  one:\n    repository: clickhouse/clickhouse-server\n"
+                                                        "  two:\n    tag: 26.10.3.7\n"),
+                 "another registry in the registry key": pair("clickhouse/clickhouse-server", "26.10.3.7", registry="quay.io")}.items():
+    rc, out, probes = gate(chart("pair", annotation=CH, tpl=tpl), [CH])
+    check("#182 pair, MUST FAIL (%s): stale, by name, and never probed" % why,
+          rc != 0 and "declares %s, but the rendered chart does not contain it" % CH in out and CH not in probes, out)
+DGP = "docker.io/clickhouse/clickhouse-server@" + BB
+rc, out, _ = gate(chart("pair", annotation=DGP, tpl=pair("clickhouse/clickhouse-server", BB)), [DGP])
+check("#182 pair, MUST FAIL: a digest declaration is never matched by a {repository, tag} pair", rc != 0 and "does not contain it" in out, out)
+# the two fallbacks are load-bearing: remove each and its fixture fails
+mut = mutate('done < <(decl_spellings "$decl_ref")', 'done < /dev/null')
+rc1, out1, _ = gate(chart("hub", annotation=HUB_Q, tpl=INIT % HUB_BARE), [HUB_Q, APP], step=mut)
+check("#182 mutation, spellings removed: the bare-busybox fixture is then stale", rc1 != 0 and "does not contain it" in out1, out1)
+mut = mutate('decl_how="as a repository/tag pair"', ":")
+rc1, out1, _ = gate(chart("pair", annotation=CH, tpl=pair("clickhouse/clickhouse-server", "26.10.3.7")), [CH], step=mut)
+check("#182 mutation, pair match removed: the ClickHouse fixture is then stale", rc1 != 0 and "does not contain it" in out1, out1)
+# a literal hit never takes the new path (so nothing that passed before is reported differently)
+rc, out, _ = gate(chart("jsononly", annotation=RUNNER), [RUNNER])
+check("#182: a declaration found literally prints no 'is in the render' line", rc == 0 and "is in the render" not in out, out)
 
 # ---- MUTATIONS: remove ONE mechanism, the paired fixture must now behave differently --------------------------------
 m = re.search(r"# BEGIN declared images.*?# END declared images", STEP_TEXT, re.S)
