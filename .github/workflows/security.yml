@@ -519,7 +519,7 @@ jobs:
       # standard-library vulnerabilities against the Go it runs on. Under v5 a module at
       # `go 1.26.0` + `toolchain go1.26.10` was scanned on 1.26.0 and listed ~36 stdlib findings
       # that its 1.26.10 builds do not have (krateo-platformops/provider-runtime#19).
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: ${{ matrix.mod }}/go.mod
       # `@latest` TOOK EVERY GO REPO'S CI DOWN ORG-WIDE on 2026-10-28. x/vuln v1.9.0 became
