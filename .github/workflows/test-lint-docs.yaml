@@ -1,0 +1,34 @@
+# NOT reusable: this repo's own check of lint-docs.yaml's dead-org ban (.github/scripts/lint_docs_test.py: the
+# workflow's inline checker runs as written on copies of docs-template/, one plant each). A banned string fails;
+# a line carrying `<!-- lint-docs: allow-banned -->`, or a fenced block the marker immediately precedes, passes
+# with a notice; nothing else is exempt. Plus mutants, each of which must make an arm fail.
+name: test-lint-docs
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/lint-docs.yaml"
+      - ".github/workflows/test-lint-docs.yaml"
+      - ".github/scripts/lint_docs_test.py"
+      - "docs-template/**"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/lint-docs.yaml"
+      - ".github/workflows/test-lint-docs.yaml"
+      - ".github/scripts/lint_docs_test.py"
+      - "docs-template/**"
+
+permissions:
+  contents: read
+
+jobs:
+  test-lint-docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: the dead-org ban fails a pointer, allows a marked citation, and its mutants are caught
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -I .github/scripts/lint_docs_test.py .
