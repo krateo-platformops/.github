@@ -1253,8 +1253,8 @@ jobs:
                 # `registry`), joined as [registry/]repository:tag and made canonical, one per line. A render yq
                 # cannot read yields nothing, so the declaration then fails as stale: red, never a silent pass.
                 decl_pairs() {
-                  yq ea -N '.. | select(tag == "!!map" and has("repository") and has("tag")) | select((.repository | tag) == "!!str" and ((.tag | tag) == "!!str" or (.tag | tag) == "!!int" or (.tag | tag) == "!!float")) | [((.registry // "") | tostring), .repository, (.tag | tostring)] | @tsv' "$rendered" 2>/dev/null \
-                    | while IFS=$'\t' read -r p_reg p_repo p_tag; do
+                  yq ea -N '.. | select(tag == "!!map" and has("repository") and has("tag")) | select((.repository | tag) == "!!str" and ((.tag | tag) == "!!str" or (.tag | tag) == "!!int" or (.tag | tag) == "!!float")) | [.repository, (.tag | tostring), ((.registry // "") | tostring)] | @tsv' "$rendered" 2>/dev/null \
+                    | while IFS=$'\t' read -r p_repo p_tag p_reg; do
                         [ -n "$p_repo" ] && [ -n "$p_tag" ] || continue
                         decl_canon "${p_reg:+$p_reg/}$p_repo:$p_tag"
                       done

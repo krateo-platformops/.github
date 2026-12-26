@@ -451,10 +451,15 @@ DGP = "docker.io/clickhouse/clickhouse-server@" + BB
 rc, out, _ = gate(chart("pair", annotation=DGP, tpl=pair("clickhouse/clickhouse-server", BB)), [DGP])
 check("#182 pair, MUST FAIL: a digest declaration is never matched by a {repository, tag} pair", rc != 0 and "does not contain it" in out, out)
 # the two fallbacks are load-bearing: remove each and its fixture fails
-mut = mutate('done < <(decl_spellings "$decl_ref")', 'done < /dev/null')
+def _mut(old, new):
+    assert STEP_TEXT.count(old) == 1, "VOID: mutation anchor not found once: " + old
+    return STEP_TEXT.replace(old, new)
+
+
+mut = _mut('done < <(decl_spellings "$decl_ref")', 'done < /dev/null')
 rc1, out1, _ = gate(chart("hub", annotation=HUB_Q, tpl=INIT % HUB_BARE), [HUB_Q, APP], step=mut)
 check("#182 mutation, spellings removed: the bare-busybox fixture is then stale", rc1 != 0 and "does not contain it" in out1, out1)
-mut = mutate('decl_how="as a repository/tag pair"', ":")
+mut = _mut('decl_how="as a repository/tag pair"', ":")
 rc1, out1, _ = gate(chart("pair", annotation=CH, tpl=pair("clickhouse/clickhouse-server", "26.10.3.7")), [CH], step=mut)
 check("#182 mutation, pair match removed: the ClickHouse fixture is then stale", rc1 != 0 and "does not contain it" in out1, out1)
 # a literal hit never takes the new path (so nothing that passed before is reported differently)
