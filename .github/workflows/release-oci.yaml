@@ -812,7 +812,7 @@ jobs:
   # Nested rather than inlined so the check has ONE definition shared with the PR-time caller.
   verify-images:
     needs: [mode]
-    uses: krateo-platformops/.github/.github/workflows/chart-images.yaml@f1bff186485506458ae8d28801ceacd8e4079a6f # main 2026-12-24
+    uses: krateo-platformops/.github/.github/workflows/chart-images.yaml@51ac4a39a52989c5bc95c00f2b37971e103202a4 # main 2026-12-26
     permissions:
       contents: read
       packages: read
@@ -960,7 +960,7 @@ jobs:
         uses: krateo-platformops/.github/.github/actions/chart-version-guard@1b8c3c486b84be21d23fe2835e11b6b2e77414d8 # main 2026-12-06
 
       - name: Helm setup
-        uses: azure/setup-helm@dda3372f752e03dde6b3237bc9431cdc2f7a02a2 # v5.0.0
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: v3.19.0
 
@@ -2018,8 +2018,11 @@ jobs:
           export LC_ALL=C
           # BEGIN repository visibility check (.github/scripts/release_oci_anonymous_test.py runs it, and deletes it)
           tmp="$(mktemp -d)"
+          # The token goes to curl from a file, never on its command line (readable in /proc by every process in
+          # the job; chart-push's push_test.py part 3 refuses that form).
+          ( umask 077; printf 'Authorization: Bearer %s\n' "${GH_TOKEN}" > "${tmp}/auth.h" )
           code="$(curl -sS -m 30 -o "${tmp}/repo.json" -w '%{http_code}' \
-            -H "Authorization: Bearer ${GH_TOKEN}" -H 'Accept: application/vnd.github+json' \
+            -H @"${tmp}/auth.h" -H 'Accept: application/vnd.github+json' \
             "${GITHUB_API_URL:-https://api.github.com}/repos/${GITHUB_REPOSITORY}" || true)"
           code="${code:-000}"
           priv="$(jq -r 'if (.private | type) == "boolean" then (.private | tostring) else "" end' "${tmp}/repo.json" 2>/dev/null || true)"
@@ -2096,8 +2099,9 @@ jobs:
               esac
               return 0
             fi
+            ( umask 077; printf 'Authorization: Bearer %s\n' "${tok}" > "${tmp}/man-auth.h" )
             ms="$(curl -sS -m 30 -o "${tmp}/man.json" -w '%{http_code}' \
-              -H "Authorization: Bearer ${tok}" \
+              -H @"${tmp}/man-auth.h" \
               -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
               -H 'Accept: application/vnd.oci.image.index.v1+json' \
               "https://${reg_host}/v2/${path}/manifests/${ref}" || true)"
@@ -2225,7 +2229,7 @@ jobs:
       INDEX_CHARTS_JSON: ${{ needs.package-and-push.outputs.index_charts }}
     steps:
       - name: Helm setup
-        uses: azure/setup-helm@dda3372f752e03dde6b3237bc9431cdc2f7a02a2 # v5.0.0
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: v3.19.0
       - name: Registry login
