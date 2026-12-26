@@ -1,7 +1,9 @@
 # NOT reusable: this repo's own check of lint-docs.yaml's dead-org ban (.github/scripts/lint_docs_test.py: the
 # workflow's inline checker runs as written on copies of docs-template/, one plant each). A banned string fails;
 # a line carrying `<!-- lint-docs: allow-banned -->`, or a fenced block the marker immediately precedes, passes
-# with a notice; nothing else is exempt. Plus mutants, each of which must make an arm fail.
+# with a notice; nothing else is exempt. And the timestamp rule (.github/scripts/lint_docs_timestamp_test.py, on
+# throwaway git repositories): a top-level docs file warns only when its own last commit falls on a later date than
+# its stamp. Plus mutants of both, each of which must make an arm fail.
 name: test-lint-docs
 
 on:
@@ -10,6 +12,7 @@ on:
       - ".github/workflows/lint-docs.yaml"
       - ".github/workflows/test-lint-docs.yaml"
       - ".github/scripts/lint_docs_test.py"
+      - ".github/scripts/lint_docs_timestamp_test.py"
       - "docs-template/**"
   push:
     branches:
@@ -18,6 +21,7 @@ on:
       - ".github/workflows/lint-docs.yaml"
       - ".github/workflows/test-lint-docs.yaml"
       - ".github/scripts/lint_docs_test.py"
+      - ".github/scripts/lint_docs_timestamp_test.py"
       - "docs-template/**"
 
 permissions:
@@ -32,3 +36,5 @@ jobs:
           persist-credentials: false
       - name: the dead-org ban fails a pointer, allows a marked citation, and its mutants are caught
         run: PYTHONDONTWRITEBYTECODE=1 python3 -I .github/scripts/lint_docs_test.py .
+      - name: the timestamp warning fires only when a docs file changed after its stamp, and its mutants are caught
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -I .github/scripts/lint_docs_timestamp_test.py .

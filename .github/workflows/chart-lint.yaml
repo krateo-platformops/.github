@@ -1,0 +1,149 @@
+# Reusable: lint every chart in a repository and render it at its OWN declared Kubernetes floor (#23).
+#
+# The `lint.yaml` that chart repositories carry is COPIED, not called, so a fix reaches none of them. Most copies run
+# `helm template` with no --kube-version, and helm then renders against the version it was compiled for (v1.34.0 on
+# helm 3.19.0): a chart declaring `kubeVersion: ">=1.36.0-0"` fails its own smoke test, and `helm lint` does not
+# enforce kubeVersion, so the failure reads like a template bug. The copies also send the render to /dev/null, so a
+# chart that renders NOTHING (every template behind a value that defaults to off, an empty templates/) passes.
+#
+# This workflow is the one place to fix both. For each chart found under `chart_root` (to `max_depth`; vendored
+# dependency charts sit deeper and are skipped):
+#   1. the release placeholders CHART_VERSION, SOURCE_REF and APP_VERSION are stamped as 0.0.0 in Chart.yaml, in the
+#      job's own checkout (nothing is written back);
+#   2. values.schema.json, when present, must be valid JSON;
+#   3. dependencies are built (`helm dependency build`, else `update`);
+#   4. `helm lint` must pass;
+#   5. the chart is rendered at its declared floor (the same derivation chart-images.yaml uses), with each
+#      ci/*-values.yaml when the chart ships them (Helm's chart-testing convention), else with its defaults;
+#   6. every render must contain at least one object with a `kind`. Zero objects FAILS, by name.
+# A Helm library chart cannot render and is skipped by name, never silently. Finding no chart at all fails: a lint
+# that read nothing has checked nothing.
+#
+# Caller:
+#   jobs:
+#     chart-lint:
+#       uses: krateo-platformops/.github/.github/workflows/chart-lint.yaml@<40-hex sha> # X.Y.Z
+# Logic: the `# BEGIN chart lint` block below, run as written by .github/scripts/chart_lint_test.py.
+name: chart-lint
+
+on:
+  workflow_call:
+    inputs:
+      chart_root:
+        description: "Directory to search for Chart.yaml files, relative to the repository root."
+        type: string
+        required: false
+        default: "."
+      max_depth:
+        description: "How deep under chart_root a Chart.yaml may sit to be linted (find -maxdepth). The default, 3, takes chart/Chart.yaml and charts/<name>/Chart.yaml and skips the dependency charts vendored below them."
+        type: string
+        required: false
+        default: "3"
+      runner:
+        description: "Label of the runner for the job. Public repositories should keep the default; a private caller may pass its own runner label."
+        type: string
+        required: false
+        default: "ubuntu-latest"
+
+permissions:
+  contents: read
+
+jobs:
+  chart-lint:
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@dda3372f752e03dde6b3237bc9431cdc2f7a02a2 # v5.0.0
+        with:
+          version: v3.19.0
+      - name: Lint every chart and render it at its declared floor
+        shell: bash
+        env:
+          CHART_ROOT: ${{ inputs.chart_root }}
+          MAX_DEPTH: ${{ inputs.max_depth }}
+        run: |
+          # BEGIN chart lint (.github/scripts/chart_lint_test.py runs it as written)
+          set -uo pipefail
+          export LC_ALL=C
+          root="${CHART_ROOT:-.}"; depth="${MAX_DEPTH:-3}"
+          case "$depth" in ''|*[!0-9]*) echo "::error::max_depth must be a whole number, got '${depth}'"; exit 1 ;; esac
+          if [ ! -d "$root" ]; then echo "::error::chart_root '${root}' is not a directory"; exit 1; fi
+          mapfile -t dirs < <(find "$root" -maxdepth "$depth" -name Chart.yaml -not -path '*/.git/*' -printf '%h\n' | sort -u)
+          if [ "${#dirs[@]}" -eq 0 ]; then
+            echo "::error::no Chart.yaml under '${root}' (max_depth ${depth}), so nothing was linted. A lint that read nothing has checked nothing."
+            exit 1
+          fi
+          count_objects() { # $1=file -> number of documents with a kind, or nothing if it cannot be counted
+            if command -v yq >/dev/null 2>&1; then
+              yq eval-all '[select(tag == "!!map" and has("kind"))] | length' "$1" 2>/dev/null | tail -1
+            else
+              grep -c '^kind:' "$1" || true
+            fi
+          }
+          work="$(mktemp -d)"
+          fail=0; linted=0; skipped=0; renders=0
+          for dir in "${dirs[@]}"; do
+            name="${dir#./}"
+            echo "::group::${name}"
+            # Library charts cannot render (`helm template` refuses them); lint them, never render them.
+            ctype="$(sed -n 's/^type:[[:space:]]*//p' "${dir}/Chart.yaml" | head -1 | tr -d "\"' \r")"
+            # 1. The release placeholders, stamped through a temp file (sed's in-place flag is GNU-only).
+            if grep -Eq 'CHART_VERSION|SOURCE_REF|APP_VERSION' "${dir}/Chart.yaml"; then
+              t="$(mktemp "${dir}/Chart.yaml.XXXXXX")"
+              sed 's/CHART_VERSION/0.0.0/g; s/SOURCE_REF/0.0.0/g; s/APP_VERSION/0.0.0/g' "${dir}/Chart.yaml" > "$t" && mv "$t" "${dir}/Chart.yaml"
+            fi
+            # 2. values.schema.json must parse.
+            if [ -f "${dir}/values.schema.json" ]; then
+              if jq empty "${dir}/values.schema.json" >/dev/null 2>&1; then echo "values.schema.json: valid JSON"
+              else echo "::error::${name}: values.schema.json is not valid JSON"; fail=1; fi
+            fi
+            # 3. Dependencies.
+            if grep -q '^dependencies:' "${dir}/Chart.yaml"; then
+              helm dependency build "${dir}" >/dev/null 2>&1 || helm dependency update "${dir}" >/dev/null 2>&1 \
+                || echo "::warning::${name}: its dependencies could not be built; helm lint below says whether that matters"
+            fi
+            # 4. helm lint.
+            if ! helm lint "${dir}"; then echo "::error::${name}: helm lint failed"; fail=1; fi
+            linted=$((linted+1))
+            if [ "$ctype" = library ]; then
+              echo "::notice::${name}: a library chart, so it is linted and not rendered"
+              skipped=$((skipped+1)); echo "::endgroup::"; continue
+            fi
+            # 5. Render at the chart's OWN floor. The -0 prerelease suffix of a floor (">=1.36.0-0") is dropped:
+            # it admits prereleases in the constraint, and helm wants a concrete version here.
+            kv="$(sed -n 's/^kubeVersion:[[:space:]]*//p' "${dir}/Chart.yaml" | head -1 | tr -d "\"'")"
+            floor="$(printf '%s' "$kv" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
+            kvargs=()
+            if [ -n "$floor" ]; then kvargs=(--kube-version "$floor"); echo "rendering at its declared floor ${floor} (kubeVersion: ${kv})"; fi
+            values=("")
+            if compgen -G "${dir}/ci/*-values.yaml" >/dev/null; then
+              mapfile -t values < <(printf '%s\n' "${dir}"/ci/*-values.yaml | sort)
+            fi
+            for vf in "${values[@]}"; do
+              label="${vf:+ with ${vf#"${dir}/"}}"
+              out="$work/render.yaml"
+              if [ -n "$vf" ]; then set -- -f "$vf"; else set --; fi
+              if ! helm template smoke "${dir}" "${kvargs[@]}" "$@" > "$out" 2> "$work/err"; then
+                echo "::error::${name}${label}: helm template failed: $(head -c 400 "$work/err")"
+                fail=1; continue
+              fi
+              renders=$((renders+1))
+              # 6. A render must contain something.
+              n="$(count_objects "$out")"
+              if ! [[ "$n" =~ ^[0-9]+$ ]]; then
+                echo "::error::${name}${label}: the render could not be counted, so a render with no objects would not be caught"
+                fail=1
+              elif [ "$n" -eq 0 ]; then
+                echo "::error::${name}${label}: helm template rendered NO objects. A chart that emits nothing passes a bare render for the wrong reason: switch its templates on with a ci/*-values.yaml, or fix what disables them."
+                fail=1
+              else
+                echo "template${label}: ${n} object(s)"
+              fi
+            done
+            echo "::endgroup::"
+          done
+          echo "chart-lint: ${linted} chart(s) linted, ${renders} render(s) checked, ${skipped} library chart(s) not rendered"
+          exit "$fail"
+          # END chart lint
