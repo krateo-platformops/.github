@@ -18,6 +18,11 @@ Arms (absent, empty and failed are three different states and must not collapse)
                                      failure, not an empty-but-valid body
     4  re-run                     -> the claim step still reclaims a fallback body (new marker AND the legacy
                                      sentence) and still refuses to touch distilled notes
+    R  create race                -> another workflow creates the release between the claim's read and its create
+                                     (HTTP 422 "already exists"): the claim reads again and decides on that release,
+                                     green; any other create refusal still fails the step
+    W  skip warns                 -> a release without our marker is left untouched, and the run says so as a
+                                     ::warning:: naming the cause, never a notice
     5  order                      -> claim < publish < red, red last
     announce (the sinks fire only when the run created the release, or when told to):
     6  auto + created             -> both sinks fire            7  auto + reclaimed -> neither fires, summary says why
@@ -26,9 +31,10 @@ Arms (absent, empty and failed are three different states and must not collapse)
     12 fallback guard             -> ok=fallback announces nothing under any announce value
     (arm names carry their own numbers below; the sinks' `if:` is read from the workflow and evaluated.)
 
-Then eight mutants, each of which must make the named arms fail. The original four: generation forced to always fail (arm 1),
-forced to always succeed (arms 2 and 3), the red step deleted (arm 2), and the factual body replaced by the
-old apology (arm 2). The announce four: the claim's created signal forced to always say created (arm A2),
+Then the mutants, each of which must make the named arms fail. Three for the claim: the 422 not handled (arm R),
+every create refusal read as a race (arm R), and the skip announced as a notice (arm W). The original four:
+generation forced to always fail (arm 1), forced to always succeed (arms 2 and 3), the red step deleted (arm 2),
+and the factual body replaced by the old apology (arm 2). The announce four: the claim's created signal forced to always say created (arm A2),
 forced to always say reclaimed (arm A1), the new gate deleted from both sinks (arms A2 and A4), and `false`
 made to announce (arm A4).
 
@@ -50,7 +56,7 @@ WF = os.path.join(ROOT, ".github", "workflows", "release-notes.yaml")
 # The number of arms this suite runs. A suite that silently stops running an arm looks exactly like a suite that
 # passed, so the count is declared here and compared with the number actually executed (arms_guard, at the end).
 # Adding or removing an arm means changing this number in the same commit, on purpose. Idea: oasgen-provider.
-EXPECTED_ARMS = 16
+EXPECTED_ARMS = 18
 
 
 def arms_guard(ran):
@@ -121,8 +127,16 @@ APOLOGY = re.compile(r"unavailable|usage limit|limit|quota|subscription|token|so
 GH_STUB = """#!/bin/bash
 echo "gh $*" >> "$STUB_LOG"
 case "$1 $2" in
-  "release view") if [ -n "${EXISTING_BODY+x}" ]; then printf '%s' "$EXISTING_BODY"; exit 0; else exit 1; fi ;;
-  "release create") exit 0 ;;
+  "release view")
+    if [ -n "${EXISTING_BODY+x}" ]; then printf '%s' "$EXISTING_BODY"; exit 0; fi
+    if [ -f "$STUB_RACE" ]; then cat "$STUB_RACE"; exit 0; fi
+    exit 1 ;;
+  "release create")
+    # RACE_BODY: another workflow creates the release first, so this create is refused the way the API refuses it.
+    if [ -n "${RACE_BODY+x}" ]; then printf '%s' "$RACE_BODY" > "$STUB_RACE"
+      echo 'HTTP 422: Validation Failed (https://api.github.com/repos/o/r/releases) Release.tag_name already exists' >&2; exit 1; fi
+    if [ -n "${CREATE_ERROR+x}" ]; then echo "$CREATE_ERROR" >&2; exit 1; fi
+    exit 0 ;;
   "release edit")
     while [ $# -gt 0 ]; do [ "$1" = "--notes-file" ] && cp "$2" "$STUB_BODY"; shift; done; exit 0 ;;
 esac
@@ -147,7 +161,7 @@ ALL = ("validate", "claim", "announce", "result", "publish", "red")
 
 
 def run_job(blocks, ifs, gen, notes, steps=ALL, existing=None,
-            prev="1.2.2", log_text=None, announce="auto"):
+            prev="1.2.2", log_text=None, announce="auto", race_body=None, create_error=None):
     """Run the workflow's blocks in order. Returns dict: red, body, calls, outputs, summary, sinks."""
     ifs_sinks = ifs.get("_sinks", SINKS)
     with tempfile.TemporaryDirectory() as work:
@@ -182,8 +196,13 @@ def run_job(blocks, ifs, gen, notes, steps=ALL, existing=None,
                        GITHUB_OUTPUT=out_file, RUNNER_TEMP=runner_temp, STUB_LOG=calls, STUB_BODY=body,
                        TAG="1.2.3", GEN=gen, PREV=prev, REPO="krateo-platformops/demo-chart",
                        SERVER_URL="https://github.com", ANNOUNCE_INPUT=announce, GITHUB_STEP_SUMMARY=summary,
-                       CREATED=outputs.get("claim", {}).get("created", ""))
-            env.pop("EXISTING_BODY", None)
+                       CREATED=outputs.get("claim", {}).get("created", ""), STUB_RACE=os.path.join(work, "race.body"))
+            for k in ("EXISTING_BODY", "RACE_BODY", "CREATE_ERROR"):
+                env.pop(k, None)
+            if race_body is not None and name == "claim":
+                env["RACE_BODY"] = race_body
+            if create_error is not None and name == "claim":
+                env["CREATE_ERROR"] = create_error
             if existing is not None and name == "claim":
                 env["EXISTING_BODY"] = existing
             r = subprocess.run(["bash", "-c", "set -euo pipefail\n" + blocks[name]], cwd=work, env=env,
@@ -268,6 +287,38 @@ def arms(blocks=BLOCKS, ifs=IFS, steps=ALL):
                                   ("hand-written", "my own words", "false")):
         r = run(gen="success", notes=NOTES, existing=existing, steps=("claim",))
         check("4 reclaim", r["outputs"]["claim"].get("claimed") == want, "%s -> claimed=%s" % (label, r["outputs"]["claim"]))
+
+    # Arm R: the create loses a race to another workflow on the same tag push.
+    caller = "Apply the attached CompositionDefinition to register this version."
+    fb_body = "<!-- krateo-release-notes -->\n\n<!-- krateo-release-notes:fallback -->\n**x**"
+    warn = lambda r: [l for l in r["log"].splitlines() if l.startswith("::warning title=Release notes not generated::")]
+    r = run(gen="success", notes=NOTES, race_body=caller)
+    check("R create race", not r["red"], "a race the caller won is not a failure: %r" % r["log"])
+    check("R create race", r["outputs"]["claim"].get("claimed") == "false", "claim %r" % r["outputs"].get("claim"))
+    check("R create race", not any(c.startswith("gh release edit") for c in r["calls"]), "the caller's body must stay")
+    check("R create race", len(warn(r)) == 1 and "created by another workflow" in warn(r)[0], "warning %r" % warn(r))
+    check("R create race", sum(c.startswith("gh release view") for c in r["calls"]) == 2, "read, create, read again: %r" % r["calls"])
+    r = run(gen="success", notes=NOTES, race_body=fb_body)
+    check("R create race", r["outputs"]["claim"] == {"claimed": "true", "created": "false"} and not r["red"],
+          "a fallback body that won the race is reclaimed: %r" % r["outputs"]["claim"])
+    check("R create race", r["body"] == "<!-- krateo-release-notes -->\n\n" + NOTES, "and replaced: %r" % r["body"])
+    r = run(gen="success", notes=NOTES, race_body="<!-- krateo-release-notes -->\n\n" + NOTES)
+    check("R create race", r["outputs"]["claim"].get("claimed") == "false" and not warn(r) and not r["red"],
+          "our own notes that won the race are left, quietly")
+    r = run(gen="success", notes=NOTES, create_error="HTTP 403: Resource not accessible by integration")
+    check("R create race", r["red"] and r["outputs"]["claim"].get("claimed") is None,
+          "any other create refusal fails the step: %r" % r["outputs"].get("claim"))
+    check("R create race", "Resource not accessible" in r["log"], "and its message is shown")
+
+    # Arm W: a release without our marker on the first read is skipped with a warning that names the cause.
+    for label, existing in (("caller's release step", caller), ("hand-written", "my own words")):
+        r = run(gen="success", notes=NOTES, existing=existing)
+        check("W skip warns", r["outputs"]["claim"].get("claimed") == "false" and not r["red"], "%s: claim %r" % (label, r["outputs"]["claim"]))
+        check("W skip warns", len(warn(r)) == 1 and "already existed" in warn(r)[0] and "1.2.3" in warn(r)[0],
+              "%s: warning %r" % (label, warn(r)))
+        check("W skip warns", not any(l.startswith("::notice::release") for l in r["log"].splitlines()), "%s: no notice instead" % label)
+    r = run(gen="success", notes=NOTES, existing="<!-- krateo-release-notes -->\n\n" + NOTES)
+    check("W skip warns", not warn(r), "our own notes are no reason to warn")
 
     # The announce arms. "created" = no release existed; "reclaimed" = a fallback body was there.
     both = lambda r: all(r["sinks"].values())
@@ -385,7 +436,17 @@ unescaped = dict(BLOCKS, result=BLOCKS["result"].replace("| sed 's/%/%25/g'", ""
 uncapped = dict(BLOCKS, result=BLOCKS["result"].replace("| head -5 |", "|"))
 if kept == BLOCKS or unescaped == BLOCKS or uncapped == BLOCKS:
     measurement_failed("the notice handling was not found in the result block; its mutants cannot be built")
+RACE = "elif grep -qi 'already exists' <<< \"$OUT\"; then"
+SKIP_WARN = 'echo "::warning title=Release notes not generated::release $TAG $WHY'
+if RACE not in BLOCKS["claim"] or SKIP_WARN not in BLOCKS["claim"]:
+    measurement_failed("the race branch or the skip warning was not found in the claim block; its mutants cannot be built")
+race_unhandled = dict(BLOCKS, claim=BLOCKS["claim"].replace(RACE, "elif false; then"))
+race_everything = dict(BLOCKS, claim=BLOCKS["claim"].replace(RACE, "elif true; then"))
+skip_notice = dict(BLOCKS, claim=BLOCKS["claim"].replace(SKIP_WARN, 'echo "::notice::release $TAG $WHY'))
 allgood = all([
+    mutant("the create race is not handled", blocks=race_unhandled, expect=("R",)),
+    mutant("every create refusal is a race", blocks=race_everything, expect=("R",)),
+    mutant("the skip is only a notice", blocks=skip_notice, expect=("W",)),
     mutant("notice published in the body", blocks=kept, expect=("N",)),
     mutant("notice % not escaped", blocks=unescaped, expect=("N",)),
     mutant("notices not capped", blocks=uncapped, expect=("N",)),
