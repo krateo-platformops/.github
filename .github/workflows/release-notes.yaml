@@ -41,8 +41,9 @@
 # the release would leave a tag with no release, which is worse than a release with a thin body.
 #
 # WHAT A FAILED GENERATION PUBLISHES, AND WHAT IT DOES TO THE RUN. The release body is public. It
-# carries only facts this workflow already has in hand (the version, the chart, the commit range and
-# the commit subjects) and never a sentence about tooling, limits or quotas: a release page is not the
+# carries only facts this workflow already has in hand (the version, the chart, the commit range, the
+# commit subjects and, when the tag is annotated, the tag's own message, first) and never a sentence about
+# tooling, limits or quotas: a release page is not the
 # place to apologise for our CI, and one was (azuredevops-provider-kog chart 0.22.0). The reason goes
 # to the run's annotations, which only people with access to the run see. The visibility lives in the
 # last step instead: when the body is the fallback, the run ENDS RED, so a thin body cannot go
@@ -219,7 +220,7 @@ jobs:
 
       - name: Checkout
         if: steps.gate.outputs.run == 'true'
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           fetch-depth: 0 # the previous-tag walk needs history, not a shallow tip
 
@@ -241,7 +242,10 @@ jobs:
           # Releases published before the body stopped carrying a sentence say this instead; a re-run
           # must still be able to replace them.
           LEGACY_FALLBACK="Generated notes are unavailable for this release."
-          if EXISTING=$(gh release view "$TAG" --json body -q .body 2>/dev/null); then
+          # decide: read the release, if there is one, and settle the claim. Returns 1 only when there is none.
+          WHY="already existed when this run checked"
+          decide() {
+            EXISTING=$(gh release view "$TAG" --json body -q .body 2>/dev/null) || return 1
             case "$EXISTING" in
               *"$MARKER"*"$FALLBACK"*|*"$MARKER"*"$LEGACY_FALLBACK"*)
                 echo "::notice::$TAG carries our FALLBACK body — reclaiming so this run can replace it"
@@ -251,15 +255,31 @@ jobs:
                 echo "notes already present for $TAG — an earlier run or a parallel caller did this"
                 echo "claimed=false" >> "$GITHUB_OUTPUT"; exit 0 ;;
             esac
-            # A release exists but is not ours: hand-written, or made by another action. Leave it.
-            # Overwriting someone's deliberate text is worse than shipping no generated notes.
-            echo "::notice::release $TAG exists without our marker — leaving it untouched"
+            # A release exists but is not ours: hand-written, or made by another workflow (a caller's own release
+            # step creates one with its asset hint). Leave it: overwriting someone's deliberate text is worse than
+            # shipping no generated notes. But say so as a WARNING: this run is green and generated nothing, and
+            # a notice here was how a skipped release went unseen (#56).
+            echo "::warning title=Release notes not generated::release $TAG $WHY and its body does not carry this workflow's marker (written by hand, or created by another workflow such as the repository's own release step), so it was left untouched and no notes were generated. To have notes generated, create the release only after this workflow, or with a body this workflow may replace."
             echo "claimed=false" >> "$GITHUB_OUTPUT"; exit 0
-          fi
+          }
+          decide || true
           printf '%s\n\n_Generating release notes…_\n' "$MARKER" > "$RUNNER_TEMP/placeholder.md"
-          gh release create "$TAG" --title "$TAG" --notes-file "$RUNNER_TEMP/placeholder.md" --verify-tag
-          echo "claimed=true" >> "$GITHUB_OUTPUT"
-          echo "created=true" >> "$GITHUB_OUTPUT"
+          # The create is the claim, and it can lose a race: another workflow on the same tag push can create the
+          # release between the read above and this call, and the API answers HTTP 422 "already exists". That is a
+          # concurrent creator, not a failure, so read again and decide once more on the release it made (#56).
+          # Any other refusal still fails the step.
+          if OUT=$(gh release create "$TAG" --title "$TAG" --notes-file "$RUNNER_TEMP/placeholder.md" --verify-tag 2>&1); then
+            printf '%s\n' "$OUT"
+            echo "claimed=true" >> "$GITHUB_OUTPUT"
+            echo "created=true" >> "$GITHUB_OUTPUT"
+          elif grep -qi 'already exists' <<< "$OUT"; then
+            echo "::notice::another workflow created release $TAG between this run's read and its create; deciding again on that release"
+            WHY="was created by another workflow while this run was claiming it"
+            decide || { echo "::error::the create of $TAG answered 'already exists', but the release cannot be read back"; exit 1; }
+          else
+            printf '%s\n' "$OUT" >&2
+            exit 1
+          fi
           # END claim
 
       # The ONE place the announce decision is made. `created` is the claim step's own knowledge of whether it
@@ -315,6 +335,29 @@ jobs:
           git log --no-merges --format='- %s' "$RANGE" > .release-notes/subjects.txt || true
           git diff --stat "$RANGE" 2>/dev/null | tail -40 > .release-notes/stat.txt || true
           touch .release-notes/stat.txt
+          # BEGIN annotation
+          # The tag's own message, which the fallback body leads with (#97): many repos write their release
+          # notes there. It is read from the REMOTE tag, not the local one: on a tag push actions/checkout
+          # re-fetches the tag as `+<commit>:refs/tags/<tag>`, which replaces an annotated tag with a lightweight
+          # one in this checkout (measured on oasgen-provider 1.24.0), so `refs/tags/$TAG` has no message here.
+          # The message is %(contents) with git's own %(contents:signature) cut off its end, so a signed tag's
+          # signature block is never published (%(contents:subject) would fold a wrapped first paragraph into
+          # one line). Leading and trailing blank lines are dropped. A lightweight tag, an empty message, a
+          # message that is only the tag's name, or a fetch that fails leaves the file empty, and the fallback
+          # is subjects-only as before.
+          : > .release-notes/annotation.txt
+          ANN_REF=refs/release-notes/annotation
+          if git fetch --quiet --no-tags origin "+refs/tags/$TAG:$ANN_REF" 2>/dev/null \
+             && [ "$(git cat-file -t "$ANN_REF" 2>/dev/null)" = tag ]; then
+            ANN_FULL=$(git for-each-ref --format='%(contents)' "$ANN_REF" || true)
+            ANN_SIG=$(git for-each-ref --format='%(contents:signature)' "$ANN_REF" || true)
+            printf '%s\n' "${ANN_FULL%"$ANN_SIG"}" \
+              | awk 'NF { if (n) for (i = 0; i < b; i++) print ""; b = 0; n = 1; print; next } { b++ }' \
+              > .release-notes/annotation.txt || : > .release-notes/annotation.txt
+            if [ "$(tr -d '[:space:]' < .release-notes/annotation.txt)" = "$TAG" ]; then : > .release-notes/annotation.txt; fi
+          fi
+          git update-ref -d "$ANN_REF" 2>/dev/null || true
+          # END annotation
 
       # Read and Write ONLY, and no Bash: see the header. The log is read from a file rather than
       # interpolated into the prompt, so a commit body cannot break out of a quoting context, and an
@@ -542,9 +585,15 @@ jobs:
           else
             RANGE_LINK="[commits up to $TAG]($SERVER_URL/$REPO/commits/$TAG)"
           fi
+          # The tag's message, when it has one, is the body's main content (#97), ahead of the facts. It is
+          # the maintainer's own text, published as written, as the commit subjects below are.
           { echo "<!-- krateo-release-notes:fallback -->"
             echo "**${REPO##*/}** $TAG"
             echo
+            if [ -f .release-notes/annotation.txt ] && grep -q '[^[:space:]]' .release-notes/annotation.txt; then
+              cat .release-notes/annotation.txt
+              echo
+            fi
             echo "- Version: $TAG"
             echo "- Changes: $RANGE_LINK"
             echo

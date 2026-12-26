@@ -55,7 +55,7 @@ jobs:
       OWN_JOB: "true"
     runs-on: ${{ inputs.runner }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { fetch-depth: 0 }
       - &trivy_exceptions
         name: Repo's scoped Trivy exceptions (.trivyignore.yaml), if any
@@ -97,7 +97,7 @@ jobs:
       - &trivy
         name: Trivy (vuln + misconfig + secrets)
         if: ${{ env.OWN_JOB == 'true' && success() || inputs.runner != 'ubuntu-latest' && !cancelled() }}
-        uses: aquasecurity/trivy-action@v0.36.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: fs
           trivyignores: ${{ steps.trivyignore.outputs.file }}
@@ -110,7 +110,7 @@ jobs:
       - &trivy_upload
         name: Upload Trivy SARIF
         if: ${{ env.OWN_JOB == 'true' && success() || inputs.runner != 'ubuntu-latest' && !cancelled() }}
-        uses: github/codeql-action/upload-sarif@v4
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         continue-on-error: true   # code-scanning upload unavailable on private repos without GHAS
         with: { sarif_file: trivy-fs.sarif, category: trivy-fs }
       - &trivy_gate
@@ -120,7 +120,7 @@ jobs:
         # misconfig, so a critical cannot merge (org admins bypass). Scoped to CRITICAL first — HIGH
         # stays report-only above until the fleet is baselined, then bump `severity` here to
         # CRITICAL,HIGH. `ignore-unfixed` drops CRITICAL vulns that have no available fix.
-        uses: aquasecurity/trivy-action@v0.36.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: fs
           trivyignores: ${{ steps.trivyignore.outputs.file }}
@@ -419,12 +419,12 @@ jobs:
       matrix:
         language: ${{ fromJSON(needs.detect.outputs.codeql_langs) }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: github/codeql-action/init@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           languages: ${{ matrix.language }}
-      - uses: github/codeql-action/autobuild@v4
-      - uses: github/codeql-action/analyze@v4
+      - uses: github/codeql-action/autobuild@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         continue-on-error: true   # result upload unavailable on private repos without GHAS
         with:
           category: "/language:${{ matrix.language }}"
@@ -442,12 +442,12 @@ jobs:
       run:
         working-directory: ${{ matrix.mod }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # v6, not v5: v6 reads go.mod's `toolchain` line and v5 reads only `go`. govulncheck reports
       # standard-library vulnerabilities against the Go it runs on. Under v5 a module at
       # `go 1.26.0` + `toolchain go1.26.10` was scanned on 1.26.0 and listed ~36 stdlib findings
       # that its 1.26.10 builds do not have (krateo-platformops/provider-runtime#19).
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version-file: ${{ matrix.mod }}/go.mod
       # `@latest` TOOK EVERY GO REPO'S CI DOWN ORG-WIDE on 2026-10-28. x/vuln v1.9.0 became
@@ -531,7 +531,7 @@ jobs:
           fi
           echo 'IyEvdXNyL2Jpbi9lbnYgcHl0aG9uMwoiIiJvdGVsLWF1ZGl0IOKAlCBhdWRpdHMgYSBHbyByZXBvIGZvciBPVGVsIG9ic2VydmFiaWxpdHkgYWRoZXJlbmNlICg0IGRpbWVuc2lvbnMpLgpTa2lwcyByZXBvcyB3aXRoIG5vIE9UZWwgZGVwcy4gUmVwb3J0LWZpcnN0IGJ5IGRlZmF1bHQ7IHNldCBPVEVMX0FVRElUX0dBVEU9MSB0byBmYWlsIENJIG9uIGZpbmRpbmdzLgpEaW1lbnNpb25zOiAoMSkgYWRoZXJlbmNlLCAoMikgc2VtYW50aWMtY29udmVudGlvbiwgKDMpIGRlcGVuZGVuY3kvc3VwcGx5LWNoYWluLCAoNCkgYXVkaXQtc2lnbmFsIHdpcmluZy4iIiIKaW1wb3J0IG9zLCByZSwgc3lzLCBzdWJwcm9jZXNzCgpST09UID0gb3MuZW52aXJvbi5nZXQoIk9URUxfQVVESVRfUk9PVCIsICIuIikKR0FURSA9IG9zLmVudmlyb24uZ2V0KCJPVEVMX0FVRElUX0dBVEUiLCAiMCIpID09ICIxIgpmaW5kaW5ncyA9IFtdCmRlZiBhZGQoZGltLCBtc2cpOiBmaW5kaW5ncy5hcHBlbmQoKGRpbSwgbXNnKSkKCmdvbW9kX3BhdGggPSBvcy5wYXRoLmpvaW4oUk9PVCwgImdvLm1vZCIpCmlmIG5vdCBvcy5wYXRoLmlzZmlsZShnb21vZF9wYXRoKToKICAgIHByaW50KCJvdGVsLWF1ZGl0OiBubyBnby5tb2Qg4oCUIG5vdCBhIEdvIGNvbXBvbmVudCwgU0tJUCIpOyBzeXMuZXhpdCgwKQpnb21vZCA9IG9wZW4oZ29tb2RfcGF0aCwgZXJyb3JzPSJpZ25vcmUiKS5yZWFkKCkKaWYgImdvLm9wZW50ZWxlbWV0cnkuaW8vb3RlbCIgbm90IGluIGdvbW9kOgogICAgcHJpbnQoIm90ZWwtYXVkaXQ6IHJlcG8gaGFzIG5vIE9UZWwgZGVwZW5kZW5jeSDigJQgU0tJUCAobm90IGFuIGluc3RydW1lbnRlZCBjb21wb25lbnQpIik7IHN5cy5leGl0KDApCgpnb2ZpbGVzID0gW10KZm9yIHIsIF8sIGZzIGluIG9zLndhbGsoUk9PVCk6CiAgICBpZiBvcy5zZXAgKyAiLmdpdCIgaW4gciBvciBvcy5zZXAgKyAidmVuZG9yIiBpbiByOgogICAgICAgIGNvbnRpbnVlCiAgICBmb3IgZiBpbiBmczoKICAgICAgICBpZiBmLmVuZHN3aXRoKCIuZ28iKSBhbmQgbm90IGYuZW5kc3dpdGgoIl90ZXN0LmdvIik6CiAgICAgICAgICAgIGdvZmlsZXMuYXBwZW5kKG9zLnBhdGguam9pbihyLCBmKSkKX2Jsb2JzID0ge2dmOiBvcGVuKGdmLCBlcnJvcnM9Imlnbm9yZSIpLnJlYWQoKSBmb3IgZ2YgaW4gZ29maWxlc30KaWYgbm90IGFueShyZS5zZWFyY2gociJeXHMqZnVuYyBtYWluXHMqXCgiLCBiLCByZS5NKSBmb3IgYiBpbiBfYmxvYnMudmFsdWVzKCkpOgogICAgcHJpbnQoIm90ZWwtYXVkaXQ6IG5vIG1haW4gcGFja2FnZSDigJQgbGlicmFyeS90b29saW5nLCBTS0lQIChhZGhlcmVuY2UgdGFyZ2V0cyBkZXBsb3lhYmxlIGNvbXBvbmVudHMpIikKICAgIHN5cy5leGl0KDApCmRlZiBhbnlfbWF0Y2gocGF0cyk6CiAgICByeCA9IHJlLmNvbXBpbGUoInwiLmpvaW4ocGF0cykpCiAgICByZXR1cm4gYW55KHJ4LnNlYXJjaChiKSBmb3IgYiBpbiBfYmxvYnMudmFsdWVzKCkpCgojICgxKSBBREhFUkVOQ0Ug4oCUIHRoZSBPVGVsIHN0YW5kYXJkIHNpZ25hbHMgbXVzdCBiZSB3aXJlZAppZiBub3QgYW55X21hdGNoKFtyIk5ld1RyYWNlclByb3ZpZGVyIiwgciJTZXRUcmFjZXJQcm92aWRlciIsIHIib3RlbGh0dHBcLiJdKToKICAgIGFkZCgiYWRoZXJlbmNlIiwgInRyYWNpbmcgbm90IHdpcmVkIChubyBOZXdUcmFjZXJQcm92aWRlci9TZXRUcmFjZXJQcm92aWRlci9vdGVsaHR0cCkiKQppZiBub3QgYW55X21hdGNoKFtyIk5ld01ldGVyUHJvdmlkZXIiLCByIlNldE1ldGVyUHJvdmlkZXIiLCByIm90ZWxodHRwXC4iXSk6CiAgICBhZGQoImFkaGVyZW5jZSIsICJtZXRyaWNzIG5vdCB3aXJlZCAobm8gTmV3TWV0ZXJQcm92aWRlci9TZXRNZXRlclByb3ZpZGVyKSIpCmlmIG5vdCBhbnlfbWF0Y2goW3IiTmV3TG9nZ2VyUHJvdmlkZXIiLCByIm90bHBsb2ciXSk6CiAgICBhZGQoImFkaGVyZW5jZSIsICJPVExQIGxvZ2dpbmcgbm90IHdpcmVkIChubyBOZXdMb2dnZXJQcm92aWRlci9vdGxwbG9nKSIpCmlmIG5vdCBhbnlfbWF0Y2goW3Iic2VtY29udlwuU2VydmljZU5hbWUiLCByIlNlcnZpY2VOYW1lS2V5Iiwgcicic2VydmljZVwubmFtZSInXSk6CiAgICBhZGQoImFkaGVyZW5jZSIsICJzZXJ2aWNlLm5hbWUgbm90IHNldCAoc2VtY29udi5TZXJ2aWNlTmFtZSkiKQoKIyAoMikgU0VNQU5USUMtQ09OVkVOVElPTiDigJQgb25lIHBpbm5lZCBzZW1jb252IHZlcnNpb24Kc2VtID0gc2V0KHJlLmZpbmRhbGwociJnb1wub3BlbnRlbGVtZXRyeVwuaW8vb3RlbC9zZW1jb252Lyh2WzAtOV0rXC5bMC05XStcLlswLTldKykiLAogICAgICAgICAgICAgICAgICAgICBnb21vZCArICIiLmpvaW4oX2Jsb2JzLnZhbHVlcygpKSkpCmlmIG5vdCBzZW06CiAgICBhZGQoInNlbWNvbnYiLCAibm8gdmVyc2lvbmVkIG90ZWwvc2VtY29udiBpbXBvcnQgZm91bmQgKGFkLWhvYyBhdHRyaWJ1dGUga2V5cz8pIikKZWxpZiBsZW4oc2VtKSA+IDE6CiAgICBhZGQoInNlbWNvbnYiLCBmIm11bHRpcGxlIHNlbWNvbnYgdmVyc2lvbnMgaW4gdXNlIHtzb3J0ZWQoc2VtKX0g4oCUIHBpbiBleGFjdGx5IG9uZSIpCgojICgzKSBERVBFTkRFTkNZIC8gU1VQUExZLUNIQUlOIOKAlCBnb3Z1bG5jaGVjayAoY292ZXJzIE9UZWwgKyBhbGwgZGVwcykKdHJ5OgogICAgciA9IHN1YnByb2Nlc3MucnVuKFsiZ292dWxuY2hlY2siLCAiLi8uLi4iXSwgY3dkPVJPT1QsIGNhcHR1cmVfb3V0cHV0PVRydWUsIHRleHQ9VHJ1ZSwgdGltZW91dD00MjApCiAgICBvdXQgPSByLnN0ZG91dCArIHIuc3RkZXJyCiAgICBpZiByZS5zZWFyY2gociJWdWxuZXJhYmlsaXR5ICN8PT09IFN5bWJvbCBSZXN1bHRzID09PS4qVnVsbmVyYWIiLCBvdXQsIHJlLlMpIG9yICJObyB2dWxuZXJhYmlsaXRpZXMgZm91bmQiIG5vdCBpbiBvdXQgYW5kIHIucmV0dXJuY29kZSBub3QgaW4gKDAsKToKICAgICAgICBpZiAiTm8gdnVsbmVyYWJpbGl0aWVzIGZvdW5kIiBub3QgaW4gb3V0OgogICAgICAgICAgICBhZGQoImRlcHMiLCAiZ292dWxuY2hlY2sgcmVwb3J0ZWQgZmluZGluZ3MgKHNlZSBsb2cgdGFpbCkiKQogICAgICAgICAgICBwcmludCgiLS0tLSBnb3Z1bG5jaGVjayAodGFpbCkgLS0tLVxuIiArIG91dFstMTUwMDpdKQpleGNlcHQgRmlsZU5vdEZvdW5kRXJyb3I6CiAgICBwcmludCgib3RlbC1hdWRpdDogZ292dWxuY2hlY2sgbm90IGluc3RhbGxlZCDigJQgZGVwcyBjaGVjayBza2lwcGVkIikKZXhjZXB0IEV4Y2VwdGlvbiBhcyBlOgogICAgcHJpbnQoZiJvdGVsLWF1ZGl0OiBnb3Z1bG5jaGVjayBza2lwcGVkICh7ZX0pIikKCiMgKDQpIEFVRElULVNJR05BTCBXSVJJTkcg4oCUIGlmIGFuIGF1ZGl0IHBhY2thZ2UgZXhpc3RzLCBpdCBtdXN0IGZlZWQgYW4gT1RMUCBsb2dnZXIKaWYgYW55X21hdGNoKFtyInN1cHBvcnQvYXVkaXQiLCByImF1ZGl0XC5TZXREZWZhdWx0IiwgciJhdWRpdFwuTmV3XCgiXSk6CiAgICBpZiBub3QgYW55X21hdGNoKFtyImxvZ1Byb3ZpZGVyXC5Mb2dnZXIiLCByIkxvZ2dlclByb3ZpZGVyIiwgciJvdGxwbG9nIl0pOgogICAgICAgIGFkZCgiYXVkaXQiLCAiYXVkaXQgcGFja2FnZSBwcmVzZW50IGJ1dCBub3Qgd2lyZWQgdG8gYW4gT1RMUCBMb2dnZXJQcm92aWRlciIpCgpwcmludChmIlxuPT09IG90ZWwtYXVkaXQ6IHsnRklORElOR1MnIGlmIGZpbmRpbmdzIGVsc2UgJ0NMRUFOJ30gKHtsZW4oZmluZGluZ3MpfSkg4oCUIHtvcy5wYXRoLmJhc2VuYW1lKG9zLnBhdGguYWJzcGF0aChST09UKSl9ID09PSIpCmZvciBkaW0sIG1zZyBpbiBmaW5kaW5nczoKICAgIHByaW50KGYiICBbe2RpbX1dIHttc2d9IikKaWYgbm90IGZpbmRpbmdzOgogICAgcHJpbnQoIiAgYWxsIE9UZWwgYWRoZXJlbmNlIGNoZWNrcyBwYXNzZWQiKQpzeXMuZXhpdCgxIGlmIChmaW5kaW5ncyBhbmQgR0FURSkgZWxzZSAwKQo=' | base64 -d > /tmp/otel-audit.py
           python3 /tmp/otel-audit.py
-      - uses: github/codeql-action/upload-sarif@v4
+      - uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         continue-on-error: true   # code-scanning upload unavailable on private repos without GHAS
         with: { sarif_file: gosec.sarif, category: gosec }
 
@@ -541,8 +541,8 @@ jobs:
     if: ${{ !cancelled() && needs.detect.outputs.node == 'true' }}
     runs-on: ${{ inputs.runner }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           package-manager-cache: false
           node-version: ${{ inputs.node-version }}
@@ -563,9 +563,9 @@ jobs:
       OWN_JOB: "true"
     runs-on: ${{ inputs.runner }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - &setup_helm
-        uses: azure/setup-helm@v5
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         if: ${{ env.OWN_JOB == 'true' && success() || inputs.runner != 'ubuntu-latest' && !cancelled() && env.HAS_CHART == 'true' }}
         with:
           # The helm every chart workflow here pins (release-oci, chart-images). Unset, setup-helm installs "latest".
@@ -580,7 +580,7 @@ jobs:
       - &kube_linter
         name: kube-linter
         if: ${{ env.OWN_JOB == 'true' && success() || inputs.runner != 'ubuntu-latest' && !cancelled() && env.HAS_CHART == 'true' }}
-        uses: stackrox/kube-linter-action@v1
+        uses: stackrox/kube-linter-action@87802a2f4e01abebb3ee3c67a3002fea71f6eae5 # v1.0.7
         with: { directory: . }
         continue-on-error: true
 
@@ -591,7 +591,7 @@ jobs:
       OWN_JOB: "true"
     runs-on: ${{ inputs.runner }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # syft is installed here rather than by anchore/sbom-action, which downloads it anonymously
       # with no retry and so failed this job under GitHub's 2026-11-09 incident. Same tool and
       # version the action used (v1.42.3), fetched with the job's token, retried on transient
@@ -613,13 +613,13 @@ jobs:
           tar -xzf "${{ steps.syft.outputs.path }}" -C "$RUNNER_TEMP" syft
           "$RUNNER_TEMP/syft" scan dir:. -o spdx-json=sbom.spdx.json
       - &sbom_upload
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ env.OWN_JOB == 'true' && success() || inputs.runner != 'ubuntu-latest' && !cancelled() }}
         with: { name: sbom, path: sbom.spdx.json }
       - &image_scan
         name: Trivy image scan (optional)
         if: ${{ inputs.image-ref != '' && (env.OWN_JOB == 'true' && success() || inputs.runner != 'ubuntu-latest' && !cancelled()) }}
-        uses: aquasecurity/trivy-action@v0.36.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: image
           image-ref: ${{ inputs.image-ref }}
@@ -630,7 +630,7 @@ jobs:
       - &image_scan_upload
         name: Upload image SARIF
         if: ${{ inputs.image-ref != '' && (env.OWN_JOB == 'true' && success() || inputs.runner != 'ubuntu-latest' && !cancelled()) }}
-        uses: github/codeql-action/upload-sarif@v4
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         continue-on-error: true   # code-scanning upload unavailable on private repos without GHAS
         with: { sarif_file: trivy-image.sarif, category: trivy-image }
 
@@ -646,7 +646,7 @@ jobs:
       codeql_advisory: ${{ steps.d.outputs.codeql_advisory }}
       chart: ${{ steps.d.outputs.chart }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: ${{ inputs.runner == 'ubuntu-latest' && 1 || 0 }}   # the combined form also scans the history
       - id: d
