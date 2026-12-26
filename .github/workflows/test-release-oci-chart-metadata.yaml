@@ -1,0 +1,35 @@
+# NOT reusable: this repo's own check of release-oci.yaml's chart metadata warnings
+# (.github/scripts/release_oci_chart_metadata_test.py: the marked block runs as written, with bash and yq, against
+# throwaway charts). An icon not served from a commit of krateo-platformops or krateo-blueprints, and a home or
+# sources entry naming the predecessor organisation, each warn and never fail; with enforcement switched on they
+# fail. Only those fields are read. Plus mutants, each of which must make an arm fail.
+name: test-release-oci-chart-metadata
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/release-oci.yaml"
+      - ".github/workflows/test-release-oci-chart-metadata.yaml"
+      - ".github/scripts/release_oci_chart_metadata_test.py"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/release-oci.yaml"
+      - ".github/workflows/test-release-oci-chart-metadata.yaml"
+      - ".github/scripts/release_oci_chart_metadata_test.py"
+
+permissions:
+  contents: read
+
+jobs:
+  test-release-oci-chart-metadata:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: yq v4 is present (the block reads Chart.yaml with it)
+        run: yq --version | grep -q 'version v4\.'
+      - name: the warnings name each finding, never fail in warn mode, fail when enforced, and catch their mutants
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -I .github/scripts/release_oci_chart_metadata_test.py .
