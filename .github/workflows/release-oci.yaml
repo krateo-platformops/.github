@@ -55,7 +55,8 @@
 # How versions are set (a chart opts in purely by which placeholders it authors):
 #   • CHART_VERSION → the release tag (or workflow_dispatch input)
 #   • SOURCE_REF    → the release tag           (federated agents pin their source to it)
-#   • APP_VERSION   → latest semver tag of the application repo (the deployed image tag),
+#   • APP_VERSION   → in the application's own repo the tag being published, else the
+#                     application repo's highest X.Y.Z tag (the deployed image tag),
 #                     auto-derived as <org>/<repo minus -chart suffix>; a no-op for charts
 #                     that ship no image (no APP_VERSION placeholder). A chart that DOES
 #                     author it while the app repo has no plain semver tag substitutes
@@ -112,8 +113,10 @@
 #
 # appVersion, after the push: the stamp check above covers appVersion only where it authored CHART_VERSION.
 # Where it authored APP_VERSION nothing checked it at all, and that is the one the caller can get wrong without
-# an error: `app_version` defaults to the latest semver tag of the application repository, which IS the tag on a
-# tag push and is the version being REPLACED on a dispatch (the tag does not exist yet). A dispatched 1.8.0-rc.1
+# an error: without it, `app_version` is the tag being published when the run is in the application's own repository
+# and that repository has the tag, and otherwise the application repository's highest X.Y.Z tag, which is the
+# version being REPLACED on a dispatch (the tag does not exist yet). Until 2026-12-28 it was always the highest tag, so
+# a repair of an older line (oasgen-provider 1.24.1, tagged after 1.25.0) was published with the newer image. A dispatched 1.8.0-rc.1
 # would publish a chart stamped 1.8.0-rc.1 whose deployments pull 1.7.0 images, and every consumer arm run
 # against it PASSES, because 1.7.0 is the baseline those consumers already measured: not an error, not a 404, a
 # complete and plausible wrong result (found by the oasgen-provider session, 2026-12-01). So:
@@ -574,7 +577,7 @@ on:
         type: string
         default: ""
       app_version:
-        description: "App image version (APP_VERSION). Default: latest semver tag of the app repo."
+        description: "App image version (APP_VERSION). Default: in the app's own repo the tag being published, else the app repo's highest X.Y.Z tag."
         type: string
         default: ""
       oci_repo:
@@ -942,12 +945,26 @@ jobs:
           # END chart-version check
           # App repo by convention: <org>/<this repo with any -chart suffix stripped>.
           APP_REPO="${GITHUB_REPOSITORY%-chart}"
+          # BEGIN app-version default (.github/scripts/release_oci_appversion_default_test.py runs it)
+          # Without app_version, in the application's own repository: the tag being published, when the repository has it;
+          # only otherwise its highest X.Y.Z tag. The highest tag alone was wrong for every repair of an older line:
+          # oasgen-provider 1.24.1, tagged after 1.25.0, was published on 2026-12-28 with APP_VERSION 1.25.0.
+          # In a -chart repository chart and application are numbered on their own, so a tag of the application that
+          # happens to carry the chart's version says nothing: there it stays the highest X.Y.Z tag, with the warning.
           if [ -n "${APP_VERSION_INPUT}" ]; then
             APP_VERSION="${APP_VERSION_INPUT}"
           else
-            APP_VERSION="$(gh api "repos/${APP_REPO}/tags" --paginate --jq '.[].name' 2>/dev/null \
-              | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1 || true)"
+            APP_TAGS="$(gh api "repos/${APP_REPO}/tags" --paginate --jq '.[].name' 2>/dev/null || true)"
+            if [ "${APP_REPO}" = "${GITHUB_REPOSITORY}" ] && grep -qxF -- "${CHART_VERSION}" <<< "${APP_TAGS}"; then
+              APP_VERSION="${CHART_VERSION}"
+            else
+              APP_VERSION="$(printf '%s\n' "${APP_TAGS}" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1 || true)"
+              if [ -n "${APP_VERSION}" ]; then
+                echo "::warning::app_version defaults to the highest X.Y.Z tag of ${APP_REPO}, ${APP_VERSION} (this is not the application's own repository, or it has no tag ${CHART_VERSION}). Pass app_version when that is not the image this chart deploys."
+              fi
+            fi
           fi
+          # END app-version default
           echo "chart_version=${CHART_VERSION}" >> "$GITHUB_OUTPUT"
           echo "app_version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
           echo "resolved: CHART_VERSION=${CHART_VERSION}  APP_VERSION=${APP_VERSION:-<none>}  (APP_REPO=${APP_REPO})"
