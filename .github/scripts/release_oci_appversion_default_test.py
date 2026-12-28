@@ -17,8 +17,9 @@ step writes to GITHUB_OUTPUT:
     the tags cannot be read                          -> nothing resolved (the app-version gate refuses that later)
 
 Then two mutants that must be caught by some arm: the old rule (always the highest X.Y.Z tag) put back in place of the
-marked block, and the exact-tag branch deleted. Fails (exit 2) when the step or the marked block cannot be read: a
-setup failure must not look like a subject failure.
+marked block, and the exact-tag branch deleted. A step without the marked block fails (exit 1) after the arms, which
+run the whole step, so the old rule is red on the arms themselves. Fails (exit 2) when the workflow or the step cannot
+be read: a setup failure must not look like a subject failure.
 """
 import os
 import subprocess
@@ -52,11 +53,6 @@ except (OSError, yaml.YAMLError) as err:
 if len(steps) != 1:
     measurement_failed("expected one %r step in %s, found %d" % (STEP, WF, len(steps)))
 script = steps[0]["run"]
-lines = script.split("\n")
-b = [i for i, l in enumerate(lines) if BEGIN in l]
-e = [i for i, l in enumerate(lines) if END in l]
-if len(b) != 1 or len(e) != 1 or b[0] >= e[0]:
-    measurement_failed("the app-version default block is not marked exactly once")
 
 STUB = """#!/bin/sh
 echo called >> "$GH_CALLS"
@@ -117,6 +113,15 @@ for arm in ARMS:
     print("%s  %s" % ("ok  " if not problems else "FAIL", arm[0]) + ("" if not problems else ": " + "; ".join(problems)))
     failures += ["%s: %s" % (arm[0], p) for p in problems]
 
+# The arms above run the whole step whatever it holds, so the defect itself turns them red; the mutants need the marked
+# block, and a step without it is a failure here, not a broken instrument (it is what the rule looked like before).
+lines = script.split("\n")
+b = [i for i, l in enumerate(lines) if BEGIN in l]
+e = [i for i, l in enumerate(lines) if END in l]
+if len(b) != 1 or len(e) != 1 or b[0] >= e[0]:
+    print("FAIL  the app-version default block is not marked exactly once: the mutants cannot run")
+    print("\n".join(["", "FAILED:"] + failures + ["the app-version default block is not marked"]))
+    sys.exit(1)
 block_old = "\n".join(lines[:b[0]] + [OLD_RULE] + lines[e[0] + 1:])
 no_exact = script.replace('if grep -qxF -- "${CHART_VERSION}" <<< "${APP_TAGS}"; then', "if false; then", 1)
 if no_exact == script:
