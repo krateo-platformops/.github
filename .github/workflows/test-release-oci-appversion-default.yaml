@@ -1,7 +1,7 @@
 # NOT reusable: this repo's own check that release-oci.yaml, given no app_version, takes the application repository's tag
 # named like the version being published, and its highest X.Y.Z tag only when there is no such tag
 # (.github/scripts/release_oci_appversion_default_test.py: the workflow's own "Resolve versions" step run as written
-# against a stubbed `gh`, seven arms and two mutants). oasgen-provider 1.24.1, tagged after 1.25.0, was published on
+# against a stubbed `gh`, eight arms and three mutants). oasgen-provider 1.24.1, tagged after 1.25.0, was published on
 # 2026-12-28 with APP_VERSION 1.25.0.
 name: test-release-oci-appversion-default
 

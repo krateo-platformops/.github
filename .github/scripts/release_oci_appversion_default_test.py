@@ -12,12 +12,14 @@ step writes to GITHUB_OUTPUT:
     tags 1.26.0-rc.1 1.25.0, publishing 1.26.0-rc.1 -> 1.26.0-rc.1
     a -chart repository whose application has no tag of the chart's version (tags 1.2.0 1.3.0, publishing 0.5.0)
                                                      -> 1.3.0, the highest X.Y.Z tag, with a warning naming it
+    a -chart repository whose application happens to have it (tags 1.2.0 1.3.0, publishing 1.2.0)
+                                                     -> 1.3.0 with the warning: chart and app are numbered on their own
     tags 1.24.10 1.24.1, publishing 1.24.1          -> 1.24.1   (exact match, not a prefix)
     app_version given (2.0.0)                        -> 2.0.0 and the tags are never asked for
     the tags cannot be read                          -> nothing resolved (the app-version gate refuses that later)
 
-Then two mutants that must be caught by some arm: the old rule (always the highest X.Y.Z tag) put back in place of the
-marked block, and the exact-tag branch deleted. A step without the marked block fails (exit 1) after the arms, which
+Then three mutants that must be caught by some arm: the old rule (always the highest X.Y.Z tag) put back in place of
+the marked block, the exact-tag branch deleted, and its own-repository condition removed (review on .github#288). A step without the marked block fails (exit 1) after the arms, which
 run the whole step, so the old rule is red on the arms themselves. Fails (exit 2) when the workflow or the step cannot
 be read: a setup failure must not look like a subject failure.
 """
@@ -61,7 +63,7 @@ for t in $GH_TAGS; do echo "$t"; done
 """
 
 
-def run(text, version, tags, given=""):
+def run(text, version, tags, given="", repo="krateo-platformops/example"):
     with tempfile.TemporaryDirectory() as d:
         os.mkdir(os.path.join(d, "bin"))
         gh = os.path.join(d, "bin", "gh")
@@ -71,29 +73,33 @@ def run(text, version, tags, given=""):
         open(p, "w").write(text)
         open(out, "w").close()
         env = dict(os.environ, CHART_VERSION_INPUT=version, APP_VERSION_INPUT=given, GITHUB_REF_NAME=version,
-                   GITHUB_REPOSITORY="krateo-platformops/example", GH_TOKEN="", GITHUB_OUTPUT=out,
+                   GITHUB_REPOSITORY=repo, GH_TOKEN="", GITHUB_OUTPUT=out,
                    GH_TAGS=tags, GH_CALLS=calls, PATH=os.path.join(d, "bin") + os.pathsep + os.environ["PATH"])
         r = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", p], env=env, capture_output=True, text=True)
         got = [l.split("=", 1)[1] for l in open(out).read().splitlines() if l.startswith("app_version=")]
         return r.returncode, (got[0] if len(got) == 1 else None), r.stdout + r.stderr, os.path.exists(calls)
 
 
-# (label, chart version, tags the application repository has, app_version given, wanted, wanted warning, gh may be asked)
+# (label, chart version, tags the application repository has, app_version given, wanted, wanted warning, gh may be asked,
+#  the repository the run is in: the application's own, or a -chart repository whose application is krateo-platformops/example)
+OWN, CHART = "krateo-platformops/example", "krateo-platformops/example-chart"
 ARMS = [
-    ("repair of an older line", "1.24.1", "1.25.0 1.24.1 1.24.0", "", "1.24.1", False, True),
-    ("the newest line", "1.25.0", "1.25.0 1.24.1 1.24.0", "", "1.25.0", False, True),
-    ("a pre-release with its own tag", "1.26.0-rc.1", "1.26.0-rc.1 1.25.0", "", "1.26.0-rc.1", False, True),
-    ("a -chart repository, no tag of the chart's version", "0.5.0", "1.2.0 1.3.0", "", "1.3.0", True, True),
-    ("exact match, not a prefix", "1.24.1", "1.24.10 1.24.1", "", "1.24.1", False, True),
-    ("app_version given", "1.24.1", "1.25.0 1.24.1", "2.0.0", "2.0.0", False, False),
-    ("the tags cannot be read", "1.24.1", "UNREADABLE", "", "", False, True),
+    ("repair of an older line", "1.24.1", "1.25.0 1.24.1 1.24.0", "", "1.24.1", False, True, OWN),
+    ("the newest line", "1.25.0", "1.25.0 1.24.1 1.24.0", "", "1.25.0", False, True, OWN),
+    ("a pre-release with its own tag", "1.26.0-rc.1", "1.26.0-rc.1 1.25.0", "", "1.26.0-rc.1", False, True, OWN),
+    ("a -chart repository, no tag of the chart's version", "0.5.0", "1.2.0 1.3.0", "", "1.3.0", True, True, CHART),
+    ("a -chart repository whose application happens to have the chart's version as a tag", "1.2.0", "1.2.0 1.3.0", "",
+     "1.3.0", True, True, CHART),
+    ("exact match, not a prefix", "1.24.1", "1.24.10 1.24.1", "", "1.24.1", False, True, OWN),
+    ("app_version given", "1.24.1", "1.25.0 1.24.1", "2.0.0", "2.0.0", False, False, OWN),
+    ("the tags cannot be read", "1.24.1", "UNREADABLE", "", "", False, True, OWN),
 ]
-EXPECTED_ARMS = len(ARMS) + 2
+EXPECTED_ARMS = len(ARMS) + 3
 
 
 def judge(text, arm):
-    label, version, tags, given, want, warn, may_ask = arm
-    rc, got, out, asked = run(text, version, tags, given)
+    label, version, tags, given, want, warn, may_ask, repo = arm
+    rc, got, out, asked = run(text, version, tags, given, repo)
     problems = []
     if rc != 0:
         problems.append("the step failed (exit %d): %s" % (rc, out.strip()[-300:]))
@@ -123,10 +129,13 @@ if len(b) != 1 or len(e) != 1 or b[0] >= e[0]:
     print("\n".join(["", "FAILED:"] + failures + ["the app-version default block is not marked"]))
     sys.exit(1)
 block_old = "\n".join(lines[:b[0]] + [OLD_RULE] + lines[e[0] + 1:])
-no_exact = script.replace('if grep -qxF -- "${CHART_VERSION}" <<< "${APP_TAGS}"; then', "if false; then", 1)
-if no_exact == script:
-    measurement_failed("the exact-tag branch could not be found to delete")
-for label, text in (("the old rule, always the highest tag", block_old), ("the exact-tag branch deleted", no_exact)):
+EXACT = 'if [ "${APP_REPO}" = "${GITHUB_REPOSITORY}" ] && grep -qxF -- "${CHART_VERSION}" <<< "${APP_TAGS}"; then'
+no_exact = script.replace(EXACT, "if false; then", 1)
+no_repo = script.replace(EXACT, 'if grep -qxF -- "${CHART_VERSION}" <<< "${APP_TAGS}"; then', 1)
+if no_exact == script or no_repo == script:
+    measurement_failed("the exact-tag branch could not be found to mutate")
+for label, text in (("the old rule, always the highest tag", block_old), ("the exact-tag branch deleted", no_exact),
+                    ("the own-repository condition removed", no_repo)):
     ran += 1
     caught = [a[0] for a in ARMS if judge(text, a)]
     print("%s  mutant %-40s %s" % ("ok  " if caught else "FAIL", label, "caught by: " + ", ".join(caught) if caught else "NOT CAUGHT"))
