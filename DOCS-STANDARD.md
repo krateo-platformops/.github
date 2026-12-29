@@ -29,7 +29,7 @@ docs/
 ├── examples.md           # index of examples/, one line each
 ├── release.md            # how a release ships (runbook)
 ├── log.md                # curated chronological history
-└── llms.txt              # version-pinned agent index of this bundle
+└── llms.txt              # agent index of this bundle, read at the tag you run
 examples/
 └── <name>/…              # at least one runnable example (§5)
 ```
@@ -147,8 +147,16 @@ The README links; it never duplicates bundle content.
 ## 6. `docs/llms.txt` — the agent entry point (kept, formalized)
 
 The 11 repos that already ship `llms.txt` invented the right thing; it becomes uniform:
-an ordered, one-line-described list of every file in the bundle + examples, pinned to
-the release tag by the release workflow — an agent reading chart X.Y.Z gets X.Y.Z docs.
+an ordered, one-line-described list of every file in the bundle + examples. An agent
+reads the files at the tag it runs, so chart X.Y.Z gets X.Y.Z docs, and the index itself
+names no version: a version written into it is right at one tag and wrong at every later one.
+
+- The first line is `# <name>: LLM doc index. Read the files at the tag you run.`
+- Every other line is a comment (`#`) or an entry `<path>: <what it is>`, the path counted
+  from the repository root: `docs/index.md: the map`, `README.md: …`, `SECURITY.md: …`,
+  never a bare `index.md`.
+- Every entry points to a file that exists at that tag (checked). Every file under `docs/` has its
+  entry (asked, not checked yet).
 
 ## 7. Conformance — enforced or it doesn't exist
 
@@ -158,7 +166,8 @@ workflow:
 
 1. The exact core file set exists — nothing missing, README sections present in order.
 2. Every `docs/**/*.md` has valid frontmatter (`type` from the registry, title, description).
-3. All relative markdown links resolve; `llms.txt` entries resolve.
+3. All relative markdown links resolve; every `llms.txt` entry resolves from the repository root, and its first line names no version
+   (a warning for one release, then an error; an entry with a slash that does not resolve was always an error).
 4. Banned strings anywhere in docs: `krateoplatformops/`, `github.com/braghettos`. <!-- lint-docs: allow-banned -->
    A line that *cites* one (a record of another chart's metadata, a transcript that is the
    evidence for a finding) carries `<!-- lint-docs: allow-banned -->`; a marker alone on the

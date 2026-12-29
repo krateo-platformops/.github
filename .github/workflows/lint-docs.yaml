@@ -197,13 +197,46 @@ jobs:
                   if not pathlib.Path(target).exists():
                       errors.append(f"README.md: broken relative link '{target}'")
 
-          # 6. llms.txt entries resolve
+          # 6. llms.txt: the first line names no version, and every entry resolves from the repository root.
+          # An assistant reads the files at the tag it runs, so a version in the first line is only ever right at one
+          # tag and wrong at every later one (seen: a first line naming 1.4.3 in a repository at 1.8.249). Entries
+          # with a slash were always checked (an error, as before). Entries without one, and the first line, are new:
+          # `index.md: the map` used to pass unchecked even where no such file exists at the root. The new findings
+          # are WARNINGS in this release, because callers that run lint-docs at @main get every change at once; the
+          # next release turns LLMS_STRICT on. (.github/scripts/lint_docs_llms_test.py runs this block.)
+          LLMS_STRICT = False
+          LLMS_FIRST = "# <name>: LLM doc index. Read the files at the tag you run."
+          LLMS_VERSION = re.compile(
+              r"(?<![\w.-])v?\d+\.(?:\d+|x)(?:\.\d+)?(?:-[0-9A-Za-z.-]*[0-9A-Za-z])?(?![\w]|\.\w)"
+              r"|(?<![\w-])v\d+-\d+-\d+(?![\w-])|<release-tag>|(?<![\w-])pinned(?![\w-])", re.I)
+          LLMS_OLD = re.compile(r"^([A-Za-z0-9_./-]+/[A-Za-z0-9_./-]+\.[a-z]+)(?::|\s|$)")
+          LLMS_ENTRY = re.compile(r"^(?:[-*]\s+)?([A-Za-z0-9_.][A-Za-z0-9_./-]*\.(?:md|txt|yaml|yml|json|lock|tpl|sh|py|go|svg|png|toml))(?::\s|:$|$)")
           llms = DOCS/"llms.txt"
           if llms.is_file():
-              for line in llms.read_text(encoding="utf-8", errors="replace").splitlines():
-                  m = re.match(r"^([A-Za-z0-9_./-]+/[A-Za-z0-9_./-]+\.[a-z]+)(?::|\s|$)", line.strip())
-                  if m and not pathlib.Path(m.group(1)).exists():
-                      errors.append(f"{DOCS}/llms.txt: entry '{m.group(1)}' does not exist")
+              new = errors if LLMS_STRICT else warns
+              llines = llms.read_text(encoding="utf-8", errors="replace").splitlines()
+              first = llines[0].strip() if llines else ""
+              if not first.startswith("#"):
+                  new.append(f"{DOCS}/llms.txt:1: the first line is the title, starting with '#': '{LLMS_FIRST}' (found '{first[:120]}')")
+              elif LLMS_VERSION.search(first):
+                  new.append(f"{DOCS}/llms.txt:1: the first line names no version: '{LLMS_FIRST}' (found '{first[:120]}')")
+              for n, line in enumerate(llines, 1):
+                  st = line.strip()
+                  if not st or st.startswith("#"):
+                      continue
+                  old = LLMS_OLD.match(st)
+                  if old:
+                      if not pathlib.Path(old.group(1)).exists():
+                          errors.append(f"{DOCS}/llms.txt:{n}: entry '{old.group(1)}' does not exist (paths count from the repository root)")
+                      continue
+                  m = LLMS_ENTRY.match(st)
+                  if not m or pathlib.Path(m.group(1)).exists():
+                      continue
+                  entry = m.group(1)
+                  if (DOCS/entry).exists():
+                      new.append(f"{DOCS}/llms.txt:{n}: entry '{entry}' does not exist; paths count from the repository root, so write '{DOCS}/{entry}'")
+                  else:
+                      new.append(f"{DOCS}/llms.txt:{n}: entry '{entry}' does not exist (paths count from the repository root)")
 
           for x in notices: print(f"::notice::{x}")
           for w in warns: print(f"::warning::{w}")
