@@ -481,10 +481,11 @@ jobs:
             ask "$RUNNER_TEMP/req.json"
             # The whole budget can go on reasoning, even for a one-commit release (measured: 16000 of 16000). Ask ONCE
             # more with thinking off. An answer cut off after some text is not asked for again: it is too long.
+            # This endpoint refuses chat_template_kwargs (HTTP 400); reasoning_effort is the field in its API schema.
             if [ "$FINISH" = length ] && ! has_text; then
               FIRST="$USAGE"
               echo "the first request returned no text (finish_reason length, $FIRST); asking once more with thinking off"
-              jq '. + {chat_template_kwargs: {enable_thinking: false}}' "$RUNNER_TEMP/req.json" > "$RUNNER_TEMP/req-no-thinking.json"
+              jq '. + {reasoning_effort: "none"}' "$RUNNER_TEMP/req.json" > "$RUNNER_TEMP/req-no-thinking.json"
               ask "$RUNNER_TEMP/req-no-thinking.json"
             fi
             if [ "$FINISH" != stop ]; then

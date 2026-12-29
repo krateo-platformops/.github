@@ -117,8 +117,8 @@ def a_thinking_off(b):
     if len(r["seen"]) != 2:
         return False
     (_, one), (auth, two) = r["seen"]
-    return (r["rc"] == 0 and r["notes"].strip() == NOTES.strip() and "chat_template_kwargs" not in one
-            and two == dict(one, chat_template_kwargs={"enable_thinking": False}) and auth == "Bearer " + KEY
+    return (r["rc"] == 0 and r["notes"].strip() == NOTES.strip() and "reasoning_effort" not in one
+            and two == dict(one, reasoning_effort="none") and auth == "Bearer " + KEY
             and "16000 output tokens, 15990 of them reasoning" in r["out"] and '"completion_tokens":7' in r["out"]
             and not r["reason"] and KEY not in r["out"] and "CLAUDE-PATH" not in r["out"])
 
@@ -158,7 +158,7 @@ MUTANTS = [
     ("an empty answer is accepted", "grep -q '[^[:space:]]' \"$RUNNER_TEMP/notes.md\"", "true", "empty"),
     ("a looping answer is accepted", '[ "$DUP" -le 3 ]', "true", "repeats"),
     ("no second request", '[ "$FINISH" = length ] && ! has_text', "false", "thinking off"),
-    ("the second request keeps thinking on", "enable_thinking: false", "enable_thinking: true", "thinking off"),
+    ("the second request keeps thinking on", 'reasoning_effort: "none"', 'reasoning_effort: "high"', "thinking off"),
     ("a cut-off text is asked for again", "&& ! has_text", "", "truncated"),
     ("the first request's numbers are lost", 'FIRST="$USAGE"', 'FIRST=""', "reasoning"),
     ("a refused key falls through", "401|403)", "499)", "bad key"),

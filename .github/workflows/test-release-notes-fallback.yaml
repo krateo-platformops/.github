@@ -53,7 +53,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: the real endpoint honours enable_thinking false
+      - name: the real endpoint honours reasoning_effort none
         env:
           OVH_AI_ENDPOINTS_TOKEN: ${{ secrets.OVH_AI_ENDPOINTS_TOKEN }}
         run: |
@@ -86,6 +86,6 @@ jobs:
           # The control shows that this model reasons unless told otherwise; without it a 0 below proves nothing.
           probe "thinking default" '{}'
           [ "$R" -gt 10 ] || { echo "::error::the control shows no reasoning, so the setting cannot be judged"; exit 1; }
-          probe "thinking off" '{"chat_template_kwargs": {"enable_thinking": false}}'
-          [ "$R" -le 10 ] || { echo "::error::the endpoint does not honour enable_thinking false"; exit 1; }
+          probe "thinking off" '{"reasoning_effort": "none"}'
+          [ "$R" -le 10 ] || { echo "::error::the endpoint does not honour reasoning_effort none"; exit 1; }
           [ "$T" -gt 0 ] || { echo "::error::the answer with thinking off has no text"; exit 1; }
