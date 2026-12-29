@@ -3,6 +3,8 @@
 # THEN ends the run red (.github/scripts/release_notes_fallback_test.py: the workflow's own claim, result,
 # publish and red blocks run as written, in step order, against a stubbed `gh`, over success, failure and
 # empty output, plus the mutants: four for the announce input, three for the tag message the fallback leads with).
+# The second job asks the real OVH endpoint, because no stub can say whether the model's server honours the
+# request field that turns thinking off. It prints numbers only.
 name: test-release-notes-fallback
 
 on:
@@ -43,3 +45,47 @@ jobs:
         run: python3 -I .github/scripts/release_notes_ovh_test.py .
       - name: private repositories don't post to a public feed
         run: python3 -I .github/scripts/release_notes_feed_visibility_test.py .
+
+  ovh-thinking-off:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: the real endpoint honours enable_thinking false
+        env:
+          OVH_AI_ENDPOINTS_TOKEN: ${{ secrets.OVH_AI_ENDPOINTS_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$OVH_AI_ENDPOINTS_TOKEN" ]; then
+            echo "::warning title=Not measured::OVH_AI_ENDPOINTS_TOKEN did not reach this run (a fork or Dependabot gets no secrets), so the endpoint was not asked."
+            exit 0
+          fi
+          # The model and the URL are the ones release-notes.yaml uses.
+          WF=.github/workflows/release-notes.yaml
+          MODEL=$(awk '/^      ovh_model:/ { f = 1 } f && /default:/ { gsub(/"/, "", $2); print $2; exit }' "$WF")
+          URL=$(awk '$1 == "OVH_URL:" { print $2; exit }' "$WF")
+          [ -n "$MODEL" ] && [ -n "$URL" ] || { echo "::error::could not read the model or the URL from $WF"; exit 1; }
+          cd "$RUNNER_TEMP"
+          # probe <name> <extra request fields>: prints numbers only. Sets R, the reasoning tokens (the length of the
+          # reasoning text when the server leaves that count out), and T, the length of the answer.
+          probe() {
+            jq -n --arg m "$MODEL" --argjson x "$2" \
+              '{model: $m, max_tokens: 2000, temperature: 0.2, messages: [{role: "user", content: "How many days are there in three weeks? Answer with one short sentence."}]} + $x' > req.json
+            CODE=$(curl -sS --max-time 180 --retry 2 --retry-delay 10 -H 'content-type: application/json' \
+              -H @<(printf 'Authorization: Bearer %s\n' "$OVH_AI_ENDPOINTS_TOKEN") \
+              --data-binary @req.json -o resp.json -w '%{http_code}' "$URL") || CODE=none
+            [ "$CODE" = 200 ] || { echo "::error::$1: not measured, the endpoint answered HTTP $CODE"; exit 1; }
+            jq -r --arg n "$1" 'def n: (numbers | floor | tostring) // "absent"; .choices[0].message as $a
+              | "\($n): completion_tokens \(.usage.completion_tokens | n), reasoning_tokens \(.usage.completion_tokens_details.reasoning_tokens | n), reasoning characters \($a.reasoning_content // $a.reasoning // "" | length), text characters \($a.content // "" | length)"' \
+              resp.json | tee -a "$GITHUB_STEP_SUMMARY"
+            R=$(jq -r '.choices[0].message as $a | (.usage.completion_tokens_details.reasoning_tokens | numbers | floor) // ($a.reasoning_content // $a.reasoning // "" | length)' resp.json)
+            T=$(jq -r '.choices[0].message.content // "" | length' resp.json)
+          }
+          # The control shows that this model reasons unless told otherwise; without it a 0 below proves nothing.
+          probe "thinking default" '{}'
+          [ "$R" -gt 10 ] || { echo "::error::the control shows no reasoning, so the setting cannot be judged"; exit 1; }
+          probe "thinking off" '{"chat_template_kwargs": {"enable_thinking": false}}'
+          [ "$R" -le 10 ] || { echo "::error::the endpoint does not honour enable_thinking false"; exit 1; }
+          [ "$T" -gt 0 ] || { echo "::error::the answer with thinking off has no text"; exit 1; }
