@@ -1,5 +1,5 @@
-# <repo-name> — LLM doc index (pinned: <release-tag>)
-# One line per file; regenerate the pin on release.
+# <repo-name>: LLM doc index. Read the files at the tag you run.
+# One line per file, its path from the repository root.
 docs/index.md: the map of this bundle
 docs/overview.md: what it does and how it works
 docs/usage.md: how to install / consume it
