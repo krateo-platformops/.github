@@ -166,7 +166,8 @@ workflow:
 
 1. The exact core file set exists — nothing missing, README sections present in order.
 2. Every `docs/**/*.md` has valid frontmatter (`type` from the registry, title, description).
-3. All relative markdown links resolve; every `llms.txt` entry resolves from the repository root, and its first line names no version.
+3. All relative markdown links resolve; every `llms.txt` entry resolves from the repository root, and its first line names no version
+   (a warning for one release, then an error; an entry with a slash that does not resolve was always an error).
 4. Banned strings anywhere in docs: `krateoplatformops/`, `github.com/braghettos`. <!-- lint-docs: allow-banned -->
    A line that *cites* one (a record of another chart's metadata, a transcript that is the
    evidence for a finding) carries `<!-- lint-docs: allow-banned -->`; a marker alone on the
