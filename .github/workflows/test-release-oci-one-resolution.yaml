@@ -1,0 +1,36 @@
+# NOT reusable: this repo's own check that release-oci.yaml resolves the chart and app versions once, in its mode job,
+# and that verify-images probes the images of exactly the version package-and-push stamps
+# (.github/scripts/release_oci_one_resolution_test.py: the rule read from the file, and four mutants). On oasgen-provider
+# 1.24.1 (2026-12-28) verify-images passed on 1.25.0's images while 1.24.1's did not exist yet (#290).
+name: test-release-oci-one-resolution
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/release-oci.yaml"
+      - ".github/workflows/test-release-oci-one-resolution.yaml"
+      - ".github/scripts/release_oci_one_resolution_test.py"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/release-oci.yaml"
+      - ".github/workflows/test-release-oci-one-resolution.yaml"
+      - ".github/scripts/release_oci_one_resolution_test.py"
+
+permissions:
+  contents: read
+
+jobs:
+  release-oci-one-resolution:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: the versions are resolved once, and the image check probes the stamped one
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install --quiet "pyyaml==6.0.2"
+          PYTHONDONTWRITEBYTECODE=1 /tmp/venv/bin/python -I .github/scripts/release_oci_one_resolution_test.py .

@@ -655,12 +655,14 @@ jobs:
   mode:
     runs-on: ${{ inputs.runner }}
     permissions:
-      contents: read # the checkout that proves a `ref` exists in the caller's repository
+      contents: read # the checkout that proves a `ref` exists in the caller's repository, and the tags the app version is read from
     outputs:
       mode: ${{ steps.resolve.outputs.mode }}
       dry_run: ${{ steps.resolve.outputs.dry_run }}
       sha: ${{ steps.resolve.outputs.sha }}
       src_ref: ${{ steps.resolve.outputs.src_ref }}
+      chart_version: ${{ steps.ver.outputs.chart_version }}
+      app_version: ${{ steps.ver.outputs.app_version }}
     steps:
       - name: Check out the caller (history, to verify a ref)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -728,6 +730,60 @@ jobs:
           echo "sha=${sha}" >> "${GITHUB_OUTPUT:-/dev/null}"
           echo "src_ref=${src_ref}" >> "${GITHUB_OUTPUT:-/dev/null}"
           # END resolve mode
+
+      # The chart and app versions, resolved ONCE, here, before any job that needs them: verify-images probes the
+      # images of exactly the version package-and-push stamps (#290). Until 3.21.0 they were resolved twice, by
+      # package-and-push and by chart-images each with its own default, and on oasgen-provider 1.24.1 (2026-12-28)
+      # verify-images was satisfied by 1.25.0's images, which existed, while 1.24.1's did not yet.
+      - name: Resolve versions
+        id: ver
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHART_VERSION_INPUT: ${{ inputs.chart_version }}
+          APP_VERSION_INPUT: ${{ inputs.app_version }}
+        run: |
+          set -euo pipefail
+          CHART_VERSION="${CHART_VERSION_INPUT:-${GITHUB_REF_NAME}}"
+          # The chart version, checked before anything is pushed. Rule 13's core (krateo-blueprints/charts
+          # PUBLISHING.md: a plain X.Y.Z, no `v`, no leading zeros), plus an optional SemVer 2.0 pre-release, which
+          # may go to GHCR and is never indexed; no +build. Each pre-release identifier is numeric without a leading
+          # zero, or alphanumeric with at least one letter or hyphen (SemVer 2.0 section 9; helm's parser refuses
+          # 1.2.3-01 too, but only after this point). Without it a version like 0.015.0 was pushed and then refused at
+          # index time, pushed but never indexed (github-provider-kog#111). CORE is the three groups of charts'
+          # PLAIN_VERSION byte for byte; .github/scripts/release_version_test.py fails if they differ.
+          # BEGIN chart-version check (.github/scripts/release_version_test.py deletes or loosens it)
+          CORE='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
+          PRE_ID='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+          if ! [[ "${CHART_VERSION}" =~ ^${CORE}(-${PRE_ID}(\.${PRE_ID})*)?$ ]]; then
+            echo "::error::chart version '${CHART_VERSION}' is not X.Y.Z with an optional SemVer pre-release (no v, no leading zeros, no +build). Nothing is pushed."
+            exit 1
+          fi
+          # END chart-version check
+          # App repo by convention: <org>/<this repo with any -chart suffix stripped>.
+          APP_REPO="${GITHUB_REPOSITORY%-chart}"
+          # BEGIN app-version default (.github/scripts/release_oci_appversion_default_test.py runs it)
+          # Without app_version, in the application's own repository: the tag being published, when the repository has it;
+          # only otherwise its highest X.Y.Z tag. The highest tag alone was wrong for every repair of an older line:
+          # oasgen-provider 1.24.1, tagged after 1.25.0, was published on 2026-12-28 with APP_VERSION 1.25.0.
+          # In a -chart repository chart and application are numbered on their own, so a tag of the application that
+          # happens to carry the chart's version says nothing: there it stays the highest X.Y.Z tag, with the warning.
+          if [ -n "${APP_VERSION_INPUT}" ]; then
+            APP_VERSION="${APP_VERSION_INPUT}"
+          else
+            APP_TAGS="$(gh api "repos/${APP_REPO}/tags" --paginate --jq '.[].name' 2>/dev/null || true)"
+            if [ "${APP_REPO}" = "${GITHUB_REPOSITORY}" ] && grep -qxF -- "${CHART_VERSION}" <<< "${APP_TAGS}"; then
+              APP_VERSION="${CHART_VERSION}"
+            else
+              APP_VERSION="$(printf '%s\n' "${APP_TAGS}" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1 || true)"
+              if [ -n "${APP_VERSION}" ]; then
+                echo "::warning::app_version defaults to the highest X.Y.Z tag of ${APP_REPO}, ${APP_VERSION} (this is not the application's own repository, or it has no tag ${CHART_VERSION}). Pass app_version when that is not the image this chart deploys."
+              fi
+            fi
+          fi
+          # END app-version default
+          echo "chart_version=${CHART_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "app_version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "resolved: CHART_VERSION=${CHART_VERSION}  APP_VERSION=${APP_VERSION:-<none>}  (APP_REPO=${APP_REPO})"
 
   # The index's preconditions, before anything is pushed (see the header): a known channel, and for any
   # channel but none, a token that is present and contains no whitespace. Presence and shape only.
@@ -820,8 +876,11 @@ jobs:
       contents: read
       packages: read
     with:
-      chart_version: ${{ inputs.chart_version }}
-      app_version: ${{ inputs.app_version }}
+      # The versions `mode` resolved, the ones package-and-push stamps: never chart-images' own default (#290). One
+      # exception: when mode resolved no app version, app_version is '' and chart-images reads the highest tag itself.
+      # Nothing is stamped then: refusal 2 in package-and-push stops the push.
+      chart_version: ${{ needs.mode.outputs.chart_version }}
+      app_version: ${{ needs.mode.outputs.app_version }}
       chart_root: ${{ inputs.chart_root }}
       vendored_dependencies: ${{ inputs.vendored_dependencies }}
       runner: ${{ inputs.runner }}
@@ -919,56 +978,6 @@ jobs:
             exit 1
           fi
 
-      - name: Resolve versions
-        id: ver
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CHART_VERSION_INPUT: ${{ inputs.chart_version }}
-          APP_VERSION_INPUT: ${{ inputs.app_version }}
-        run: |
-          set -euo pipefail
-          CHART_VERSION="${CHART_VERSION_INPUT:-${GITHUB_REF_NAME}}"
-          # The chart version, checked before anything is pushed. Rule 13's core (krateo-blueprints/charts
-          # PUBLISHING.md: a plain X.Y.Z, no `v`, no leading zeros), plus an optional SemVer 2.0 pre-release, which
-          # may go to GHCR and is never indexed; no +build. Each pre-release identifier is numeric without a leading
-          # zero, or alphanumeric with at least one letter or hyphen (SemVer 2.0 section 9; helm's parser refuses
-          # 1.2.3-01 too, but only after this point). Without it a version like 0.015.0 was pushed and then refused at
-          # index time, pushed but never indexed (github-provider-kog#111). CORE is the three groups of charts'
-          # PLAIN_VERSION byte for byte; .github/scripts/release_version_test.py fails if they differ.
-          # BEGIN chart-version check (.github/scripts/release_version_test.py deletes or loosens it)
-          CORE='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
-          PRE_ID='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
-          if ! [[ "${CHART_VERSION}" =~ ^${CORE}(-${PRE_ID}(\.${PRE_ID})*)?$ ]]; then
-            echo "::error::chart version '${CHART_VERSION}' is not X.Y.Z with an optional SemVer pre-release (no v, no leading zeros, no +build). Nothing is pushed."
-            exit 1
-          fi
-          # END chart-version check
-          # App repo by convention: <org>/<this repo with any -chart suffix stripped>.
-          APP_REPO="${GITHUB_REPOSITORY%-chart}"
-          # BEGIN app-version default (.github/scripts/release_oci_appversion_default_test.py runs it)
-          # Without app_version, in the application's own repository: the tag being published, when the repository has it;
-          # only otherwise its highest X.Y.Z tag. The highest tag alone was wrong for every repair of an older line:
-          # oasgen-provider 1.24.1, tagged after 1.25.0, was published on 2026-12-28 with APP_VERSION 1.25.0.
-          # In a -chart repository chart and application are numbered on their own, so a tag of the application that
-          # happens to carry the chart's version says nothing: there it stays the highest X.Y.Z tag, with the warning.
-          if [ -n "${APP_VERSION_INPUT}" ]; then
-            APP_VERSION="${APP_VERSION_INPUT}"
-          else
-            APP_TAGS="$(gh api "repos/${APP_REPO}/tags" --paginate --jq '.[].name' 2>/dev/null || true)"
-            if [ "${APP_REPO}" = "${GITHUB_REPOSITORY}" ] && grep -qxF -- "${CHART_VERSION}" <<< "${APP_TAGS}"; then
-              APP_VERSION="${CHART_VERSION}"
-            else
-              APP_VERSION="$(printf '%s\n' "${APP_TAGS}" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1 || true)"
-              if [ -n "${APP_VERSION}" ]; then
-                echo "::warning::app_version defaults to the highest X.Y.Z tag of ${APP_REPO}, ${APP_VERSION} (this is not the application's own repository, or it has no tag ${CHART_VERSION}). Pass app_version when that is not the image this chart deploys."
-              fi
-            fi
-          fi
-          # END app-version default
-          echo "chart_version=${CHART_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "app_version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "resolved: CHART_VERSION=${CHART_VERSION}  APP_VERSION=${APP_VERSION:-<none>}  (APP_REPO=${APP_REPO})"
-
       # The check that keeps a published version from being replaced (see the header). An action
       # rather than inline script, so this release and the PR-time chart-version-guard.yaml run the
       # same code.
@@ -1061,12 +1070,14 @@ jobs:
           REGISTRY_HOST: ghcr.io
           REGISTRY_USERNAME: ${{ github.actor }}
           REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
-          CHART_VERSION: ${{ steps.ver.outputs.chart_version }}
-          APP_VERSION: ${{ steps.ver.outputs.app_version }}
+          CHART_VERSION: ${{ needs.mode.outputs.chart_version }}
+          APP_VERSION: ${{ needs.mode.outputs.app_version }}
           # The INPUT, not the resolved value: the app-version input gate below asks whether the caller NAMED an
           # app version, which is a different question from what the default resolved to.
           APP_VERSION_INPUT: ${{ inputs.app_version }}
           EVENT_NAME: ${{ github.event_name }}
+          # Refusal 3 is about a TAG push: a branch push that publishes an explicit chart_version has no tag of that name.
+          REF_TYPE: ${{ github.ref_type }}
           CHART_ROOT: ${{ inputs.chart_root }}
           GIT_SHA: ${{ needs.mode.outputs.sha }}
           SRC_URL: ${{ github.server_url }}/${{ github.repository }}
@@ -1455,13 +1466,13 @@ jobs:
           done
 
           # BEGIN app-version input gate (.github/scripts/release_oci_appversion_test.py runs it, and deletes it)
-          # TWO INDEPENDENT REFUSALS, both PRE-PUSH: everything either one needs is known before anything is
+          # THREE INDEPENDENT REFUSALS, all PRE-PUSH: everything each one needs is known before anything is
           # pushed — which charts authored APP_VERSION (read from the source Chart.yaml above) and what the
           # resolution produced. Both end "Nothing is pushed", and neither covers the other's case.
           #
-          # 1. A dispatched PUBLISH that left `app_version` at its default. The default (the latest semver tag of
-          #    the application repository) is right on a tag push, because the tag being released IS that tag; on
-          #    a dispatch it is the version this release REPLACES, because the tag does not exist yet. See
+          # 1. A dispatched PUBLISH that left `app_version` at its default. On a dispatch the tag being released may
+          #    not exist yet, and the default then falls back to the application repository's highest X.Y.Z tag: the
+          #    version this release REPLACES. See
           #    "appVersion, after the push" in the header for the measured case. Every conjunct is load-bearing,
           #    and dropping any one of them refuses a correct publish:
           #      • no chart authors APP_VERSION → the input is a no-op for this repository (a chart set that
@@ -1479,13 +1490,26 @@ jobs:
           #    the application repository has no plain X.Y.Z tag (a repository whose first release is a
           #    pre-release) or when its tags could not be read at all (a `-chart` repository whose sibling is
           #    private: the lookup yields nothing, and the old behaviour was to publish the placeholder).
+          # 3. A tag push in the application's own repository whose resolved app version is not the tag being
+          #    published (#289). The default is that tag whenever the repository has it, so this fires only when the tag
+          #    list came back without it (a partial read): the default then fell back to the highest X.Y.Z tag, which
+          #    is a different release's image. Same exemptions as 1 (no chart authors APP_VERSION, app_version passed,
+          #    a dry run); a -chart repository is exempt because its chart and application are numbered on their own;
+          #    a BRANCH push that publishes an explicit chart_version is exempt because no tag of that name exists to
+          #    resolve to (REF_TYPE, as mode reads it); nothing resolved at all is 2's case.
           if [ "${#appimg_charts[@]}" -gt 0 ] && [ "${EVENT_NAME}" = workflow_dispatch ] \
              && [ -z "${APP_VERSION_INPUT}" ] && [ "${DRY_RUN:-false}" != true ]; then
-            echo "::error::a dispatched publish must pass app_version: ${appimg_charts[*]} author appVersion: APP_VERSION, and with the input empty the default resolved the latest semver tag of the application repository ('${APP_VERSION:-<none>}'), which on a dispatch is the version this release REPLACES, not the one being released. The charts would publish stamped with this release's version and deploy the previous release's images, and every consumer arm run against them would pass. Pass app_version explicitly. Nothing is pushed."
+            echo "::error::a dispatched publish must pass app_version: ${appimg_charts[*]} author appVersion: APP_VERSION, and with the input empty the default resolved '${APP_VERSION:-<none>}', which on a dispatch can be the version this release REPLACES, not the one being released. The charts would publish stamped with this release's version and deploy the previous release's images, and every consumer arm run against them would pass. Pass app_version explicitly. Nothing is pushed."
             exit 1
           fi
           if [ "${#appimg_charts[@]}" -gt 0 ] && [ -z "${APP_VERSION}" ]; then
             echo "::error::this run resolved no app version: ${appimg_charts[*]} author appVersion: APP_VERSION and nothing would be substituted, so they would publish the literal string 'APP_VERSION' as their appVersion. A published version is immutable, so ${CHART_VERSION} could never be corrected afterwards. Either the application repository has no plain X.Y.Z tag yet, or its tags could not be read. Pass app_version explicitly. Nothing is pushed."
+            exit 1
+          fi
+          if [ "${#appimg_charts[@]}" -gt 0 ] && [ "${EVENT_NAME}" = push ] && [ "${REF_TYPE}" = tag ] \
+             && [[ "${GITHUB_REPOSITORY}" != *-chart ]] && [ -z "${APP_VERSION_INPUT}" ] && [ -n "${APP_VERSION}" ] && [ "${APP_VERSION}" != "${CHART_VERSION}" ] \
+             && [ "${DRY_RUN:-false}" != true ]; then
+            echo "::error::the app version resolved for this tag push is ${APP_VERSION}, not ${CHART_VERSION}, the tag being published: ${appimg_charts[*]} author appVersion: APP_VERSION, so they would deploy another release's images. In the application's own repository the default is the tag being published; the tag list read here did not contain it. Re-run, or pass app_version explicitly. Nothing is pushed."
             exit 1
           fi
           # END app-version input gate

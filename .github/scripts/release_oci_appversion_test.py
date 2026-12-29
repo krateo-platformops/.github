@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """release-oci.yaml verifies, after the push, that each published chart's appVersion is the value THIS RUN
 resolved for it, and refuses BEFORE the push both a dispatched publish that leaves `app_version` at its
-default and any run that resolved nothing for a chart authoring APP_VERSION.
+default, any run that resolved nothing for a chart authoring APP_VERSION, and a tag push in the application's own
+repository whose resolved app version is not the tag being published (#289).
 
     python3 .github/scripts/release_oci_appversion_test.py [repo-root]
 
@@ -194,7 +195,10 @@ VERIFY = [
 
 DISPATCH_MSG = "must pass app_version"
 UNRESOLVED_MSG = "resolved no app version"
-# (label, source appVersion, event, app_version input, dry_run, resolved app_version, refused?, message)
+TAGPUSH_MSG = "resolved for this tag push"
+OWN, CHART_REPO = "krateo-platformops/example", "krateo-platformops/example-chart"
+# (label, source appVersion, event, app_version input, dry_run, resolved app_version, refused?, message
+#  [, the repository the run is in; default OWN [, the ref type; default tag for a push, else branch]]). The chart version is 1.8.0-rc.1 (gate_prog).
 GATE_CASES = [
     # Refusal 1: a dispatched publish that left the input at its default. Each of the four arms after it drops
     # exactly one conjunct, so none of them may refuse.
@@ -206,8 +210,8 @@ GATE_CASES = [
      None, "workflow_dispatch", "", "false", "1.7.0", False, ""),
     ("a dispatched publish that passes app_version, a chart authors APP_VERSION",
      "APP_VERSION", "workflow_dispatch", "1.7.0", "false", "1.7.0", False, ""),
-    ("a tag push, app_version at its default, a chart authors APP_VERSION",
-     "APP_VERSION", "push", "", "false", "1.7.0", False, ""),
+    ("a tag push, app_version at its default resolved to the tag, a chart authors APP_VERSION",
+     "APP_VERSION", "push", "", "false", "1.8.0-rc.1", False, ""),
     ("a dispatched DRY RUN, app_version at its default, a chart authors APP_VERSION",
      "APP_VERSION", "workflow_dispatch", "", "true", "1.7.0", False, ""),
     # Refusal 2: nothing resolved for a chart that authors APP_VERSION. Any event, EITHER mode — publishing the
@@ -220,6 +224,20 @@ GATE_CASES = [
      "CHART_VERSION", "push", "", "false", "", False, ""),
     ("a tag push that resolved no app version, and no chart authors any appVersion",
      None, "push", "", "false", "", False, ""),
+    # Refusal 3 (#289): a tag push in the application's own repository whose default is not the tag being published.
+    # Each arm after the first drops exactly one conjunct, so none of them may refuse.
+    ("a tag push in the app's own repository whose default is ANOTHER version, a chart authors APP_VERSION",
+     "APP_VERSION", "push", "", "false", "1.7.0", True, TAGPUSH_MSG),
+    ("the same in a -chart repository, numbered on its own",
+     "APP_VERSION", "push", "", "false", "1.7.0", False, "", CHART_REPO),
+    ("the same with app_version passed",
+     "APP_VERSION", "push", "1.7.0", "false", "1.7.0", False, ""),
+    ("the same as a DRY RUN",
+     "APP_VERSION", "push", "", "true", "1.7.0", False, ""),
+    ("the same where no chart authors APP_VERSION",
+     "CHART_VERSION", "push", "", "false", "1.7.0", False, ""),
+    ("the same on a BRANCH push publishing an explicit chart_version: no tag of that name to resolve to",
+     "APP_VERSION", "push", "", "false", "1.7.0", False, "", OWN, "branch"),
 ]
 
 
@@ -246,13 +264,17 @@ def verify_prog(case, source=SOURCE, expect=EXPECT_BLOCK, check=CHECK):
 
 
 def gate_prog(case, source=SOURCE, gate=GATE):
-    label, src_app, event, given, dry, av, refused, msg = case
+    label, src_app, event, given, dry, av, refused, msg = case[:8]
+    repo = case[8] if len(case) > 8 else OWN
+    ref_type = case[9] if len(case) > 9 else ("tag" if event == "push" else "branch")
     work = tempfile.mkdtemp()
     src = APPV.format(v="CHART_VERSION", a=src_app) if src_app is not None else CHART.format(v="CHART_VERSION")
     tgz = fixture(work, src, src)
     helm_stub(work, None)  # the gate runs before any push; it must never consult the registry
     return prelude(work, tgz, "1.8.0-rc.1", av) + "\n".join([
         "EVENT_NAME=%s" % shq(event),
+        "GITHUB_REPOSITORY=%s" % shq(repo),
+        "REF_TYPE=%s" % shq(ref_type),
         "APP_VERSION_INPUT=%s" % shq(given),
         "DRY_RUN=%s" % shq(dry),
         source,
@@ -275,7 +297,7 @@ ARMS_RUN = 0
 # The number of arms this suite runs. A suite that silently stops running an arm looks exactly like a suite that
 # passed, so the count is declared here and compared with the number actually executed (arms_guard, at the end).
 # Adding or removing an arm means changing this number in the same commit, on purpose. Idea: oasgen-provider.
-EXPECTED_ARMS = 33
+EXPECTED_ARMS = 39
 
 
 def arms_guard(ran):
@@ -310,7 +332,7 @@ def arms(source=SOURCE, expect=EXPECT_BLOCK, check=CHECK, gate=GATE, report=True
         # WHICH refusal fired, not merely that one did: the two are conditional in different ways, so an arm
         # that only asked "did it fail?" could be satisfied by the wrong one. A passing arm must show neither.
         wants = [msg] if refused else []
-        absent = [m for m in (DISPATCH_MSG, UNRESOLVED_MSG) if m != msg]
+        absent = [m for m in (DISPATCH_MSG, UNRESOLVED_MSG, TAGPUSH_MSG) if m != msg]
         rc, out = run(gate_prog(case, source, gate))
         ARMS_RUN += 1 if report else 0
         ok = judge(refused, wants, rc, out, absent)
@@ -336,15 +358,19 @@ for literal, name in ((COMPARE, "the comparison"), (SKIP, "the skip"), (UNREADAB
                       (ASKED, "the version asked of the registry")):
     if CHECK.count(literal) != 1:
         measurement_failed("%s is not written exactly once in the published appVersion check: %r" % (name, literal))
-if len(GATE_IFS) != 2:
+if len(GATE_IFS) != 3:
     measurement_failed("the app-version input gate holds %d `if [ \"${#appimg_charts[@]}\" ... ; then conditions, not the"
-                       " two independent refusals (a dispatched publish at the default, and nothing resolved)" % len(GATE_IFS))
+                       " three independent refusals (a dispatched publish at the default, nothing resolved, and a tag"
+                       " push resolved to another version)" % len(GATE_IFS))
 
 
-DISPATCH_IF, UNRESOLVED_IF = GATE_IFS
-if "EVENT_NAME" not in DISPATCH_IF or "EVENT_NAME" in UNRESOLVED_IF or '-z "${APP_VERSION}"' not in UNRESOLVED_IF:
-    measurement_failed("the gate's two conditions are not (a dispatched publish at the default) then (nothing "
-                       "resolved); the mutants below would aim at the wrong one: %r / %r" % (DISPATCH_IF, UNRESOLVED_IF))
+DISPATCH_IF, UNRESOLVED_IF, TAGPUSH_IF = GATE_IFS
+if ("EVENT_NAME" not in DISPATCH_IF or "EVENT_NAME" in UNRESOLVED_IF or '-z "${APP_VERSION}"' not in UNRESOLVED_IF
+        or '"${EVENT_NAME}" = push' not in TAGPUSH_IF or "*-chart" not in TAGPUSH_IF
+        or '[ "${REF_TYPE}" = tag ]' not in TAGPUSH_IF):
+    measurement_failed("the gate's three conditions are not (a dispatched publish at the default), (nothing "
+                       "resolved), (a tag push resolved to another version); the mutants below would aim at the wrong "
+                       "one: %r / %r / %r" % (DISPATCH_IF, UNRESOLVED_IF, TAGPUSH_IF))
 
 
 def gate_forced(to):
@@ -371,6 +397,11 @@ MUTANTS = [
     # is not, because what it refuses cannot be published in either mode and a green rehearsal would mislead.
     ("the unresolved-app-version refusal mode-gated like the other",
      dict(gate=GATE.replace(UNRESOLVED_IF, UNRESOLVED_IF.replace("; then", ' && [ "${DRY_RUN:-false}" != true ]; then')))),
+    ("the tag-push refusal deleted (#289)", dict(gate=GATE.replace(TAGPUSH_IF, "if false; then"))),
+    ("the tag-push refusal without its -chart exemption",
+     dict(gate=GATE.replace(TAGPUSH_IF, TAGPUSH_IF.replace('[[ "${GITHUB_REPOSITORY}" != *-chart ]] && ', "")))),
+    ("the tag-push refusal without its tag-ref condition (a branch push refused)",
+     dict(gate=GATE.replace(TAGPUSH_IF, TAGPUSH_IF.replace(' && [ "${REF_TYPE}" = tag ]', "")))),
 ]
 print()
 caught_by = {}
