@@ -111,7 +111,7 @@ on:
         type: boolean
         default: true
       aggregate:
-        description: "Send to this org's release feed. No-op unless RELEASE_FEED_TOKEN is set."
+        description: "Send to this org's release feed. No-op unless RELEASE_FEED_TOKEN is set; private repositories don't post to a public feed."
         type: boolean
         default: true
       announce:
@@ -658,15 +658,47 @@ jobs:
         if: steps.result.outputs.ok == 'true' && steps.announce.outputs.announce == 'true' && inputs.aggregate && env.FEED_TOKEN != ''
         env:
           GH_TOKEN: ${{ secrets.RELEASE_FEED_TOKEN }}
+          OWN_TOKEN: ${{ github.token }}
           FEED_IN: ${{ inputs.feed_repo }}
           TAG: ${{ steps.gate.outputs.tag }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          # BEGIN feed
           # Resolve to THIS org's feed unless a caller overrode it. Deriving rather than listing means
           # a new org needs no change here, and a repo can never be wired to another org's feed by a
           # stale default — which is what a single hardcoded feed repo would have done to two orgs.
           FEED="${FEED_IN:-$GITHUB_REPOSITORY_OWNER/release-feed}"
+          # Private repositories don't post to a public feed. A feed is readable by everyone who can read
+          # the feed repository, so notes go only to a feed no more visible than their repository: public
+          # to any feed, internal to an internal or private one, private to a private one. Both
+          # visibilities are read before anything is sent; one that cannot be read, or any other output
+          # (an error body included), sends nothing. The releasing repository is read with the run's own
+          # token (it can always read its own repository; the feed token may have no access to it), the
+          # feed with the feed token. Not posting is a decision, not a failure: the run stays green and
+          # says so.
+          # (.github/scripts/release_notes_feed_visibility_test.py runs this block.)
+          set +e
+          SRC_VIS=$(GH_TOKEN="$OWN_TOKEN" gh api "repos/$REPO" --jq .visibility 2>/dev/null)
+          FEED_VIS=$(gh api "repos/$FEED" --jq .visibility 2>/dev/null)
+          set -e
+          case "$SRC_VIS/$FEED_VIS" in
+            public/public | public/private | public/internal | private/private | internal/private | internal/internal)
+              ;;
+            *)
+              why="private repositories don't post to a public feed"
+              [ "$FEED_VIS" = internal ] && why="private repositories don't post to an internal feed"
+              case "$SRC_VIS" in public | private | internal) ;; *) why="the visibility of $REPO could not be read" ;; esac
+              case "$FEED_VIS" in public | private | internal) ;; *) why="the visibility of $FEED could not be read" ;; esac
+              echo "::notice title=Release feed not used::$why ($REPO: ${SRC_VIS:-unknown}, $FEED: ${FEED_VIS:-unknown}); nothing was sent. The release itself is fine."
+              {
+                echo "### Release feed not used"
+                echo ""
+                echo "$why: \`$REPO\` is ${SRC_VIS:-unknown}, \`$FEED\` is ${FEED_VIS:-unknown}. Nothing was sent."
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+              ;;
+          esac
           jq -n --arg repo "$REPO" --arg tag "$TAG" --rawfile notes .release-notes/notes.md \
             '{event_type:"release-note", client_payload:{repo:$repo, tag:$tag, notes:$notes}}' \
             > "$RUNNER_TEMP/dispatch.json"
@@ -691,6 +723,7 @@ jobs:
           else
             echo "feed updated"
           fi
+          # END feed
 
       # LAST ON PURPOSE. By here the release exists and carries its factual body, so ending the run red
       # costs nothing but attention, and attention is the point: without it a fallback release looks
