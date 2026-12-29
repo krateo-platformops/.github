@@ -12,6 +12,7 @@ on:
       - ".github/workflows/test-release-notes-fallback.yaml"
       - ".github/scripts/release_notes_fallback_test.py"
       - ".github/scripts/release_notes_ovh_test.py"
+      - ".github/scripts/release_notes_feed_visibility_test.py"
   push:
     branches:
       - main
@@ -20,6 +21,7 @@ on:
       - ".github/workflows/test-release-notes-fallback.yaml"
       - ".github/scripts/release_notes_fallback_test.py"
       - ".github/scripts/release_notes_ovh_test.py"
+      - ".github/scripts/release_notes_feed_visibility_test.py"
 
 permissions:
   contents: read
@@ -39,3 +41,5 @@ jobs:
           PYTHONDONTWRITEBYTECODE=1 /tmp/venv/bin/python -I .github/scripts/release_notes_fallback_test.py .
       - name: the OVH path publishes finished notes only, names its failures and never prints the key
         run: python3 -I .github/scripts/release_notes_ovh_test.py .
+      - name: private repositories don't post to a public feed
+        run: python3 -I .github/scripts/release_notes_feed_visibility_test.py .
