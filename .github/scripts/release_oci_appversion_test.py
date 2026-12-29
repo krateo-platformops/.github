@@ -198,7 +198,7 @@ UNRESOLVED_MSG = "resolved no app version"
 TAGPUSH_MSG = "resolved for this tag push"
 OWN, CHART_REPO = "krateo-platformops/example", "krateo-platformops/example-chart"
 # (label, source appVersion, event, app_version input, dry_run, resolved app_version, refused?, message
-#  [, the repository the run is in; default OWN]). The chart version is 1.8.0-rc.1 (gate_prog).
+#  [, the repository the run is in; default OWN [, the ref type; default tag for a push, else branch]]). The chart version is 1.8.0-rc.1 (gate_prog).
 GATE_CASES = [
     # Refusal 1: a dispatched publish that left the input at its default. Each of the four arms after it drops
     # exactly one conjunct, so none of them may refuse.
@@ -236,6 +236,8 @@ GATE_CASES = [
      "APP_VERSION", "push", "", "true", "1.7.0", False, ""),
     ("the same where no chart authors APP_VERSION",
      "CHART_VERSION", "push", "", "false", "1.7.0", False, ""),
+    ("the same on a BRANCH push publishing an explicit chart_version: no tag of that name to resolve to",
+     "APP_VERSION", "push", "", "false", "1.7.0", False, "", OWN, "branch"),
 ]
 
 
@@ -264,6 +266,7 @@ def verify_prog(case, source=SOURCE, expect=EXPECT_BLOCK, check=CHECK):
 def gate_prog(case, source=SOURCE, gate=GATE):
     label, src_app, event, given, dry, av, refused, msg = case[:8]
     repo = case[8] if len(case) > 8 else OWN
+    ref_type = case[9] if len(case) > 9 else ("tag" if event == "push" else "branch")
     work = tempfile.mkdtemp()
     src = APPV.format(v="CHART_VERSION", a=src_app) if src_app is not None else CHART.format(v="CHART_VERSION")
     tgz = fixture(work, src, src)
@@ -271,6 +274,7 @@ def gate_prog(case, source=SOURCE, gate=GATE):
     return prelude(work, tgz, "1.8.0-rc.1", av) + "\n".join([
         "EVENT_NAME=%s" % shq(event),
         "GITHUB_REPOSITORY=%s" % shq(repo),
+        "REF_TYPE=%s" % shq(ref_type),
         "APP_VERSION_INPUT=%s" % shq(given),
         "DRY_RUN=%s" % shq(dry),
         source,
@@ -293,7 +297,7 @@ ARMS_RUN = 0
 # The number of arms this suite runs. A suite that silently stops running an arm looks exactly like a suite that
 # passed, so the count is declared here and compared with the number actually executed (arms_guard, at the end).
 # Adding or removing an arm means changing this number in the same commit, on purpose. Idea: oasgen-provider.
-EXPECTED_ARMS = 38
+EXPECTED_ARMS = 39
 
 
 def arms_guard(ran):
@@ -362,7 +366,8 @@ if len(GATE_IFS) != 3:
 
 DISPATCH_IF, UNRESOLVED_IF, TAGPUSH_IF = GATE_IFS
 if ("EVENT_NAME" not in DISPATCH_IF or "EVENT_NAME" in UNRESOLVED_IF or '-z "${APP_VERSION}"' not in UNRESOLVED_IF
-        or '"${EVENT_NAME}" = push' not in TAGPUSH_IF or "*-chart" not in TAGPUSH_IF):
+        or '"${EVENT_NAME}" = push' not in TAGPUSH_IF or "*-chart" not in TAGPUSH_IF
+        or '[ "${REF_TYPE}" = tag ]' not in TAGPUSH_IF):
     measurement_failed("the gate's three conditions are not (a dispatched publish at the default), (nothing "
                        "resolved), (a tag push resolved to another version); the mutants below would aim at the wrong "
                        "one: %r / %r / %r" % (DISPATCH_IF, UNRESOLVED_IF, TAGPUSH_IF))
@@ -394,7 +399,9 @@ MUTANTS = [
      dict(gate=GATE.replace(UNRESOLVED_IF, UNRESOLVED_IF.replace("; then", ' && [ "${DRY_RUN:-false}" != true ]; then')))),
     ("the tag-push refusal deleted (#289)", dict(gate=GATE.replace(TAGPUSH_IF, "if false; then"))),
     ("the tag-push refusal without its -chart exemption",
-     dict(gate=GATE.replace(TAGPUSH_IF, TAGPUSH_IF.replace(' && [[ "${GITHUB_REPOSITORY}" != *-chart ]]', "")))),
+     dict(gate=GATE.replace(TAGPUSH_IF, TAGPUSH_IF.replace('[[ "${GITHUB_REPOSITORY}" != *-chart ]] && ', "")))),
+    ("the tag-push refusal without its tag-ref condition (a branch push refused)",
+     dict(gate=GATE.replace(TAGPUSH_IF, TAGPUSH_IF.replace(' && [ "${REF_TYPE}" = tag ]', "")))),
 ]
 print()
 caught_by = {}

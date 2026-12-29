@@ -785,10 +785,6 @@ jobs:
           echo "app_version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
           echo "resolved: CHART_VERSION=${CHART_VERSION}  APP_VERSION=${APP_VERSION:-<none>}  (APP_REPO=${APP_REPO})"
 
-      # The check that keeps a published version from being replaced (see the header). An action
-      # rather than inline script, so this release and the PR-time chart-version-guard.yaml run the
-      # same code.
-
   # The index's preconditions, before anything is pushed (see the header): a known channel, and for any
   # channel but none, a token that is present and contains no whitespace. Presence and shape only.
   index-preflight:
@@ -880,7 +876,9 @@ jobs:
       contents: read
       packages: read
     with:
-      # The versions `mode` resolved, the ones package-and-push stamps: never chart-images' own default (#290).
+      # The versions `mode` resolved, the ones package-and-push stamps: never chart-images' own default (#290). One
+      # exception: when mode resolved no app version, app_version is '' and chart-images reads the highest tag itself.
+      # Nothing is stamped then: refusal 2 in package-and-push stops the push.
       chart_version: ${{ needs.mode.outputs.chart_version }}
       app_version: ${{ needs.mode.outputs.app_version }}
       chart_root: ${{ inputs.chart_root }}
@@ -980,6 +978,9 @@ jobs:
             exit 1
           fi
 
+      # The check that keeps a published version from being replaced (see the header). An action
+      # rather than inline script, so this release and the PR-time chart-version-guard.yaml run the
+      # same code.
       - name: Chart version guard
         id: guard
         uses: krateo-platformops/.github/.github/actions/chart-version-guard@1b8c3c486b84be21d23fe2835e11b6b2e77414d8 # main 2026-12-06
@@ -1075,6 +1076,8 @@ jobs:
           # app version, which is a different question from what the default resolved to.
           APP_VERSION_INPUT: ${{ inputs.app_version }}
           EVENT_NAME: ${{ github.event_name }}
+          # Refusal 3 is about a TAG push: a branch push that publishes an explicit chart_version has no tag of that name.
+          REF_TYPE: ${{ github.ref_type }}
           CHART_ROOT: ${{ inputs.chart_root }}
           GIT_SHA: ${{ needs.mode.outputs.sha }}
           SRC_URL: ${{ github.server_url }}/${{ github.repository }}
@@ -1492,7 +1495,8 @@ jobs:
           #    list came back without it (a partial read): the default then fell back to the highest X.Y.Z tag, which
           #    is a different release's image. Same exemptions as 1 (no chart authors APP_VERSION, app_version passed,
           #    a dry run); a -chart repository is exempt because its chart and application are numbered on their own;
-          #    nothing resolved at all is 2's case.
+          #    a BRANCH push that publishes an explicit chart_version is exempt because no tag of that name exists to
+          #    resolve to (REF_TYPE, as mode reads it); nothing resolved at all is 2's case.
           if [ "${#appimg_charts[@]}" -gt 0 ] && [ "${EVENT_NAME}" = workflow_dispatch ] \
              && [ -z "${APP_VERSION_INPUT}" ] && [ "${DRY_RUN:-false}" != true ]; then
             echo "::error::a dispatched publish must pass app_version: ${appimg_charts[*]} author appVersion: APP_VERSION, and with the input empty the default resolved '${APP_VERSION:-<none>}', which on a dispatch can be the version this release REPLACES, not the one being released. The charts would publish stamped with this release's version and deploy the previous release's images, and every consumer arm run against them would pass. Pass app_version explicitly. Nothing is pushed."
@@ -1502,8 +1506,8 @@ jobs:
             echo "::error::this run resolved no app version: ${appimg_charts[*]} author appVersion: APP_VERSION and nothing would be substituted, so they would publish the literal string 'APP_VERSION' as their appVersion. A published version is immutable, so ${CHART_VERSION} could never be corrected afterwards. Either the application repository has no plain X.Y.Z tag yet, or its tags could not be read. Pass app_version explicitly. Nothing is pushed."
             exit 1
           fi
-          if [ "${#appimg_charts[@]}" -gt 0 ] && [ "${EVENT_NAME}" = push ] && [[ "${GITHUB_REPOSITORY}" != *-chart ]] \
-             && [ -z "${APP_VERSION_INPUT}" ] && [ -n "${APP_VERSION}" ] && [ "${APP_VERSION}" != "${CHART_VERSION}" ] \
+          if [ "${#appimg_charts[@]}" -gt 0 ] && [ "${EVENT_NAME}" = push ] && [ "${REF_TYPE}" = tag ] \
+             && [[ "${GITHUB_REPOSITORY}" != *-chart ]] && [ -z "${APP_VERSION_INPUT}" ] && [ -n "${APP_VERSION}" ] && [ "${APP_VERSION}" != "${CHART_VERSION}" ] \
              && [ "${DRY_RUN:-false}" != true ]; then
             echo "::error::the app version resolved for this tag push is ${APP_VERSION}, not ${CHART_VERSION}, the tag being published: ${appimg_charts[*]} author appVersion: APP_VERSION, so they would deploy another release's images. In the application's own repository the default is the tag being published; the tag list read here did not contain it. Re-run, or pass app_version explicitly. Nothing is pushed."
             exit 1

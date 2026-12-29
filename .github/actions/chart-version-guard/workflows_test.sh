@@ -87,7 +87,8 @@ run_step() { # $1=script $2=fixture repo; env passed through. Sets $rc, $log.
 }
 release() { # $1=fixture repo; uses $OCI, $CV, $AV, $SHA, $DRY (dry_run, default false), $EVENT/$AVI, and $REPO
   # REPO is the repository the run is in (GITHUB_REPOSITORY): the application's own by default; a -chart one is
-  # exempt from the refusal of a tag push resolved to another version (#289).
+  # exempt from the refusal of a tag push resolved to another version (#289). REFTYPE is github.ref_type: tag by
+  # default; a branch push that publishes an explicit chart_version is exempt from that refusal too.
   # EVENT and AVI are the event and the app_version INPUT the step's env carries. They default to a tag push
   # that passed no app_version, which is what every arm below but the app-version gate's models; the step
   # reads them unconditionally, so a harness that left them unset would die under `set -u` instead.
@@ -95,8 +96,8 @@ release() { # $1=fixture repo; uses $OCI, $CV, $AV, $SHA, $DRY (dry_run, default
   # VALUES_SCHEMA_STRIP likewise: empty, as every caller that does not set values_schema_strip (the step reads it
   # unconditionally, under set -u, and Actions always exports it, empty when the input is unset).
   DRY_RUN="${DRY:-false}" CHART_VERSION="$CV" APP_VERSION="$AV" CHART_ROOT=. OCI_REPO="$OCI" \
-    EVENT_NAME="${EVENT:-push}" APP_VERSION_INPUT="${AVI:-}" GITHUB_REPOSITORY="${REPO:-krateo-platformops/fixture}" \
-    VENDORED_DEPENDENCIES=false VALUES_SCHEMA_STRIP= \
+    EVENT_NAME="${EVENT:-push}" REF_TYPE="${REFTYPE:-tag}" APP_VERSION_INPUT="${AVI:-}" \
+    GITHUB_REPOSITORY="${REPO:-krateo-platformops/fixture}" VENDORED_DEPENDENCIES=false VALUES_SCHEMA_STRIP= \
     CHART_VERSION_GUARD="$here/guard.sh" SHIP_CD="$here/ship-cd.sh" CHART_PUSH="$root/.github/actions/chart-push/push.sh" REGISTRY_HOST=ghcr.io REGISTRY_USERNAME="" REGISTRY_PASSWORD="" \
     GIT_SHA="$SHA" SRC_URL="https://github.com/krateo-platformops/fixture" SRC_REF="$CV" \
     run_step "$tmp/release.sh" "$1"
@@ -240,6 +241,15 @@ release "$src_tag"
 expect "release (gate): a tag push resolved to another version than the tag is refused" fail \
   "+resolved for this tag push" "+Nothing is pushed" "-must pass app_version" "-Pushing"
 expect "release (gate): ... and svc 1.0.4 never reached the registry" any "=$(digest svc 1.0.4)=absent"
+
+# The same resolution on a BRANCH push that publishes an explicit chart_version: there is no tag of that name to
+# resolve to, so the refusal above does not apply, and the release goes through as it did before #289.
+CV=1.0.5 AV=1.0.1 SHA=fafafafafafafafafafafafafafafafafafafafa REFTYPE=branch
+release "$src_tag"
+REFTYPE=""
+expect "release (gate): a branch push publishing an explicit chart version is not refused as a tag push" 0 \
+  "-resolved for this tag push" "-Nothing is pushed" "+Pushing"
+expect "release (gate): ... and svc 1.0.5 is in the registry" any "=$(published "$(digest svc 1.0.5)")=yes"
 
 # --- release-oci: CompositionDefinitions ship inside the package ---------------------------------
 
