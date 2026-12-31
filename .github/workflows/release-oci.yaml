@@ -1044,7 +1044,7 @@ jobs:
       # (krateo-blueprints/charts#23). A change to chart-push reaches release-oci by moving this pin.
       - name: Chart push
         id: push
-        uses: krateo-platformops/.github/.github/actions/chart-push@88eaff13555233606da5ff3ff3bfed8f534436ce # main 2026-11-18
+        uses: krateo-platformops/.github/.github/actions/chart-push@84040d497fdb4f9d5d76af0d3864324fc2b2392f # main 2026-12-31
 
       # The index's own content gate (see the header), the definition publish-chart runs. Located here, run by
       # the step below after packaging and before anything is pushed, for any index_channel but none.
