@@ -319,6 +319,16 @@
 # through the pinned action's `path` output; its traversal is derived from JSON Schema semantics and is consumed by
 # other repositories, so it lives in one file rather than in a heredoc.
 #
+# template_comments_strip (optional boolean, default false): empty Helm's own template comments ({{/* ... */}}) in every
+# chart's templates before `helm package`, for a chart whose release Secret is large mostly because of them (installer: 381
+# comments, 348 kB). false (the default) changes nothing: no file is read or written and nothing is logged. true: only the
+# text of a comment goes; its trim markers and line breaks stay, so the chart renders the same bytes and an error names the
+# same line; lines with # are what a template writes and are not touched. Each changed file starts with a comment that says
+# where the comments are. Subcharts under charts/ are not touched. A chart without such a comment is reported and passes; if no
+# chart of the run had one, the run fails before anything is pushed, because the option then did nothing. A template that cannot
+# be read fails the run. The statements are the `# BEGIN template_comments_strip` blocks; the work is .github/actions/template-comments-strip/template_comments_strip.py,
+# run through the pinned action's `path` output and tested there.
+#
 # Version ranges are refused in vendored mode. Measured scope: a census on 2026-12-01 parsed 96 candidate
 # Chart.yaml files across krateo-platformops, krateo-agentiko and krateo-blueprints and found ranges in exactly
 # one repository, krateo-blueprints/krateo-openstack-blueprint (37 charts, all `helm-toolkit '>= 0.1.0'`, the
@@ -622,6 +632,14 @@ on:
         required: false
         type: string
         default: ''
+      template_comments_strip:
+        description: >-
+          true: empty Helm's own template comments in every chart's templates before `helm package`; trim markers and
+          line breaks stay, so the rendered output does not change. false (the default) changes nothing. See
+          `template_comments_strip` in the header.
+        required: false
+        type: boolean
+        default: false
       runner:
         description: "Label of the runner for the jobs of this workflow and its image check. The preflight and the index jobs come from krateo-blueprints/charts and keep GitHub's machines. Public repositories should keep the default; a private caller may pass its own runner label, for example from a repository variable with ubuntu-latest as the fallback."
         type: string
@@ -1060,6 +1078,11 @@ jobs:
         id: strip
         uses: krateo-platformops/.github/.github/actions/values-schema-strip@b963a32a7dc993fb2b342f4b5caed765e6ec2fea # main 2026-12-02
 
+      # template_comments_strip.py, located the same way. Vendored by krateo-platformops/installer from the commit it pins.
+      - name: Template comments strip
+        id: comments
+        uses: krateo-platformops/.github/.github/actions/template-comments-strip@64884c012005ef98cfdc4c5cec81aa1e56425af8 # main 2026-12-31
+
       - name: Discover, version, package & push every first-class chart
         id: release
         env:
@@ -1089,6 +1112,8 @@ jobs:
           VENDORED_DEPENDENCIES: ${{ inputs.vendored_dependencies }}
           VALUES_SCHEMA_STRIP: ${{ inputs.values_schema_strip }}
           VALUES_SCHEMA_STRIP_PY: ${{ steps.strip.outputs.path }}
+          TEMPLATE_COMMENTS_STRIP: ${{ inputs.template_comments_strip }}
+          TEMPLATE_COMMENTS_STRIP_PY: ${{ steps.comments.outputs.path }}
         run: |
           set -euo pipefail
           if [ ! -d "${CHART_ROOT:-.}" ]; then
@@ -1279,6 +1304,14 @@ jobs:
               python3 -I "${VALUES_SCHEMA_STRIP_PY}" "${d}/values.schema.json" "${VALUES_SCHEMA_STRIP}"
             fi
             # END values_schema_strip
+            # BEGIN template_comments_strip
+            # Opt-in (see the header). Before the dependencies are built, so only this chart's own templates change.
+            if [ "${TEMPLATE_COMMENTS_STRIP}" = true ]; then
+              comments_log="$(python3 -I "${TEMPLATE_COMMENTS_STRIP_PY}" "${d}" "${SRC_URL}")" || { echo "${comments_log}"; exit 1; }
+              echo "${comments_log}"
+              case "${comments_log}" in *" emptied "*) comments_emptied=1 ;; esac
+            fi
+            # END template_comments_strip
             if [ "${VENDORED_DEPENDENCIES}" = true ]; then
               # BEGIN vendored check (.github/scripts/release_oci_vendored_test.py runs it as written)
               # vendored_dependencies: no build, no update, no download. The archives the lock names must
@@ -1464,6 +1497,13 @@ jobs:
             # END stamp check
             echo "::endgroup::"
           done
+
+          # BEGIN template_comments_strip total
+          if [ "${TEMPLATE_COMMENTS_STRIP}" = true ] && [ -z "${comments_emptied:-}" ]; then
+            echo "::error::template_comments_strip is true, but none of the ${#charts[@]} chart(s) has a template comment ({{/* ... */}}): the option did nothing. Drop it for this repository. Nothing is pushed."
+            exit 1
+          fi
+          # END template_comments_strip total
 
           # BEGIN app-version input gate (.github/scripts/release_oci_appversion_test.py runs it, and deletes it)
           # THREE INDEPENDENT REFUSALS, all PRE-PUSH: everything each one needs is known before anything is

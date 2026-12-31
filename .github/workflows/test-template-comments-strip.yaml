@@ -11,6 +11,7 @@ on:
       - ".github/actions/template-comments-strip/**"
       - ".github/workflows/test-template-comments-strip.yaml"
       - ".github/workflows/release-oci.yaml"
+      - ".github/scripts/release_oci_template_comments_strip_test.py"
   push:
     branches:
       - main
@@ -18,6 +19,7 @@ on:
       - ".github/actions/template-comments-strip/**"
       - ".github/workflows/test-template-comments-strip.yaml"
       - ".github/workflows/release-oci.yaml"
+      - ".github/scripts/release_oci_template_comments_strip_test.py"
 
 permissions:
   contents: read
@@ -36,6 +38,8 @@ jobs:
         run: PYTHONDONTWRITEBYTECODE=1 python3 -I .github/actions/template-comments-strip/template_comments_strip_test.py .
       - name: Every mutant compiles and is caught by the arm named for it
         run: PYTHONDONTWRITEBYTECODE=1 python3 -I .github/actions/template-comments-strip/template_comments_strip_test.py . --mutants
+      - name: The statements in release-oci.yaml, run as written
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -I .github/scripts/release_oci_template_comments_strip_test.py .
       - name: The action reports a runnable script (locate mode, as release-oci.yaml calls it)
         id: comments
         uses: ./.github/actions/template-comments-strip
