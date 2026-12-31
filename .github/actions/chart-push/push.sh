@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Push one packaged chart to an OCI registry, surviving GHCR's read-after-write race on the tag step and nothing else.
+# Push one packaged chart to an OCI registry, surviving two forms of GHCR's read-after-write lag on the
+# tag step and nothing else.
 #
 #   push.sh CHART.tgz oci://REGISTRY/PATH
 #
@@ -25,9 +26,26 @@
 # modification time (pkg/pusher/ocipusher.go PushOptCreationTime: ctime.Modified in v3.19.0, the version release-oci
 # sets up, and stat.ModTime in v4), none of which changed, so its PUT is idempotent and
 # its tag lands on the digest already there. The script checks that: a second push reporting another digest fails.
-# Any other push error fails at once, unretried; a digest still unfetchable after the bound fails, saying so.
 #
-# Reading the manifest uses the registry's own token challenge (WWW-Authenticate: Bearer realm=...), with
+# The second form is the same lag on a blob the manifest references. Measured on 2026-12-31 in krateo-blueprints/
+# krateo-openstack-blueprint run 53009757386, which pushes about 60 charts one after another: one chart failed in each
+# of attempts 1 to 3 (openstack-capabilities, zaqar, octavia), and the first two pushed unchanged in attempt 3. GHCR
+# took the uploads, then refused the PUT that tags the manifest:
+#     Error: failed to perform "Tag" on destination: PUT "https://ghcr.io/v2/<path>/manifests/<tag>": response status
+#     code 400: manifest blob unknown: blob unknown to registry: sha256:<digest>       (one line in helm's output)
+# On that exact error only, for this chart's own path and naming one blob, the script polls until the registry serves
+# THAT blob and its bytes hash to the digest (same bound), then pushes the same archive once more. The error does not
+# name the manifest, so there is no first digest to compare the second push with; it must report one.
+#
+# Any other push error fails at once, unretried; so does any failure of the second push, whichever form it takes. A
+# digest still unfetchable after the bound fails, saying so.
+#
+# GHCR answers a blob GET with a redirect to a signed URL on a storage host. The script does not use curl's -L: curl
+# asks the registry with the token and reports the redirect (%{redirect_url}), and a second curl, given no token, reads
+# that URL. So the token stays on the registry's host whatever curl's version does with a custom Authorization header
+# across hosts. The signed URL grants access by itself, so it also reaches curl on stdin, not argv.
+#
+# Reading a manifest or a blob uses the registry's own token challenge (WWW-Authenticate: Bearer realm=...), with
 # REGISTRY_USERNAME and REGISTRY_PASSWORD as credentials when set (anonymous otherwise), and checks the body hashes to
 # the digest. The credentials and the token reach curl as a config on its stdin (`-K -`), never on its command line,
 # where every process in the job could read them (/proc/<pid>/cmdline, ps); they go only to a token service on the
@@ -56,6 +74,8 @@ host="${repo#oci://}"; path="${host#*/}/${name}"; host="${host%%/*}"
 work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT
 
 RACE='failed to perform "Tag" on destination: sha256:[0-9a-f]{64}: not found'
+# Ends at the digest: an error naming more than one blob is not this form, and polling the first would not cover it.
+BLOB_UNKNOWN='failed to perform "Tag" on destination: PUT "https://[^"]+/manifests/[^"/]+": response status code 400: manifest blob unknown: blob unknown to registry: sha256:[0-9a-f]{64}$'
 
 sha256_of() {
   if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi
@@ -66,9 +86,11 @@ cfg_line() { local s="${2//\\/\\\\}"; s="${s//\"/\\\"}"; printf '%s = "%s"\n' "$
 # The `user` line for user $1 and password $2; they are joined here, never on a command line.
 cfg_user() { cfg_line user "$1:$2"; }
 
-# 0 when the registry serves a manifest whose bytes hash to $1.
-fetchable() {
-  local digest="$1" url="https://${host}/v2/${path}/manifests/${1}" challenge realm rhost service scope token conf=""
+# Answer $1's token challenge: sets `token`, and `conf`, the curl config line that carries it (empty: no challenge).
+token="" conf=""
+authorize() {
+  local url="$1" challenge realm rhost service scope
+  token="" conf=""
   challenge="$(curl -sS -o /dev/null -D - "$url" | tr -d '\r' | grep -i '^www-authenticate: Bearer ' || true)"
   if [ -n "$challenge" ]; then
     realm="$(sed -n 's/.*realm="\([^"]*\)".*/\1/p' <<<"$challenge")"
@@ -91,10 +113,29 @@ fetchable() {
     [ -n "$token" ] || return 1
     conf="$(cfg_line header "Authorization: Bearer ${token}")"
   fi
+}
+
+# 0 when the registry serves a manifest whose bytes hash to $1.
+fetchable() {
+  local digest="$1" url="https://${host}/v2/${path}/manifests/${1}"
+  authorize "$url" || return 1
   printf '%s\n' "$conf" | curl -fsS -K - \
     -H 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
     -o "$work/manifest" "$url" 2>/dev/null || return 1
   [ "sha256:$(sha256_of "$work/manifest")" = "$digest" ]
+}
+
+# 0 when the registry serves a blob whose bytes hash to $1, itself or through one redirect (read without the token).
+blob_fetchable() {
+  local digest="$1" url="https://${host}/v2/${path}/blobs/${1}" location
+  authorize "$url" || return 1
+  rm -f "$work/blob"
+  location="$(printf '%s\n' "$conf" | curl -fsS -K - -o "$work/blob" -w '%{redirect_url}' "$url" 2>/dev/null)" || return 1
+  if [ -n "$location" ]; then
+    cfg_line url "$location" | curl -fsS -K - -o "$work/blob" 2>/dev/null || return 1
+  fi
+  [ -f "$work/blob" ] || return 1
+  [ "sha256:$(sha256_of "$work/blob")" = "$digest" ]
 }
 
 if helm push "$tgz" "$repo" >"$work/first" 2>&1; then
@@ -107,18 +148,31 @@ cat "$work/first" >&2
 # pipeline's status). Here `|| true` already kept head's line, so this is the form, not a behaviour change.
 races="$(grep -oE "$RACE" "$work/first" || true)"
 orphan="$(grep -m1 -oE 'sha256:[0-9a-f]{64}' <<<"$races" || true)"
-[ -n "$orphan" ] || die "helm push ${tgz} failed, and not with GHCR's tag read-after-write race; not retrying"
+blob=""
+if [ -z "$orphan" ]; then
+  # Only lines about this chart's own path: that is where the blob is polled.
+  ours="$(grep -F "\"https://${host}/v2/${path}/manifests/" "$work/first" || true)"
+  unknown="$(grep -oE "$BLOB_UNKNOWN" <<<"$ours" || true)"
+  blob="$(grep -m1 -oE 'sha256:[0-9a-f]{64}' <<<"$unknown" || true)"
+fi
+[ -n "${orphan}${blob}" ] || die "helm push ${tgz} failed, and not with GHCR's tag read-after-write race; not retrying"
 
-echo "::warning::helm push ${name}: the registry accepted manifest ${orphan} but 404'd reading it back to tag it (GHCR read-after-write race). Waiting for it to be served, then tagging that digest."
+if [ -n "$orphan" ]; then
+  probe=fetchable wanted="$orphan" left="it is untagged in the registry"
+  echo "::warning::helm push ${name}: the registry accepted manifest ${orphan} but 404'd reading it back to tag it (GHCR read-after-write race). Waiting for it to be served, then tagging that digest."
+else
+  probe=blob_fetchable wanted="$blob" left="the registry refused the tag because of it"
+  echo "::warning::helm push ${name}: the registry refused the tag with 'manifest blob unknown' for ${blob}, a blob of this push (GHCR read-after-write race). Waiting for it to be served, then pushing once more."
+fi
 served=""
 for i in $(seq 1 "$attempts"); do
-  if fetchable "$orphan"; then served=$i; break; fi
-  echo "poll ${i}/${attempts}: ${host}/${path}@${orphan} not served yet"
+  if "$probe" "$wanted"; then served=$i; break; fi
+  echo "poll ${i}/${attempts}: ${host}/${path}@${wanted} not served yet"
   [ "$i" -lt "$attempts" ] && sleep "$interval"
 done
 [ -n "$served" ] \
-  || die "${host}/${path}@${orphan} was still not served after ${attempts} polls ${interval}s apart; it is untagged in the registry. Not tagging blind."
-echo "${host}/${path}@${orphan} served on poll ${served}; pushing the same archive again to tag that digest"
+  || die "${host}/${path}@${wanted} was still not served after ${attempts} polls ${interval}s apart; ${left}. Not tagging blind."
+echo "${host}/${path}@${wanted} served on poll ${served}; pushing the same archive again"
 
 helm push "$tgz" "$repo" >"$work/second" 2>&1 || { cat "$work/second" >&2; die "the second push of ${tgz} failed too"; }
 cat "$work/second"
@@ -126,5 +180,9 @@ cat "$work/second"
 # when head exits before sed has written everything (push_test.py case "longrace").
 digests="$(sed -n 's/^Digest: \(sha256:[0-9a-f]\{64\}\)$/\1/p' "$work/second")"
 again="$(sed -n 1p <<<"$digests")"
+if [ -n "$blob" ]; then
+  [ -n "$again" ] || die "the second push of ${tgz} succeeded but reported no 'Digest: sha256:...' line"
+  exit 0
+fi
 [ "$again" = "$orphan" ] \
   || die "the second push of ${tgz} reported digest '${again}', not ${orphan}: the archive changed between pushes, so the tag is not on the manifest first pushed"

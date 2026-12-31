@@ -1,8 +1,9 @@
 name: chart-push
 description: >-
-  Pushes a packaged Helm chart with push.sh, which retries only ghcr.io's "failed to perform Tag ... not found" after
-  an accepted upload, re-pushing the same archive once the registry serves that digest and failing if the tag would
-  land on another one. Every other failure fails on the first attempt. With no inputs it only outputs push.sh's path,
+  Pushes a packaged Helm chart with push.sh, which retries only two ghcr.io errors on the tag step after an accepted
+  upload: "failed to perform Tag ... not found" for the manifest, and "400: manifest blob unknown" for a blob of it. It
+  re-pushes the same archive once, when the registry serves that digest, and in the first case fails if the tag would
+  land on another manifest. Every other failure fails on the first attempt. With no inputs it only outputs push.sh's path,
   which is how release-oci.yaml pushes every chart. With `chart` set it pushes that archive itself and outputs the
   digest, which is how a caller's own workflow pushes (krateo-blueprints/charts PUBLISHING.md rule 14).
 
