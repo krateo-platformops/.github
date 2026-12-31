@@ -19,7 +19,8 @@
 # workflow, OVH writes the notes and Claude is not called, not even when OVH fails: one release, one generator, one
 # cause to read. Without that token the Claude path below runs as before, so a caller moves by passing the secret.
 # Callers outside krateo-platformops name their secrets, so each needs that line. When every caller passes it, the
-# Claude path, its two secrets and the `model` input are deleted. The OVH path is ONE HTTPS request with no agent
+# Claude path, its two secrets and the `model` input are deleted. The OVH path is ONE HTTPS request (a second,
+# with thinking off, only when the first spent its whole budget on reasoning and returned no text) with no agent
 # and no tools: an instruction hidden in a commit message has nothing to act with. The commit log is sent to OVH,
 # also for private repositories.
 #
@@ -49,6 +50,7 @@
 # last step instead: when the body is the fallback, the run ENDS RED, so a thin body cannot go
 # unnoticed. There is deliberately no retry: the known trigger is a usage limit, which a retry in the
 # same run cannot clear, and a retry would turn one visible failure into a slow one.
+# The OVH path's second request is not that retry: it asks differently (thinking off), and only once.
 #
 # IDEMPOTENT BY CONSTRUCTION, NOT BY LUCK. Re-runs, and repos wired to more than one release path,
 # can invoke this twice for one tag. The job claims the tag by CREATING the release first — an
@@ -439,7 +441,12 @@ jobs:
           if [ -n "${OVH_AI_ENDPOINTS_TOKEN:-}" ]; then
             # gen.reason carries FIXED sentences only, never model output or a response body: it is quoted in an
             # annotation by the result step.
-            fail() { echo "$1" > "$RUNNER_TEMP/gen.reason"; echo "OVH generation failed: $1"; exit 1; }
+            # After a second request, every reason also carries the first request's numbers.
+            FIRST=""
+            fail() {
+              set -- "$1${FIRST:+ This was the second request, with thinking off; the first returned no text (finish_reason length, $FIRST).}"
+              echo "$1" > "$RUNNER_TEMP/gen.reason"; echo "OVH generation failed: $1"; exit 1
+            }
             # The data is fenced with a value no commit author can know, so a commit cannot close the fence.
             OVH_MAX_TOKENS=16000
             FENCE="DATA-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')"
@@ -449,29 +456,43 @@ jobs:
               printf '\n%s\n' "$FENCE"; } > "$RUNNER_TEMP/prompt.txt"
             jq -n --arg m "$OVH_MODEL" --argjson mt "$OVH_MAX_TOKENS" --rawfile p "$RUNNER_TEMP/prompt.txt" \
               '{model:$m, max_tokens:$mt, temperature:0.2, messages:[{role:"user", content:$p}]}' > "$RUNNER_TEMP/req.json"
-            # The key goes in through a file descriptor, never through argv. --retry covers 429, 5xx and timeouts.
-            RC=0
-            CODE=$(curl -sS --max-time 600 --retry "${OVH_RETRIES:-3}" --retry-delay "${OVH_RETRY_DELAY:-20}" \
-              -H 'content-type: application/json' -H @<(printf 'Authorization: Bearer %s\n' "$OVH_AI_ENDPOINTS_TOKEN") \
-              --data-binary @"$RUNNER_TEMP/req.json" -o "$RUNNER_TEMP/resp.json" -w '%{http_code}' "$OVH_URL") || RC=$?
-            [ "$RC" -eq 0 ] || fail "OVH AI Endpoints could not be reached (curl exit $RC)."
-            case "$CODE" in
-              200) ;;
-              401|403) fail "OVH AI Endpoints refused the key (HTTP $CODE). Check the org secret OVH_AI_ENDPOINTS_TOKEN: it may have expired." ;;
-              404) fail "OVH AI Endpoints does not serve the requested model (HTTP 404). It may have been retired: change the ovh_model default." ;;
-              429) fail "OVH AI Endpoints is rate limiting this key (HTTP 429)." ;;
-              *) fail "OVH AI Endpoints answered HTTP $CODE." ;;
-            esac
-            FINISH=$(jq -r '.choices[0].finish_reason // ""' "$RUNNER_TEMP/resp.json" 2>/dev/null) || fail "OVH AI Endpoints answered with something that is not JSON."
-            # Usage is numbers only and the stop reason is reduced to [a-z_], so neither can carry model text into
-            # gen.reason. "length" with most of the budget spent on reasoning means the limit, not the input, is short.
-            USAGE=$(jq -r 'def n: (numbers | floor | tostring) // "?"; "\(.usage.completion_tokens | n) output tokens, \(.usage.completion_tokens_details.reasoning_tokens | n) of them reasoning"' "$RUNNER_TEMP/resp.json")
+            # ask <request file>: one request. Sets FINISH and USAGE and writes the answer's text to notes.md.
+            ask() {
+              # The key goes in through a file descriptor, never through argv. --retry covers 429, 5xx and timeouts.
+              RC=0
+              CODE=$(curl -sS --max-time 600 --retry "${OVH_RETRIES:-3}" --retry-delay "${OVH_RETRY_DELAY:-20}" \
+                -H 'content-type: application/json' -H @<(printf 'Authorization: Bearer %s\n' "$OVH_AI_ENDPOINTS_TOKEN") \
+                --data-binary @"$1" -o "$RUNNER_TEMP/resp.json" -w '%{http_code}' "$OVH_URL") || RC=$?
+              [ "$RC" -eq 0 ] || fail "OVH AI Endpoints could not be reached (curl exit $RC)."
+              case "$CODE" in
+                200) ;;
+                401|403) fail "OVH AI Endpoints refused the key (HTTP $CODE). Check the org secret OVH_AI_ENDPOINTS_TOKEN: it may have expired." ;;
+                404) fail "OVH AI Endpoints does not serve the requested model (HTTP 404). It may have been retired: change the ovh_model default." ;;
+                429) fail "OVH AI Endpoints is rate limiting this key (HTTP 429)." ;;
+                *) fail "OVH AI Endpoints answered HTTP $CODE." ;;
+              esac
+              FINISH=$(jq -r '.choices[0].finish_reason // ""' "$RUNNER_TEMP/resp.json" 2>/dev/null) || fail "OVH AI Endpoints answered with something that is not JSON."
+              # Usage is numbers only and the stop reason is reduced to [a-z_], so neither can carry model text into
+              # gen.reason. "length" with most of the budget spent on reasoning means the limit, not the input, is short.
+              USAGE=$(jq -r 'def n: (numbers | floor | tostring) // "?"; "\(.usage.completion_tokens | n) output tokens, \(.usage.completion_tokens_details.reasoning_tokens | n) of them reasoning"' "$RUNNER_TEMP/resp.json")
+              jq -r '.choices[0].message.content // ""' "$RUNNER_TEMP/resp.json" | sed '/[^[:space:]]/,$!d' > "$RUNNER_TEMP/notes.md"
+            }
+            has_text() { grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md"; }
+            ask "$RUNNER_TEMP/req.json"
+            # The whole budget can go on reasoning, even for a one-commit release (measured: 16000 of 16000). Ask ONCE
+            # more with thinking off. An answer cut off after some text is not asked for again: it is too long.
+            # This endpoint refuses chat_template_kwargs (HTTP 400); reasoning_effort is the field in its API schema.
+            if [ "$FINISH" = length ] && ! has_text; then
+              FIRST="$USAGE"
+              echo "the first request returned no text (finish_reason length, $FIRST); asking once more with thinking off"
+              jq '. + {reasoning_effort: "none"}' "$RUNNER_TEMP/req.json" > "$RUNNER_TEMP/req-no-thinking.json"
+              ask "$RUNNER_TEMP/req-no-thinking.json"
+            fi
             if [ "$FINISH" != stop ]; then
               WHY=$(printf '%s' "$FINISH" | tr -cd 'a-z_' | cut -c1-20)
               fail "The model stopped before finishing the notes (finish_reason ${WHY:-missing}, $USAGE, limit $OVH_MAX_TOKENS), so they were not used."
             fi
-            jq -r '.choices[0].message.content // ""' "$RUNNER_TEMP/resp.json" | sed '/[^[:space:]]/,$!d' > "$RUNNER_TEMP/notes.md"
-            grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md" || fail "The model returned no notes."
+            has_text || fail "The model returned no notes ($USAGE)."
             # Measured on 2026-12-21: a model can loop and return the same list five times, and still say "stop".
             DUP=$({ grep -E '.{30,}' "$RUNNER_TEMP/notes.md" || true; } | sort | uniq -d | wc -l)
             [ "$DUP" -le 3 ] || fail "The model repeated itself, so the notes were not used."

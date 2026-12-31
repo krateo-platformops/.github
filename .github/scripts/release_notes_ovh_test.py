@@ -26,7 +26,7 @@ if len(m) != 1:
     print("FAILED MEASUREMENT: the ovh block is not marked exactly once")
     sys.exit(2)
 BLOCK = textwrap.dedent(m[0])
-EXPECTED_ARMS = 14
+EXPECTED_ARMS = 17
 KEY = "sk-very-secret-value"
 NOTES = "### Fixed\n\n- The operator no longer drops the last subnet when two are created together.\n"
 LEAK = "RESPONSE-BODY-MARKER"
@@ -76,8 +76,8 @@ def run(block, replies, key=KEY, log="=== abc fix\nbody\n", url=None):
         srv.server_close()
 
 
-def failed(r, word):
-    return (r["rc"] != 0 and r["notes"] is None and word in r["reason"] and r["reason"].count("\n") == 1
+def failed(r, word, asked=None):
+    return (asked in (None, len(r["seen"])) and r["rc"] != 0 and r["notes"] is None and word in r["reason"] and r["reason"].count("\n") == 1
             and KEY not in r["out"] + r["reason"] and LEAK not in r["out"] + r["reason"] and "CLAUDE-PATH" not in r["out"])
 
 
@@ -104,6 +104,25 @@ def a_retry(b):
     return r["rc"] == 0 and len(r["seen"]) == 2 and r["notes"] is not None
 
 
+def spent(n, content="", finish="length"):
+    return ok(content, finish, {"prompt_tokens": 9, "completion_tokens": n,
+                                "completion_tokens_details": {"reasoning_tokens": n - 10}})
+
+
+FIRST = "the first returned no text (finish_reason length, 16000 output tokens, 15990 of them reasoning)"
+
+
+def a_thinking_off(b):
+    r = run(b, [spent(16000, " \n"), ok(NOTES), ok("a third request")])
+    if len(r["seen"]) != 2:
+        return False
+    (_, one), (auth, two) = r["seen"]
+    return (r["rc"] == 0 and r["notes"].strip() == NOTES.strip() and "reasoning_effort" not in one
+            and two == dict(one, reasoning_effort="none") and auth == "Bearer " + KEY
+            and "16000 output tokens, 15990 of them reasoning" in r["out"] and '"completion_tokens":7' in r["out"]
+            and not r["reason"] and KEY not in r["out"] and "CLAUDE-PATH" not in r["out"])
+
+
 REPEAT = "".join("- Item number %d is described here at some length.\n" % i for i in range(5))
 ARMS = {
     "success": a_success,
@@ -116,11 +135,16 @@ ARMS = {
     "unreachable": lambda b: failed(run(b, [ok(NOTES)], url="http://127.0.0.1:9/"), "could not be reached"),
     "not json": lambda b: failed(run(b, [(200, "<html>" + LEAK)]), "not JSON"),
     "truncated": lambda b: failed(run(b, [ok(NOTES, "length")]),
-                                  "stopped before finishing the notes (finish_reason length, 7 output tokens, ? of them reasoning, limit 16000)"),
-    # The measured failure: the budget went on reasoning. The numbers must reach the annotation.
-    "reasoning": lambda b: failed(run(b, [ok("", "length", {"prompt_tokens": 9, "completion_tokens": 16000,
-                                                            "completion_tokens_details": {"reasoning_tokens": 15990}})]),
-                                  "16000 output tokens, 15990 of them reasoning"),
+                                  "stopped before finishing the notes (finish_reason length, 7 output tokens, ? of them reasoning, limit 16000)", 1),
+    # The measured failure: the budget went on reasoning. One more request with thinking off, never a third, and
+    # when that fails too the numbers of BOTH must reach the annotation.
+    "thinking off": a_thinking_off,
+    "reasoning": lambda b: (lambda r: failed(r, "(finish_reason length, 12000 output tokens, 11990 of them reasoning, limit 16000)", 2)
+                            and FIRST in r["reason"])(run(b, [spent(16000), spent(12000)])),
+    "second empty": lambda b: (lambda r: failed(r, "returned no notes (300 output tokens, 290 of them reasoning)", 2)
+                               and FIRST in r["reason"])(run(b, [spent(16000), spent(300, finish="stop")])),
+    "second refused": lambda b: (lambda r: failed(r, "answered HTTP 400", 2) and FIRST in r["reason"])(
+        run(b, [spent(16000), (400, ERR)])),
     # finish_reason and usage come from the response, so they are reduced before reaching gen.reason.
     "hostile stop": lambda b: (lambda r: failed(r, "finish_reason scriptxb") and "<" not in r["reason"] and LEAK not in r["reason"])(
         run(b, [ok(NOTES, "<script>x</b>" + LEAK, {"completion_tokens": LEAK})])),
@@ -133,6 +157,10 @@ MUTANTS = [
     ("usage text reaches the annotation", 'def n: (numbers | floor | tostring) // "?";', 'def n: tostring;', "hostile stop"),
     ("an empty answer is accepted", "grep -q '[^[:space:]]' \"$RUNNER_TEMP/notes.md\"", "true", "empty"),
     ("a looping answer is accepted", '[ "$DUP" -le 3 ]', "true", "repeats"),
+    ("no second request", '[ "$FINISH" = length ] && ! has_text', "false", "thinking off"),
+    ("the second request keeps thinking on", 'reasoning_effort: "none"', 'reasoning_effort: "high"', "thinking off"),
+    ("a cut-off text is asked for again", "&& ! has_text", "", "truncated"),
+    ("the first request's numbers are lost", 'FIRST="$USAGE"', 'FIRST=""', "reasoning"),
     ("a refused key falls through", "401|403)", "499)", "bad key"),
     ("no retry", '--retry "${OVH_RETRIES:-3}"', "--retry 0", "retry"),
     ("a fixed fence", "$(od -An -N12 -tx1 /dev/urandom | tr -d ' \\n')", "000000000000000000000000", "fence"),
