@@ -6,7 +6,7 @@
 #
 #   - push-rules: push_test.py. push.sh against stand-in helm and curl, in the 7 cases and 6 mutants
 #     of the script it was copied from (krateo-blueprints/rabbitmq-operator-blueprint e22d03a
-#     hack/validate-push-chart.py), then a case and, where one applies, a mutant for each line push.sh
+#     hack/validate-push-chart.py), in the cases and mutants of the "manifest blob unknown" form, then a case and, where one applies, a mutant for each line push.sh
 #     adapts; then the action's push step read out of action.yml, with its block mutants. Then the
 #     action in locate mode, as release-oci.yaml calls it.
 #   - through-uses-race / through-uses-other: the action in push mode called through `uses:` on a
@@ -17,8 +17,12 @@
 #   - head-pipeline: a report, not a gate. It counts how often the source's `tar -tzf | head -n1`
 #     name read dies under pipefail on this runner's GNU tar, the line push.sh adapts.
 #
-# No registry is contacted: the stand-ins answer for reg.stand.in, and the password is a fixed
-# placeholder, not a secret.
+#   - ghcr-blob-read: push.sh's blob poll against the real ghcr.io with the runner's own curl, anonymously, on a
+#     layer of a published chart. The stand-in curl assumes how GHCR answers a blob GET (a redirect to a signed URL
+#     on another host); this is what checks that. helm is still the stand-in, so nothing is pushed.
+#
+# Only ghcr-blob-read contacts a registry, to read; elsewhere the stand-ins answer for reg.stand.in. The password is a
+# fixed placeholder, not a secret.
 name: test-chart-push
 
 on:
@@ -137,6 +141,56 @@ jobs:
           [ -z "$DIGEST" ] || { echo "::error::a failed push output digest '${DIGEST}'"; exit 1; }
           [ "$(cat "$STUB/helm.calls")" = 1 ] || { echo "::error::$(cat "$STUB/helm.calls") pushes, expected 1"; exit 1; }
           echo "refused after 1 push, no digest output"
+
+  ghcr-blob-read:
+    runs-on: ubuntu-latest
+    env:
+      CHART_PATH: krateo-blueprints/charts/openstack
+      CHART_TAG: 0.3.88
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Name a published chart's layer, and show how GHCR answers a GET of it
+        run: |
+          set -euo pipefail
+          curl --version | sed -n 1p
+          token="$(curl -fsS "https://ghcr.io/token?service=ghcr.io&scope=repository:${CHART_PATH}:pull" | jq -er .token)"
+          conf="header = \"Authorization: Bearer ${token}\""
+          blob="$(curl -fsS -K - -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
+            "https://ghcr.io/v2/${CHART_PATH}/manifests/${CHART_TAG}" <<<"$conf" | jq -er '.layers[0].digest')"
+          # The host only: the rest of the redirect is a signed URL.
+          answer="$(curl -sS -K - -o /dev/null -w '%{http_code} %{redirect_url}' \
+            "https://ghcr.io/v2/${CHART_PATH}/blobs/${blob}" <<<"$conf" | sed 's#\(https://[^/]*\).*#\1#')"
+          echo "::notice title=ghcr-blob-read::GET of blob ${blob}: ${answer}"
+          echo "BLOB=${blob}" >> "$GITHUB_ENV"
+      - name: push.sh reads that blob and pushes once more; a digest GHCR does not hold fails after its polls
+        run: |
+          set -euo pipefail
+          name="${CHART_PATH##*/}"
+          absent="sha256:$(printf '0%.0s' $(seq 1 64))"
+          mkdir -p "${RUNNER_TEMP}/src/${name}"
+          echo "name: ${name}" > "${RUNNER_TEMP}/src/${name}/Chart.yaml"
+          tar -czf "${RUNNER_TEMP}/${name}.tgz" -C "${RUNNER_TEMP}/src" "$name"
+          run() { # run DIR DIGEST: push.sh with the stand-in helm refusing the tag for DIGEST, and the real curl
+            PYTHONDONTWRITEBYTECODE=1 python3 .github/actions/chart-push/push_test.py --stage "$1" ok > /dev/null
+            rm "$1/bin/curl"
+            {
+              echo "err failed to perform \"Tag\" on destination: PUT \"https://ghcr.io/v2/${CHART_PATH}/manifests/${CHART_TAG}\": response status code 400: manifest blob unknown: blob unknown to registry: $2"
+              echo "ok ${absent}"
+            } > "$1/plan"
+            STUB="$1" PATH="$1/bin:$PATH" PUSH_POLL_ATTEMPTS=3 PUSH_POLL_INTERVAL=2 \
+              bash .github/actions/chart-push/push.sh "${RUNNER_TEMP}/${name}.tgz" "oci://ghcr.io/${CHART_PATH%/*}" 2>&1
+          }
+          out="$(run "${RUNNER_TEMP}/held" "$BLOB")" || { echo "$out"; echo "::error::push.sh did not read a blob GHCR holds"; exit 1; }
+          echo "$out"
+          grep -qF "@${BLOB} served on poll" <<<"$out"
+          [ "$(cat "${RUNNER_TEMP}/held/helm.calls")" = 2 ] || { echo "::error::expected 2 pushes"; exit 1; }
+          rc=0; out="$(run "${RUNNER_TEMP}/absent" "$absent")" || rc=$?
+          echo "$out" | sed 's/^::error::/refused: /'
+          [ "$rc" = 1 ] && grep -qF "still not served after 3 polls" <<<"$out" \
+            || { echo "::error::a digest GHCR does not hold was not refused (exit ${rc})"; exit 1; }
+          [ "$(cat "${RUNNER_TEMP}/absent/helm.calls")" = 1 ] || { echo "::error::expected 1 push"; exit 1; }
 
   head-pipeline:
     runs-on: ubuntu-latest

@@ -6,8 +6,8 @@
 
 Part 1, the script. push.sh runs against a stand-in `helm` (each `helm push` follows a plan: succeed with a digest, fail
 with the race on a digest, or fail with another error) and a stand-in `curl` (a registry with a Bearer token challenge
-whose manifest GET 404s until a chosen poll, and requires the token it issued). These are the 7 cases and 6 mutants of
-krateo-blueprints/rabbitmq-operator-blueprint hack/validate-push-chart.py at e22d03a02714e892791710dfad4beb3c9be6fc80
+whose manifest or blob GET 404s until a chosen poll, and requires the token it issued). These are the 7 cases and 6
+mutants of krateo-blueprints/rabbitmq-operator-blueprint hack/validate-push-chart.py at e22d03a02714e892791710dfad4beb3c9be6fc80
 (sha256 7aa121f7a63202924a4ec504de0eb8a0f6e6a56eb41fc895e557707a6b6da874), unchanged:
 
   ok         the first push succeeds                    -> 0, one push, no poll
@@ -18,8 +18,28 @@ krateo-blueprints/rabbitmq-operator-blueprint hack/validate-push-chart.py at e22
   moved      the race, the second push on another digest -> 1
   wrongbody  the race, the registry serves other bytes  -> 1 (a body is not the digest until it hashes to it)
 
+Then the second form, "400: manifest blob unknown" on the PUT that tags the manifest. The stand-in registry serves the
+blob only on its /blobs/ path, and by default through a redirect to another host, which refuses a request that carries
+an Authorization header:
+
+  blobrace       that error, the blob served on poll 2 through the redirect -> 0, two pushes; the storage host got no
+                 token, and the signed URL is in no curl argv
+  blobdirect     the same, the registry serving the bytes itself  -> 0, two pushes
+  blobnever      the blob never served                            -> 1, one push, "still not served", every poll spent
+  blobwrong      the blob served with other bytes                 -> 1, one push, "still not served"
+  blobtext       a 400 on the tag PUT with another message        -> 1, one push, no poll (a near miss)
+  blobstatus     the same message with status 404                 -> 1, one push, no poll (a near miss)
+  blobop         the same message from another operation           -> 1, one push, no poll (a near miss)
+  blobmethod     the same message from a GET                      -> 1, one push, no poll (a near miss)
+  blobtwo        the error names a second blob                    -> 1, one push, no poll (a near miss)
+  blobelsewhere  the error is about another repository's path     -> 1, one push, no poll (a near miss)
+  blobagain      the second push fails the same way               -> 1, two pushes, never a third
+  blobnodigest   the second push reports no digest                -> 1
+
 Mutants of the script (retry keyed on any error, the ': not found' suffix dropped, the Tag operation dropped, no poll,
-no digest comparison, no body hash): each must make at least one case fail.
+no digest comparison, no body hash; for the second form each part of its pattern loosened, the manifest path polled, the
+redirect not followed, the token sent along it, the signed URL on argv, no blob hash, no digest required): each must
+make at least one case fail. A read of a real GHCR blob with the real curl is test-chart-push.yaml's ghcr-blob-read job.
 
 Then the cases for what push.sh changes from its source (marked "ADAPTED" there), each with a mutant where one applies:
   creds  the race with REGISTRY_USERNAME/REGISTRY_PASSWORD set -> the token request carries them, as a `-K -` config
@@ -83,6 +103,12 @@ BODY = b'{"schemaVersion":2,"stand-in":"manifest"}'
 DIGEST = "sha256:" + hashlib.sha256(BODY).hexdigest()
 OTHER = "sha256:" + "0" * 64
 RACE = 'Error: failed to perform "Tag" on destination: %s: not found'
+BLOB_BODY = b"stand-in chart layer"
+BLOB = "sha256:" + hashlib.sha256(BLOB_BODY).hexdigest()
+# The line GHCR and helm produced in run 53009757386, with the stand-in's host, path and tag.
+BLOB_ERR = ('failed to perform "Tag" on destination: PUT "https://reg.stand.in/v2/org/charts/demo/manifests/0.1.0": '
+            'response status code 400: manifest blob unknown: blob unknown to registry: ' + BLOB)
+SIGNATURE = "sig=stand-in-signature"
 TOKEN = "stand-in-registry-token-5f2c"
 USER = "stand-in-user"
 REPO = "oci://reg.stand.in/org/charts"
@@ -111,16 +137,18 @@ esac
 '''
 
 CURL = r'''#!/usr/bin/env bash
-# stand-in curl: a registry with a Bearer challenge; the manifest is served from poll $STUB/at on. It records its argv,
+# stand-in curl: a registry with a Bearer challenge; $STUB/kind (manifests or blobs) is served from poll $STUB/at on,
+# through a redirect to storage.elsewhere when $STUB/redirect exists, which -w reports. It records its argv,
 # one line per call, in $STUB/curl.argv (the arguments it RECEIVED, after the caller's shell expanded every array), and
 # reads `-K -` config lines (KEY = "VALUE", backslash escapes; a value ends
 # at its first unescaped quote, as curl's parser does) from stdin: `user` is recorded, `header` can carry the Bearer.
 printf '%s\n' "$*" >> "$STUB/curl.argv"
-out="" headers=0 url="" auth="" conf=0
+out="" headers=0 url="" auth="" conf=0 report=0
 while [ $# -gt 0 ]; do
   case "$1" in
     -o) out="$2"; shift ;;
     -D) headers=1; shift ;;
+    -w) [ "$2" = '%{redirect_url}' ] || { echo "stand-in curl: unexpected -w $2" >&2; exit 98; }; report=1; shift ;;
     -H) case "$2" in "Authorization: Bearer "*) auth="${2#Authorization: Bearer }"; printf '%s\n' "$2" > "$STUB/curl.header" ;; esac; shift ;;
     -u) printf '%s\n' "$2" > "$STUB/curl.cred"; shift ;;
     -K) [ "$2" = - ] && conf=1; shift ;;
@@ -146,6 +174,7 @@ if [ "$conf" = 1 ]; then
     case "$key" in
       user) printf '%s\n' "$v" > "$STUB/curl.cred" ;;
       header) case "$v" in "Authorization: Bearer "*) auth="${v#Authorization: Bearer }"; printf '%s\n' "$v" > "$STUB/curl.header" ;; esac ;;
+      url) url="$v" ;;
       *) echo "stand-in curl: unexpected config key $key" >&2; exit 98 ;;
     esac
   done
@@ -153,7 +182,12 @@ fi
 realm="${STANDIN_REALM:-https://reg.stand.in/token}"
 case "$url" in
   https://reg.stand.in/token*|https://auth.elsewhere/token*) echo '{"token":"issued-token"}'; exit 0 ;;
-  https://reg.stand.in/v2/*/manifests/*) ;;
+  https://reg.stand.in/v2/*/manifests/*) kind=manifests ;;
+  https://reg.stand.in/v2/*/blobs/*) kind=blobs ;;
+  https://storage.elsewhere/*)
+    n=$(( $(cat "$STUB/storage.calls" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$STUB/storage.calls"
+    [ -z "$auth" ] || { echo "$auth" > "$STUB/storage.auth"; exit 22; }
+    cat "$STUB/body" > "$out"; exit 0 ;;
   *) echo "stand-in curl: unexpected url $url" >&2; exit 99 ;;
 esac
 if [ "$headers" = 1 ]; then
@@ -161,8 +195,14 @@ if [ "$headers" = 1 ]; then
   exit 0
 fi
 [ "$auth" = issued-token ] || exit 22
+[ "$kind" = "$(cat "$STUB/kind")" ] || exit 22
 n=$(( $(cat "$STUB/get.calls" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$STUB/get.calls"
 [ "$n" -ge "$(cat "$STUB/at")" ] || exit 22
+if [ -f "$STUB/redirect" ]; then
+  : > "$out"
+  [ "$report" = 0 ] || cat "$STUB/redirect"
+  exit 0
+fi
 cat "$STUB/body" > "$out"
 '''
 
@@ -177,6 +217,20 @@ CASES = {
     "never": (["race " + DIGEST, "ok " + DIGEST], 999, BODY),
     "moved": (["race " + DIGEST, "ok " + OTHER], 1, BODY),
     "wrongbody": (["race " + DIGEST, "ok " + DIGEST], 1, b"other bytes"),
+    "blobrace": (["err " + BLOB_ERR, "ok " + DIGEST], 2, BLOB_BODY),
+    "blobdirect": (["err " + BLOB_ERR, "ok " + DIGEST], 1, BLOB_BODY),
+    "blobnever": (["err " + BLOB_ERR, "ok " + DIGEST], 999, BLOB_BODY),
+    "blobwrong": (["err " + BLOB_ERR, "ok " + DIGEST], 1, b"other bytes"),
+    # Near misses, with the blob servable at once, as above.
+    "blobtext": (["err " + BLOB_ERR.replace("manifest blob unknown: blob unknown to registry", "manifest invalid: manifest invalid"),
+                  "ok " + DIGEST], 1, BLOB_BODY),
+    "blobstatus": (["err " + BLOB_ERR.replace("status code 400", "status code 404"), "ok " + DIGEST], 1, BLOB_BODY),
+    "blobop": (["err " + BLOB_ERR.replace('"Tag"', '"Push"'), "ok " + DIGEST], 1, BLOB_BODY),
+    "blobmethod": (["err " + BLOB_ERR.replace("PUT ", "GET "), "ok " + DIGEST], 1, BLOB_BODY),
+    "blobtwo": (["err " + BLOB_ERR + "; blob unknown to registry: " + OTHER, "ok " + DIGEST], 1, BLOB_BODY),
+    "blobelsewhere": (["err " + BLOB_ERR.replace("/charts/demo/", "/charts/another/"), "ok " + DIGEST], 1, BLOB_BODY),
+    "blobagain": (["err " + BLOB_ERR, "err " + BLOB_ERR, "ok " + DIGEST], 1, BLOB_BODY),
+    "blobnodigest": (["err " + BLOB_ERR, "nodigest"], 1, BLOB_BODY),
 }
 STAGE_ONLY = {
     "nodigest": (["nodigest"], 1, BODY),
@@ -202,6 +256,9 @@ def stage(stub, case):
     open(os.path.join(stub, "plan"), "w").write("\n".join(plan) + "\n")
     open(os.path.join(stub, "at"), "w").write(str(at))
     open(os.path.join(stub, "body"), "wb").write(body)
+    open(os.path.join(stub, "kind"), "w").write("blobs" if case.startswith("blob") else "manifests")
+    if case.startswith("blob") and case != "blobdirect":
+        open(os.path.join(stub, "redirect"), "w").write("https://storage.elsewhere/blob?" + SIGNATURE)
     tgz = os.path.join(stub, "demo-0.1.0.tgz")
     if case == "notgz":
         open(tgz, "w").write("not a gzip archive\n")
@@ -245,14 +302,22 @@ def run_case(script, case, tmp, env_extra=None):
         q = os.path.join(stub, f)
         return open(q).read() if os.path.exists(q) else ""
     sent = types.SimpleNamespace(cred=read("curl.cred").rstrip("\n"), argv=read("curl.argv"),
-                                 header=read("curl.header").rstrip("\n"))
+                                 header=read("curl.header").rstrip("\n"),
+                                 storage=count(stub, "storage.calls"), storage_auth=read("storage.auth"))
     return r.returncode, count(stub, "helm.calls"), count(stub, "get.calls"), r.stdout + r.stderr, sent
+
+
+def storage_clean(s):
+    """The redirect was followed once, without a token, and the signed URL was on no curl command line."""
+    return s.storage == 1 and s.storage_auth == "" and SIGNATURE not in s.argv
 
 
 def case_failures(script, tmp):
     out = []
     for case in CASES:
-        rc, pushes, gets, log, _ = run_case(script, case, tmp)
+        rc, pushes, gets, log, sent = run_case(script, case, tmp)
+        near_miss = rc == 1 and pushes == 1 and gets == 0 and "not retrying" in log
+        retried = rc == 0 and pushes == 2 and ("Digest: " + DIGEST) in log
         want = {
             "ok": rc == 0 and pushes == 1 and gets == 0,
             "race": rc == 0 and pushes == 2 and gets == 2 and ("Digest: " + DIGEST) in log,
@@ -261,9 +326,21 @@ def case_failures(script, tmp):
             "never": rc == 1 and pushes == 1 and gets == 4 and "still not served" in log,
             "moved": rc == 1 and pushes == 2 and "not " + DIGEST in log,
             "wrongbody": rc == 1 and pushes == 1 and "still not served" in log,
+            "blobrace": retried and gets == 2 and storage_clean(sent),
+            "blobdirect": retried and gets == 1 and sent.storage == 0,
+            "blobnever": rc == 1 and pushes == 1 and gets == 4 and "still not served" in log,
+            "blobwrong": rc == 1 and pushes == 1 and gets == 4 and "still not served" in log,
+            "blobtext": near_miss,
+            "blobstatus": near_miss,
+            "blobop": near_miss,
+            "blobmethod": near_miss,
+            "blobtwo": near_miss,
+            "blobelsewhere": near_miss,
+            "blobagain": rc == 1 and pushes == 2 and "the second push of" in log,
+            "blobnodigest": rc == 1 and pushes == 2 and "reported no 'Digest" in log,
         }[case]
         if not want:
-            out.append("case %s: rc %d, %d push(es), %d manifest GET(s); log tail: %s"
+            out.append("case %s: rc %d, %d push(es), %d registry GET(s); log tail: %s"
                        % (case, rc, pushes, gets, " | ".join(log.strip().splitlines()[-3:])))
     return out
 
@@ -273,15 +350,33 @@ SCRIPT_MUTANTS = [
      "RACE='sha256:[0-9a-f]{64}'"),
     ("the ': not found' suffix dropped", ': sha256:[0-9a-f]{64}: not found\'', ': sha256:[0-9a-f]{64}\''),
     ("the Tag operation dropped", "RACE='failed to perform \"Tag\" on", "RACE='failed to perform \"[A-Za-z]*\" on"),
-    ("no poll", '  if fetchable "$orphan"; then served=$i; break; fi', "  served=$i; break"),
+    ("no poll", '  if "$probe" "$wanted"; then served=$i; break; fi', "  served=$i; break"),
     ("no digest comparison", '[ "$again" = "$orphan" ] \\\n  || die', 'true \\\n  || die'),
     ("no body hash", '[ "sha256:$(sha256_of "$work/manifest")" = "$digest" ]', "true"),
+    ("blob: the message dropped", "400: manifest blob unknown: blob unknown to registry: sha256:[0-9a-f]{64}$'",
+     "400: .*sha256:[0-9a-f]{64}$'"),
+    ("blob: the status dropped", "code 400: manifest blob unknown: blob unknown to registry: sha256:[0-9a-f]{64}$'",
+     "code [0-9]+: manifest blob unknown: blob unknown to registry: sha256:[0-9a-f]{64}$'"),
+    ("blob: the Tag operation dropped", "BLOB_UNKNOWN='failed to perform \"Tag\" on", "BLOB_UNKNOWN='failed to perform \"[A-Za-z]*\" on"),
+    ("blob: the PUT dropped", 'destination: PUT "https://[^"]+', 'destination: [A-Z]+ "https://[^"]+'),
+    ("blob: the end of the line dropped", "{64}$'", "{64}'"),
+    ("blob: any repository's path", 'ours="$(grep -F "\\"https://${host}/v2/${path}/manifests/" "$work/first" || true)"',
+     'ours="$(cat "$work/first")"'),
+    ("blob: the manifest path polled", "/v2/${path}/blobs/${1}", "/v2/${path}/manifests/${1}"),
+    ("blob: the redirect not followed", 'if [ -n "$location" ]; then', "if false; then"),
+    ("blob: the token sent along the redirect", 'cfg_line url "$location" | curl',
+     """{ cfg_line url "$location"; printf '%s\\n' "$conf"; } | curl"""),
+    ("blob: the signed URL on curl's argv", 'cfg_line url "$location" | curl -fsS -K - -o "$work/blob"',
+     'curl -fsS -o "$work/blob" "$location"'),
+    ("blob: no blob hash", '[ "sha256:$(sha256_of "$work/blob")" = "$digest" ]', "true"),
+    ("blob: no digest required of the second push", """[ -n "$again" ] || die""", "true || die"),
 ]
 
 NAME_LINE = """name="$(tar -tzf "$tgz" | awk -F/ 'NR == 1 { print $1 }')\""""
 QUOTED_PW = 'p"a\\ss w\\"rd'  # a quote, backslashes and a space: what curl's config syntax must escape
 TOKEN_CALL = '''printf '%s\\n' "$cred" | curl -fsS -K - -G "$realm"'''
 MANIFEST_CALL = '''printf '%s\\n' "$conf" | curl -fsS -K - \\'''
+BLOB_CALL = '''printf '%s\\n' "$conf" | curl -fsS -K - -o "$work/blob"'''
 CRED_SET = '''if [ "$send" = 1 ] && [ -n "${REGISTRY_PASSWORD:-}" ]; then
       cred="$(cfg_user "${REGISTRY_USERNAME:-token}" "${REGISTRY_PASSWORD}")"'''
 NEWLINE_GUARD = '''case "${REGISTRY_USERNAME:-}${REGISTRY_PASSWORD:-}" in
@@ -312,6 +407,10 @@ ADAPTED = [
     ("creds", CREDS, lambda rc, p, g, log, s: rc == 0 and p == 2 and s.cred == "%s:%s" % (USER, TOKEN) and off_argv(s),
      "the Bearer token on curl's argv (-H)",
      MANIFEST_CALL, '''curl -fsS -H "Authorization: Bearer ${token}" \\'''),
+    ("blobrace", CREDS,
+     lambda rc, p, g, log, s: rc == 0 and p == 2 and s.cred == "%s:%s" % (USER, TOKEN) and off_argv(s) and storage_clean(s),
+     "the Bearer token on curl's argv (-H) in the blob read",
+     BLOB_CALL, '''curl -fsS -H "Authorization: Bearer ${token}" -o "$work/blob"'''),
     ("creds", {"REGISTRY_USERNAME": USER, "REGISTRY_PASSWORD": QUOTED_PW},
      lambda rc, p, g, log, s: rc == 0 and p == 2 and s.cred == "%s:%s" % (USER, QUOTED_PW) and off_argv(s),
      "config values not escaped",
@@ -454,6 +553,8 @@ STEP_CASES = [
      lambda rc, p, l, o, log, stub: rc == 0 and p == 1 and l == 1 and o == "digest=%s\n" % DIGEST and login_clean(stub, log),
      "login"),
     ("race: outputs the same digest", "race", {},
+     lambda rc, p, l, o, log, stub: rc == 0 and p == 2 and o == "digest=%s\n" % DIGEST, None),
+    ("blob race: outputs the second push's digest", "blobrace", {},
      lambda rc, p, l, o, log, stub: rc == 0 and p == 2 and o == "digest=%s\n" % DIGEST, None),
     ("another error: fails, no output", "other", {},
      lambda rc, p, l, o, log, stub: rc != 0 and p == 1 and o == "" and "not retrying" in log, None),
