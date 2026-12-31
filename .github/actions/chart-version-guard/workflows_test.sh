@@ -95,9 +95,10 @@ release() { # $1=fixture repo; uses $OCI, $CV, $AV, $SHA, $DRY (dry_run, default
   # VENDORED_DEPENDENCIES is the release-oci input of that name: false, as every caller that does not set it.
   # VALUES_SCHEMA_STRIP likewise: empty, as every caller that does not set values_schema_strip (the step reads it
   # unconditionally, under set -u, and Actions always exports it, empty when the input is unset).
+  # TEMPLATE_COMMENTS_STRIP is the input of that name: false, its default.
   DRY_RUN="${DRY:-false}" CHART_VERSION="$CV" APP_VERSION="$AV" CHART_ROOT=. OCI_REPO="$OCI" \
     EVENT_NAME="${EVENT:-push}" REF_TYPE="${REFTYPE:-tag}" APP_VERSION_INPUT="${AVI:-}" \
-    GITHUB_REPOSITORY="${REPO:-krateo-platformops/fixture}" VENDORED_DEPENDENCIES=false VALUES_SCHEMA_STRIP= \
+    GITHUB_REPOSITORY="${REPO:-krateo-platformops/fixture}" VENDORED_DEPENDENCIES=false VALUES_SCHEMA_STRIP= TEMPLATE_COMMENTS_STRIP=false \
     CHART_VERSION_GUARD="$here/guard.sh" SHIP_CD="$here/ship-cd.sh" CHART_PUSH="$root/.github/actions/chart-push/push.sh" REGISTRY_HOST=ghcr.io REGISTRY_USERNAME="" REGISTRY_PASSWORD="" \
     GIT_SHA="$SHA" SRC_URL="https://github.com/krateo-platformops/fixture" SRC_REF="$CV" \
     run_step "$tmp/release.sh" "$1"
