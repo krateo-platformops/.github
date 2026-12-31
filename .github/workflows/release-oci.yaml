@@ -1001,7 +1001,7 @@ jobs:
       # same code.
       - name: Chart version guard
         id: guard
-        uses: krateo-platformops/.github/.github/actions/chart-version-guard@245fa9f374ebcfdcce457a18e639a2e479abbbe3 # main 2026-12-29
+        uses: krateo-platformops/.github/.github/actions/chart-version-guard@a174215a918e5b977c337c928fbe3f37f648e2a0 # main 2026-12-31
 
       - name: Helm setup
         uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
