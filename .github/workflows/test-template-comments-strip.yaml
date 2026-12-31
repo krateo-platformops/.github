@@ -1,0 +1,45 @@
+# NOT reusable: this repo's own CI for the template-comments-strip action (.github/actions/template-comments-strip), whose
+# script release-oci.yaml's `template_comments_strip` input runs and other repositories vendor. The suite renders a made-up
+# chart before and after and compares the bytes (A), proves that the comparison can differ (B), holds what only looks like a
+# comment (C), the text of errors (D), the refusals (E) and repeatability (F); the mutation step applies one-line mutants and
+# requires the arm named for each to fail. The action is then called through `uses:` in locate mode.
+name: test-template-comments-strip
+
+on:
+  pull_request:
+    paths:
+      - ".github/actions/template-comments-strip/**"
+      - ".github/workflows/test-template-comments-strip.yaml"
+      - ".github/workflows/release-oci.yaml"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/actions/template-comments-strip/**"
+      - ".github/workflows/test-template-comments-strip.yaml"
+      - ".github/workflows/release-oci.yaml"
+
+permissions:
+  contents: read
+
+jobs:
+  comments-action:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v3.19.0
+      - name: A, B, C, D, E, F
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -I .github/actions/template-comments-strip/template_comments_strip_test.py .
+      - name: Every mutant compiles and is caught by the arm named for it
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -I .github/actions/template-comments-strip/template_comments_strip_test.py . --mutants
+      - name: The action reports a runnable script (locate mode, as release-oci.yaml calls it)
+        id: comments
+        uses: ./.github/actions/template-comments-strip
+      - name: Assert the reported path
+        env:
+          SCRIPT: ${{ steps.comments.outputs.path }}
+        run: test -f "$SCRIPT" && test "$SCRIPT" -ef "$GITHUB_WORKSPACE/.github/actions/template-comments-strip/template_comments_strip.py"
