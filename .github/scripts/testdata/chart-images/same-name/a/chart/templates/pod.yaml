@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: same-a
+spec:
+  containers:
+    - name: c
+      image: registry.invalid/same-a:1.0.0
