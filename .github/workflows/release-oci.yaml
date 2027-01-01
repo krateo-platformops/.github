@@ -2368,7 +2368,7 @@ jobs:
   publish-index:
     needs: [collect]
     if: ${{ needs.collect.result == 'success' && inputs.index_channel != 'auto' }}
-    uses: krateo-blueprints/charts/.github/workflows/publish-chart.yaml@0b56eaea58ab925c2955cd613805a51ff6721dc9 # main 2026-12-07
+    uses: krateo-blueprints/charts/.github/workflows/publish-chart.yaml@cfead361e7cba72bad0bf585c1f7c4dab2abcb00 # main 2026-12-31
     with:
       source_repo: ${{ github.repository }}
       git_tag: ${{ inputs.chart_version || github.ref_name }}
@@ -2385,7 +2385,7 @@ jobs:
   publish-index-blueprints:
     needs: [collect]
     if: ${{ needs.collect.result == 'success' && inputs.index_channel == 'auto' && contains(fromJSON(needs.collect.outputs.channels || '[]'), 'blueprints') }}
-    uses: krateo-blueprints/charts/.github/workflows/publish-chart.yaml@0b56eaea58ab925c2955cd613805a51ff6721dc9 # main 2026-12-07
+    uses: krateo-blueprints/charts/.github/workflows/publish-chart.yaml@cfead361e7cba72bad0bf585c1f7c4dab2abcb00 # main 2026-12-31
     with:
       source_repo: ${{ github.repository }}
       git_tag: ${{ inputs.chart_version || github.ref_name }}
@@ -2397,7 +2397,7 @@ jobs:
   publish-index-pages:
     needs: [collect, publish-index-blueprints]
     if: ${{ !cancelled() && needs.collect.result == 'success' && inputs.index_channel == 'auto' && contains(fromJSON(needs.collect.outputs.channels || '[]'), 'pages') && (needs.publish-index-blueprints.result == 'success' || needs.publish-index-blueprints.result == 'skipped') }}
-    uses: krateo-blueprints/charts/.github/workflows/publish-chart.yaml@0b56eaea58ab925c2955cd613805a51ff6721dc9 # main 2026-12-07
+    uses: krateo-blueprints/charts/.github/workflows/publish-chart.yaml@cfead361e7cba72bad0bf585c1f7c4dab2abcb00 # main 2026-12-31
     with:
       source_repo: ${{ github.repository }}
       git_tag: ${{ inputs.chart_version || github.ref_name }}
@@ -2409,7 +2409,7 @@ jobs:
   publish-index-operators:
     needs: [collect, publish-index-blueprints, publish-index-pages]
     if: ${{ !cancelled() && needs.collect.result == 'success' && inputs.index_channel == 'auto' && contains(fromJSON(needs.collect.outputs.channels || '[]'), 'operators') && (needs.publish-index-blueprints.result == 'success' || needs.publish-index-blueprints.result == 'skipped') && (needs.publish-index-pages.result == 'success' || needs.publish-index-pages.result == 'skipped') }}
-    uses: krateo-blueprints/charts/.github/workflows/publish-chart.yaml@0b56eaea58ab925c2955cd613805a51ff6721dc9 # main 2026-12-07
+    uses: krateo-blueprints/charts/.github/workflows/publish-chart.yaml@cfead361e7cba72bad0bf585c1f7c4dab2abcb00 # main 2026-12-31
     with:
       source_repo: ${{ github.repository }}
       git_tag: ${{ inputs.chart_version || github.ref_name }}
