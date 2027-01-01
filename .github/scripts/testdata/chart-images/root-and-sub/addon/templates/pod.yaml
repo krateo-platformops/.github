@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: addon-app
+spec:
+  containers:
+    - name: c
+      image: registry.invalid/sub-seen:1.0.0

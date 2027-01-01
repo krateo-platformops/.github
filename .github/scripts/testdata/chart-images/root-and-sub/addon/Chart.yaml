@@ -1,0 +1,4 @@
+apiVersion: v2
+name: addon-app
+version: CHART_VERSION
+appVersion: APP_VERSION

@@ -735,6 +735,19 @@ jobs:
               continue
             fi
             name="$(basename "$d")"
+            # BEGIN root chart name (.github/scripts/chart_images_test.py also runs the step without this block)
+            # A chart at chart_root "." has no directory name: basename gives ".", so its scratch copy was $work
+            # itself, and the capsrc copy below then copied $work into itself and failed the job. It is named by
+            # its Chart.yaml `name:` instead (the checkout folder is the repository's name, which can differ), with
+            # a suffix while a chart directory below it has that name, so the two scratch copies stay apart.
+            if [ "$name" = . ]; then
+              name="$(yq -r '.name // ""' "$d/Chart.yaml" 2>/dev/null || true)"
+              [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || name=root-chart
+              while [ -e "$work/$name" ] || [ -n "$(find "$d" -mindepth 2 -path "*/${name}/Chart.yaml" -print)" ]; do
+                name="${name}-root"
+              done
+            fi
+            # END root chart name
             charts=$((charts+1))
             # The gate renders this copy of the SOURCE directory, on purpose, and never the package: a chart's
             # .helmignore affects only `helm package`, and callers use it to keep ci/ out of what they publish. From

@@ -47,7 +47,7 @@ ARMS_RUN = 0
 # The number of arms this suite runs. A suite that silently stops running an arm looks exactly like a suite that
 # passed, so the count is declared here and compared with the number actually executed (arms_guard, at the end).
 # Adding or removing an arm means changing this number in the same commit, on purpose. Idea: oasgen-provider.
-EXPECTED_ARMS = 63
+EXPECTED_ARMS = 67
 
 
 def arms_guard(ran):
@@ -679,6 +679,43 @@ rc_zd, out_zd, cr_zd = creates_of("zero-documents")
 expect("creates: a chart that renders nothing contributes NO entry (absent, never zero)",
        "zero-documents" not in cr_zd and isinstance(cr_zd, dict),
        f"rc={rc_zd}\nemitted={cr_zd!r}\n{out_zd}")
+
+# --- A chart at the chart root ----------------------------------------------------------------------------
+# chart_root "." finds "./Chart.yaml", whose directory has no name of its own. Only the RELATIVE root shows it, so
+# these arms run the step from inside the repository copy, as the workflow does.
+def gate_at_root(step_script, rename=None):
+    root = tempfile.mkdtemp(dir=tmp, prefix="atroot-")
+    shutil.copytree(os.path.join(FIX, "root-and-sub"), root, dirs_exist_ok=True)
+    if rename:
+        cy = os.path.join(root, "Chart.yaml")
+        t = open(cy).read().replace("name: root-app", "name: " + rename)
+        open(cy, "w").write(t)
+    env = dict(os.environ, CHART_VERSION_IN="1.2.3", APP_VERSION_IN="4.5.6", VENDORED_DEPENDENCIES="false",
+               CHART_ROOT=".", GH_TOKEN="unused", GITHUB_REPOSITORY="example/example", GITHUB_REF="refs/heads/test",
+               PATH=shim + os.pathsep + os.environ["PATH"])
+    p = subprocess.run(["bash", step_script], cwd=root, env=env, capture_output=True, text=True)
+    return p.returncode, p.stdout + p.stderr
+
+
+BOTH = ("  OK      registry.invalid/root-seen:1.0.0", "  OK      registry.invalid/sub-seen:1.0.0",
+        "checked 2 image reference(s) across 2 chart(s)")
+
+rc, out = gate_at_root(script)
+expect("root chart: gate passes and finds the image of the root chart and of the subfolder chart",
+       rc == 0 and has(out, *BOTH) and "::error::" not in out, out)
+
+# The mutation: the same step without the naming block is the code that failed.
+old_run, cut = re.subn(r"(?ms)^[ \t]*# BEGIN root chart name.*?# END root chart name\n", "", run[0])
+old_script = os.path.join(tmp, "step-without-root-name.sh")
+open(old_script, "w").write(old_run)
+expect("root chart: control, exactly one naming block to remove", cut == 1, f"removed {cut}")
+rc, out = gate_at_root(old_script)
+expect("root chart: mutation, without the block the step copies the scratch folder into itself and fails",
+       rc != 0 and has(out, "cannot copy a directory", "into itself", "..capsrc"), out)
+
+rc, out = gate_at_root(script, rename="addon")
+expect("root chart: named like a subfolder chart's directory, the two copies stay apart and both are checked",
+       rc == 0 and has(out, *BOTH) and "::error::" not in out, out)
 
 shutil.rmtree(tmp)
 arms_guard(ARMS_RUN)
