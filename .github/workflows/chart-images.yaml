@@ -725,7 +725,22 @@ jobs:
           }
           declared_total=0; decl_errors=0 # krateo.io/images (see the header); both stay 0 for a chart that declares nothing
 
+          # Same prune list as release-oci.yaml's discovery; the root is never pruned. Read once, up front, because a
+          # chart's scratch copy depends on the names of the others.
+          chart_files="$(find "${CHART_ROOT:-.}" -mindepth 1 \( -name .git -o -name node_modules -o -name examples -o -name example -o -name __fixtures__ -o -name fixtures -o -name testdata -o -name test -o -name tests -o -name e2e -o -name sample -o -name samples -o -name hack -o -name docs \) -prune -o -name Chart.yaml -print | sort)"
+          # The directory names that more than one chart has (a/chart and b/chart are both `chart`), vendored
+          # subcharts left out by the same rule as the loop below.
+          work_root="$work"
+          dup_names="$(while IFS= read -r chart; do
+              [ -n "$chart" ] || continue
+              d="$(dirname "$chart")"; p="$(dirname "$d")"
+              if [ "$(basename "$p")" = "charts" ] && [ -f "$(dirname "$p")/Chart.yaml" ]; then continue; fi
+              basename "$d"
+            done <<< "$chart_files" | sort | uniq -d)"
+
           while IFS= read -r chart; do
+            [ -n "$chart" ] || continue
+            work="$work_root"
             d="$(dirname "$chart")"
             # Skip vendored subcharts with EXACTLY release-oci's rule: a chart under `charts/` is
             # vendored only if the directory above `charts/` is itself a chart. The looser rule this
@@ -748,10 +763,26 @@ jobs:
               done
             fi
             # END root chart name
+            # BEGIN same-named charts (.github/scripts/chart_images_test.py also runs the step without this block)
+            # The scratch copy is $work/$name. A directory name used by one chart stays that chart's name. A name used
+            # by several would give them one copy: the second chart was copied INTO the first, the first was rendered
+            # again, and the second's images went unchecked. Each of those is named by its path, which is what the
+            # messages then show, and gets a work folder of its own.
+            if grep -Fqx -- "$name" <<< "$dup_names"; then
+              work="$work_root/.same/$charts"; name="${d#./}"
+              mkdir -p "$(dirname "$work/$name")"
+            fi
+            # END same-named charts
             charts=$((charts+1))
             # The gate renders this copy of the SOURCE directory, on purpose, and never the package: a chart's
             # .helmignore affects only `helm package`, and callers use it to keep ci/ out of what they publish. From
             # the package, the ci/*-values.yaml read below would be missing and those charts could not render (#90).
+            # BEGIN scratch safety net (.github/scripts/chart_images_test.py also runs the step without this block)
+            if [ -e "$work/$name" ]; then
+              echo "::error::${name}: its scratch folder already exists, so ${d} would be copied into another chart's copy and its images would not be checked." >&2
+              exit 1
+            fi
+            # END scratch safety net
             cp -r "$d" "$work/$name"
             sed -i "s/CHART_VERSION/${CHART_VERSION}/g; s/SOURCE_REF/${CHART_VERSION}/g" "$work/$name/Chart.yaml"
             [ -n "$APP_VERSION" ] && sed -i "s/APP_VERSION/${APP_VERSION}/g" "$work/$name/Chart.yaml"
@@ -1203,7 +1234,7 @@ jobs:
               if [ -n "${creates:-}" ]; then
                 cname="$(yq -r '.name // ""' "$work/$name/Chart.yaml" 2>/dev/null || true)"
                 if [ -z "$cname" ]; then cname="$name"; fi
-                jq -cn --arg c "$cname" --arg v "$creates" '{chart: $c, creates: $v}' >> "$work/creates.jsonl"
+                jq -cn --arg c "$cname" --arg v "$creates" '{chart: $c, creates: $v}' >> "$work_root/creates.jsonl"
               fi
               # BEGIN cloud census (.github/scripts/chart_images_cloud_census_test.py runs it as written)
               # #229: Krateo has to run on any infrastructure, so a chart's render should not name one cloud.
@@ -1550,8 +1581,8 @@ jobs:
                        # `|| true` above is load-bearing: a chart whose only image is a declared one has no
                        # grep match, and a failing first pipeline would end this group before it was read.
                        if [ -f "$decl_file" ]; then cat "$decl_file"; fi; } | sort -u)
-          # Same prune list and vendored rule as release-oci.yaml's discovery; the root is never pruned.
-          done < <(find "${CHART_ROOT:-.}" -mindepth 1 \( -name .git -o -name node_modules -o -name examples -o -name example -o -name __fixtures__ -o -name fixtures -o -name testdata -o -name test -o -name tests -o -name e2e -o -name sample -o -name samples -o -name hack -o -name docs \) -prune -o -name Chart.yaml -print | sort)
+          done <<< "$chart_files"
+          work="$work_root"
 
           echo "checked ${checked} image reference(s) across ${charts} chart(s)"
           if [ "${#libraries[@]}" -gt 0 ]; then

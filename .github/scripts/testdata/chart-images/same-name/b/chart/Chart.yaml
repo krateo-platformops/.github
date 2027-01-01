@@ -1,0 +1,4 @@
+apiVersion: v2
+name: same-b
+version: CHART_VERSION
+appVersion: APP_VERSION

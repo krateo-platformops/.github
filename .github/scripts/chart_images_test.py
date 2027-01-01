@@ -47,7 +47,7 @@ ARMS_RUN = 0
 # The number of arms this suite runs. A suite that silently stops running an arm looks exactly like a suite that
 # passed, so the count is declared here and compared with the number actually executed (arms_guard, at the end).
 # Adding or removing an arm means changing this number in the same commit, on purpose. Idea: oasgen-provider.
-EXPECTED_ARMS = 67
+EXPECTED_ARMS = 71
 
 
 def arms_guard(ran):
@@ -704,11 +704,21 @@ rc, out = gate_at_root(script)
 expect("root chart: gate passes and finds the image of the root chart and of the subfolder chart",
        rc == 0 and has(out, *BOTH) and "::error::" not in out, out)
 
-# The mutation: the same step without the naming block is the code that failed.
-old_run, cut = re.subn(r"(?ms)^[ \t]*# BEGIN root chart name.*?# END root chart name\n", "", run[0])
-old_script = os.path.join(tmp, "step-without-root-name.sh")
-open(old_script, "w").write(old_run)
-expect("root chart: control, exactly one naming block to remove", cut == 1, f"removed {cut}")
+# The mutation: the same step without the naming block (and without the safety net, which would stop it first) is
+# the code that failed.
+def without(*blocks):
+    """The step with the named `# BEGIN x` ... `# END x` blocks removed, as a file. Returns (path, blocks removed)."""
+    text, cut = run[0], 0
+    for block in blocks:
+        text, n = re.subn(r"(?ms)^[ \t]*# BEGIN %s\b.*?# END %s\n" % (block, block), "", text)
+        cut += n
+    path = os.path.join(tmp, "step-without-%d-%s.sh" % (len(blocks), blocks[0].replace(" ", "-")))
+    open(path, "w").write(text)
+    return path, cut
+
+
+old_script, cut = without("root chart name", "scratch safety net")
+expect("root chart: control, exactly the two blocks removed", cut == 2, f"removed {cut}")
 rc, out = gate_at_root(old_script)
 expect("root chart: mutation, without the block the step copies the scratch folder into itself and fails",
        rc != 0 and has(out, "cannot copy a directory", "into itself", "..capsrc"), out)
@@ -716,6 +726,51 @@ expect("root chart: mutation, without the block the step copies the scratch fold
 rc, out = gate_at_root(script, rename="addon")
 expect("root chart: named like a subfolder chart's directory, the two copies stay apart and both are checked",
        rc == 0 and has(out, *BOTH) and "::error::" not in out, out)
+
+# --- Two charts in folders of the same name ------------------------------------------------------------------
+# a/chart and b/chart. The second one's image is made absent: a `docker` that cannot find a ref naming `missing`,
+# and a `curl` standing in for the registry that answers MANIFEST_UNKNOWN for it.
+absent = os.path.join(tmp, "shim-absent")
+os.makedirs(absent)
+open(os.path.join(absent, "docker"), "w").write(
+    '#!/bin/bash\n[ "$1 $2" = "manifest inspect" ] || exit 1\ncase "$3" in *missing*) exit 1 ;; esac\nexit 0\n')
+open(os.path.join(absent, "curl"), "w").write(
+    '#!/bin/bash\nout=/dev/null\nwhile [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift ;; -K) cat >/dev/null; shift ;; esac; shift; done\n'
+    'printf \'{"errors":[{"code":"MANIFEST_UNKNOWN"}]}\' > "$out"\nprintf 404\n')
+for f in ("docker", "curl"):
+    os.chmod(os.path.join(absent, f), 0o755)
+
+
+def gate_same(step_script, plant_missing):
+    root = tempfile.mkdtemp(dir=tmp, prefix="samename-")
+    shutil.copytree(os.path.join(FIX, "same-name"), root, dirs_exist_ok=True)
+    if plant_missing:
+        pod = os.path.join(root, "b", "chart", "templates", "pod.yaml")
+        t = open(pod).read().replace("same-b:1.0.0", "same-b-missing:1.0.0")
+        open(pod, "w").write(t)
+    env = dict(os.environ, CHART_VERSION_IN="1.2.3", APP_VERSION_IN="4.5.6", VENDORED_DEPENDENCIES="false",
+               CHART_ROOT=".", GH_TOKEN="unused", GITHUB_REPOSITORY="example/example", GITHUB_REF="refs/heads/test",
+               CHART_IMAGES_FULL_ATTEMPTS="1", CHART_IMAGES_FULL_NAP_S="0",
+               PATH=absent + os.pathsep + os.environ["PATH"])
+    p = subprocess.run(["bash", step_script], cwd=root, env=env, capture_output=True, text=True)
+    return p.returncode, p.stdout + p.stderr
+
+
+rc, out = gate_same(script, False)
+expect("same name: both charts' images are found and checked",
+       rc == 0 and has(out, "  OK      registry.invalid/same-a:1.0.0", "  OK      registry.invalid/same-b:1.0.0",
+                       "checked 2 image reference(s) across 2 chart(s)") and "::error::" not in out, out)
+rc, out = gate_same(script, True)
+expect("same name: a missing image in the second chart fails the gate, and the message names it by its path",
+       rc != 0 and "MISSING registry.invalid/same-b-missing:1.0.0   <- referenced by b/chart" in out, out)
+old_script, cut = without("same-named charts", "scratch safety net")
+rc, out = gate_same(old_script, True)
+expect("same name: mutation, without the blocks the second chart is never looked at and the gate passes",
+       cut == 2 and rc == 0 and "registry.invalid/same-a:1.0.0" in out and "same-b" not in out, f"removed {cut}\n{out}")
+no_names, cut = without("same-named charts")
+rc, out = gate_same(no_names, True)
+expect("same name: mutation, with the safety net alone the step stops instead of copying into the first chart",
+       cut == 1 and rc != 0 and "::error::chart: its scratch folder already exists" in out, f"removed {cut}\n{out}")
 
 shutil.rmtree(tmp)
 arms_guard(ARMS_RUN)
