@@ -730,7 +730,7 @@ expect("root chart: named like a subfolder chart's directory, the two copies sta
 # --- Two charts in folders of the same name ------------------------------------------------------------------
 # a/chart and b/chart. The second one's image is made absent: a `docker` that cannot find a ref naming `missing`,
 # and a `curl` standing in for the registry that answers MANIFEST_UNKNOWN for it.
-absent = os.path.join(tmp, "shim-absent")
+absent = os.path.join(tmp, "shim-one-missing")
 os.makedirs(absent)
 open(os.path.join(absent, "docker"), "w").write(
     '#!/bin/bash\n[ "$1 $2" = "manifest inspect" ] || exit 1\ncase "$3" in *missing*) exit 1 ;; esac\nexit 0\n')
