@@ -909,7 +909,7 @@ jobs:
   # The repository's own preflight, strictly before anything is pushed (see the header).
   release-preflight:
     needs: [mode]
-    uses: krateo-blueprints/charts/.github/workflows/release-preflight.yaml@0b56eaea58ab925c2955cd613805a51ff6721dc9 # main 2026-12-07
+    uses: krateo-blueprints/charts/.github/workflows/release-preflight.yaml@cfead361e7cba72bad0bf585c1f7c4dab2abcb00 # main 2026-12-31
     permissions:
       contents: read
     with:
@@ -1068,7 +1068,7 @@ jobs:
       # the step below after packaging and before anything is pushed, for any index_channel but none.
       - name: Index gate
         id: index-gate
-        uses: krateo-blueprints/charts/.github/actions/index-gate@0b56eaea58ab925c2955cd613805a51ff6721dc9 # main 2026-12-07
+        uses: krateo-blueprints/charts/.github/actions/index-gate@cfead361e7cba72bad0bf585c1f7c4dab2abcb00 # main 2026-12-31
 
       # values_schema_strip.py, located (a reusable workflow's steps run in the CALLER's checkout, so a path in this
       # repository cannot be used). Pinned by commit like the two actions above; the script is the algorithm the
