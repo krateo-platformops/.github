@@ -682,7 +682,7 @@ jobs:
             fi
             if counted; then
               # npm lists .vulnerabilities, pnpm .advisories
-              jq -r '(.vulnerabilities // {} | .[] | .name as $n | .severity as $s | (.via[] | objects | "  \($s)  \($n) \(.range): \(.title) \(.url)")),
+              jq -r '(.vulnerabilities // {} | .[] | .name as $n | .severity as $s | .range as $r | (.via[] | objects | "  \($s)  \($n) \($r): \(.title) \(.url)")),
                      (.advisories // {} | .[] | "  \(.severity)  \(.module_name) \(.vulnerable_versions): \(.title) \(.url)")' "$out/audit.json" | sort -u
               read -r c h m l < <(jq -r '.metadata.vulnerabilities | "\(.critical // 0) \(.high // 0) \(.moderate // 0) \(.low // 0)"' "$out/audit.json")
               echo "$name ($from): $c critical, $h high, $m moderate, $l low"

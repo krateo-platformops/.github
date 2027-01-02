@@ -125,7 +125,7 @@ def arms(text):
     check("audit: the same at the top fails the job, after the others ran", rc == 1 and "| . | no lockfile, resolved today | **not audited**" in s and "| z | npm lockfile | 0 |" in s, (rc, s, log, calls))
     odd = "a|b`$(touch hacked)`\n::error::x"
     rc, s, log, calls = audited({odd + "/package-lock.json": "{}", odd + "/.audit": audit(1)}, [odd])
-    check("audit: a hostile folder name is data", rc == 0 and "| a?b??touch hacked???" in s and "\n::error::" not in log and "hacked" not in os.listdir("."), (rc, s, log, calls))
+    check("audit: a hostile folder name is data", rc == 0 and "| a?b???touch hacked?????error??x |" in s and "\n::error::" not in log and "hacked" not in os.listdir("."), (rc, s, log, calls))
     rc, s, log, calls = audited({}, [])
     check("audit: an empty list is a failure, not a pass", rc == 1, (rc, s, log))
     return res
