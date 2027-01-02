@@ -618,14 +618,84 @@ jobs:
         with:
           package-manager-cache: false
           node-version: ${{ inputs.node-version }}
+      # Every package.json that `detect` listed, in one job. REPORT-ONLY: findings never fail it. Only the lockfile is read,
+      # nothing is installed. A folder that could not be audited is a warning and says so in the summary, never a clean row;
+      # for the package at the top of the repository it fails the job, as a failed install there always has.
       - name: Dependency audit
+        shell: bash
+        env:
+          # Folder names come from the repository: through env, never interpolated into the script.
+          NODE_PACKAGES: ${{ needs.detect.outputs.nodepkgs }}
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
         run: |
-          if [ -f pnpm-lock.yaml ]; then
-            corepack enable && pnpm i --frozen-lockfile --ignore-scripts && pnpm audit --audit-level=high || true
-          else
-            npm ci --ignore-scripts || npm i --ignore-scripts
-            npm audit --audit-level=high || true
-          fi
+          # BEGIN audit (.github/scripts/security_web_code_test.py runs it as written)
+          set +e -uo pipefail
+          top="$PWD"; out="$(mktemp -d)"; red=0
+          show() { printf '%s' "$1" | LC_ALL=C tr -c 'A-Za-z0-9._/@+ -' '?'; }   # a name for the log and the summary
+          counted() { jq -e '.metadata.vulnerabilities | type == "object"' "$out/audit.json" > /dev/null 2>&1; }
+          # The folder above whose lockfile already holds this package (a workspace), if any.
+          workspace() {
+            local up="$1" rel
+            while [ "$up" != . ]; do
+              case "$up" in */*) up="${up%/*}" ;; *) up=. ;; esac
+              rel="$1"; [ "$up" = . ] || rel="${1#"$up"/}"
+              if jq -e --arg r "$rel" '.packages | has($r)' "$top/$up/package-lock.json" > /dev/null 2>&1 \
+                || grep -qxF -e "  $rel:" -e "  '$rel':" "$top/$up/pnpm-lock.yaml" 2> /dev/null \
+                || { [ -f "$top/$up/yarn.lock" ] && jq -e 'has("workspaces")' "$top/$up/package.json" > /dev/null 2>&1; }; then
+                printf '%s' "$up"; return 0
+              fi
+            done
+            return 1
+          }
+          {
+            echo "### Dependency audit of web code (report-only)"
+            echo
+            echo "| Folder | Versions from | Critical | High | Moderate | Low |"
+            echo "|---|---|---|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          mapfile -d '' -t dirs < <(jq -j '.[] | . + "\u0000"' <<<"$NODE_PACKAGES")
+          if [ "${#dirs[@]}" -eq 0 ]; then echo "::error::no folder to audit reached this job"; exit 1; fi
+          for dir in "${dirs[@]}"; do
+            name="$(show "$dir")"; tool=npm; why="npm could not read or resolve its dependencies, see the log"
+            cd "$top/$dir" || { echo "::error::no folder $name"; exit 1; }
+            rm -f "$out/audit.json"
+            echo "== $name"
+            if [ -f pnpm-lock.yaml ]; then
+              tool=pnpm; from=pnpm-lock.yaml; why="pnpm audit did not complete, see the log"
+              corepack enable pnpm
+              timeout 300 pnpm audit --json > "$out/audit.json"
+              counted || head -c 2000 "$out/audit.json"
+            elif [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; then
+              from="npm lockfile"
+              timeout 300 npm audit --package-lock-only --json > "$out/audit.json"
+            elif [ -f yarn.lock ]; then   # npm takes the versions from a v1 yarn.lock, and does not read the later format
+              if grep -q '^# yarn lockfile v1' yarn.lock; then from=yarn.lock; else from="package.json, resolved today (npm does not read this yarn.lock)"; fi
+            elif up="$(workspace "$dir")"; then
+              echo "part of the workspace in $(show "$up"), audited there"
+              echo "| $name | workspace $(show "$up") | counted there | | | |" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            else from="no lockfile, resolved today"; fi
+            if [ "$tool" = npm ] && ! counted; then
+              timeout 300 npm install --package-lock-only --ignore-scripts --no-audit --no-fund \
+                && timeout 300 npm audit --package-lock-only --json > "$out/audit.json"
+              counted || head -c 2000 "$out/audit.json" 2> /dev/null
+            fi
+            if counted; then
+              # npm lists .vulnerabilities, pnpm .advisories
+              jq -r '(.vulnerabilities // {} | .[] | .name as $n | .severity as $s | (.via[] | objects | "  \($s)  \($n) \(.range): \(.title) \(.url)")),
+                     (.advisories // {} | .[] | "  \(.severity)  \(.module_name) \(.vulnerable_versions): \(.title) \(.url)")' "$out/audit.json" | sort -u
+              read -r c h m l < <(jq -r '.metadata.vulnerabilities | "\(.critical // 0) \(.high // 0) \(.moderate // 0) \(.low // 0)"' "$out/audit.json")
+              echo "$name ($from): $c critical, $h high, $m moderate, $l low"
+              echo "| $name | $from | $c | $h | $m | $l |" >> "$GITHUB_STEP_SUMMARY"
+              [ "$((c + h))" -eq 0 ] || echo "::warning::dependency audit of $name: $c critical, $h high (report-only, nothing fails)"
+            else
+              echo "::warning::$name was NOT audited: $why. This is not a clean result."
+              echo "| $name | $from | **not audited**: $why | | | |" >> "$GITHUB_STEP_SUMMARY"
+              if [ "$dir" = . ] && [ "$tool" = npm ]; then red=1; fi
+            fi
+          done
+          exit "$red"
+          # END audit
 
   # --- Helm charts: lint + policy + IaC ---
   chart:
@@ -713,6 +783,7 @@ jobs:
       go: ${{ steps.d.outputs.go }}
       gomods: ${{ steps.d.outputs.gomods }}
       node: ${{ steps.d.outputs.node }}
+      nodepkgs: ${{ steps.d.outputs.nodepkgs }}
       python: ${{ steps.d.outputs.python }}
       codeql_langs: ${{ steps.d.outputs.codeql_langs }}
       codeql_advisory: ${{ steps.d.outputs.codeql_advisory }}
@@ -728,11 +799,23 @@ jobs:
           # source before bash sees it, so a caller's value would be executed rather than read.
           CODEQL_ADVISORY_LANGUAGES: ${{ inputs.codeql-advisory-languages }}
         run: |
+          # BEGIN detect (.github/scripts/security_web_code_test.py runs it as written)
           mods=$(find . -maxdepth 3 -name go.mod -not -path "*/vendor/*" -not -path "*/.git/*" | xargs -r -n1 dirname | sed "s#^\./##" | sort -u | jq -R . | jq -sc .)
           [ -z "$mods" ] && mods="[]"
           [ "$mods" = "[]" ] && echo "go=false" >> "$GITHUB_OUTPUT" || echo "go=true" >> "$GITHUB_OUTPUT"
           echo "gomods=$mods" >> "$GITHUB_OUTPUT"
-          echo "node=$([ -f package.json ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          # Web code = a TRACKED package.json, in any folder. Left out: installed, vendored and generated code, test
+          # fixtures, and a nested file that is not JSON (a scaffolding template). The one at the top always counts.
+          # The names come from the repository, so they are read NUL-separated and handed on as a JSON array.
+          web_out='(^|/)(node_modules|bower_components|vendor|third_party|testdata|fixtures|__fixtures__|test-fixtures|test_fixtures|dist|generated)/'
+          nodepkgs=$(git ls-files -z 'package.json' '**/package.json' | while IFS= read -r -d '' f; do
+            if [ "$f" = package.json ]; then printf '.\0'; continue; fi
+            if [[ "$f" =~ $web_out ]] || ! jq -e 'type == "object"' < "$f" > /dev/null 2>&1; then continue; fi
+            printf '%s\0' "${f%/*}"
+          done | jq -Rsc 'split("\u0000") | map(select(length > 0)) | unique')
+          nodehas=false; [ "$nodepkgs" != "[]" ] && nodehas=true
+          echo "node=$nodehas" >> "$GITHUB_OUTPUT"
+          echo "nodepkgs=$nodepkgs" >> "$GITHUB_OUTPUT"
           # Python = a TRACKED *.py outside vendored/dependency trees. Captured into a variable (not
           # `grep -q` on a pipe) so an early-exiting reader cannot SIGPIPE the producer under pipefail.
           pyfiles=$(git ls-files '*.py' | grep -Ev '(^|/)(vendor|node_modules|third_party|site-packages|\.venv|venv)/' || true)
@@ -742,7 +825,6 @@ jobs:
           # combination of the three flags ([] when none). It replaces a hand-assembled format()
           # string with conditional commas, which does not scale past two languages.
           gohas=false; [ "$mods" != "[]" ] && gohas=true
-          nodehas=false; [ -f package.json ] && nodehas=true
           langs=$(jq -nc --arg go "$gohas" --arg node "$nodehas" --arg py "$py" \
             '[ (if $go == "true" then "go" else empty end),
                (if $node == "true" then "javascript-typescript" else empty end),
@@ -757,8 +839,28 @@ jobs:
                         | map(select(length > 0))' <<<"$CODEQL_ADVISORY_LANGUAGES")
           echo "codeql_advisory=$adv" >> "$GITHUB_OUTPUT"
           if [ -n "$(git ls-files 'Chart.yaml' '**/Chart.yaml')" ]; then
+            charts=true
             echo "chart=true" >> "$GITHUB_OUTPUT"; echo "HAS_CHART=true" >> "$GITHUB_ENV"   # the latter for the chart steps below
-          else echo "chart=false" >> "$GITHUB_OUTPUT"; fi
+          else charts=false; echo "chart=false" >> "$GITHUB_OUTPUT"; fi
+          # A job skipped by its own `if:` counts as passed, so the run's summary says what was not found and not checked.
+          row() {
+            if [ "$2" = true ]; then echo "| $1 | found | $3 |"; else echo "| $1 | **none found** ($4) | **skipped**: $3 |"; fi
+          }
+          webfiles=$(git ls-files -z '*.ts' '*.tsx' '*.js' '*.jsx' '*.mjs' '*.cjs' | { grep -zEv "$web_out" || true; } | tr -cd '\0' | wc -c)
+          pkgfiles=$(git ls-files -z 'package.json' '**/package.json' | tr -cd '\0' | wc -c)
+          {
+            echo "### Checks by language"
+            echo
+            echo "| Code | In this repository | Checks |"
+            echo "|---|---|---|"
+            row "Go" "$gohas" "CodeQL, govulncheck, gosec" "no go.mod in the top three levels"
+            row "Web (TypeScript, JavaScript)" "$nodehas" "CodeQL, dependency audit" "no package.json to check; $((webfiles)) script file(s) without one"
+            row "Python" "$py" "CodeQL" "no .py file"
+            row "Helm" "$charts" "helm lint, kube-linter" "no Chart.yaml"
+            echo
+            echo "package.json files: $((pkgfiles)) tracked, $(jq length <<<"$nodepkgs") checked. The others are vendored or generated code, test fixtures or templates."
+          } >> "$GITHUB_STEP_SUMMARY"
+          # END detect
       # On a caller's own runner only: the steps of filesystem, chart and sbom, written there. Each check starts from a clean checkout.
       - *trivy_exceptions
       - *chart_stamp
