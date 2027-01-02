@@ -1,0 +1,30 @@
+# NOT reusable: this repo's own check that security.yml finds web code in every folder and audits each package without
+# blocking on findings (.github/scripts/security_web_code_test.py), plus mutants.
+name: test-security-web-code
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/security.yml"
+      - ".github/workflows/test-security-web-code.yaml"
+      - ".github/scripts/security_web_code_test.py"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/security.yml"
+      - ".github/workflows/test-security-web-code.yaml"
+      - ".github/scripts/security_web_code_test.py"
+
+permissions:
+  contents: read
+
+jobs:
+  web-code:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: web code is found in every folder and audited, findings never block
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -I .github/scripts/security_web_code_test.py .
